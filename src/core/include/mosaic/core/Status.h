@@ -10,6 +10,7 @@ enum class StatusCode {
     Unsupported,
     NotFound,
     InvalidFormat,
+    IntegrityFailure,
     InternalError,
 };
 

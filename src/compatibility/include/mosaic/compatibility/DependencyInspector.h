@@ -1,11 +1,19 @@
-// Mosaic — dependency classification for compatibility reports.
-// SPDX-License-Identifier: AGPL-3.0-only
+/*
+ * Mosaic — dependency classification for compatibility reports.
+ * Copyright (C) 2026 Mosaic contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Module: dependency resolution and SDK-shim classification.
+ * Changelog:
+ * - 2026-08-27: connect inspection to the category-aware shim registry.
+ */
 #pragma once
 
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <mosaic/compatibility/ShimRegistry.h>
 #include <mosaic/core/Status.h>
 
 namespace mosaic::compatibility {
@@ -14,6 +22,7 @@ enum class DependencyDisposition {
     HostProvided,
     NativeForwarded,
     MosaicImplemented,
+    CompatibilityFallback,
     Embedded,
     Missing,
     Unsupported,
@@ -23,6 +32,8 @@ enum class DependencyDisposition {
 struct DependencyRecord {
     std::string installName;
     std::string resolvedPath;
+    std::string sdk;
+    std::string category;
     DependencyDisposition disposition = DependencyDisposition::Missing;
     std::string reason;
 };
@@ -32,9 +43,17 @@ struct DependencyRecord {
 /// whether a missing or embedded dependency is usable.
 class DependencyInspector {
 public:
+    DependencyInspector();
+    explicit DependencyInspector(ShimRegistry registry);
+
     core::Status inspect(const std::string& bundlePath,
                          const std::vector<std::string>& installNames,
                          std::vector<DependencyRecord>& out) const;
+
+    const ShimRegistry& shimRegistry() const { return registry_; }
+
+private:
+    ShimRegistry registry_;
 };
 
 const char* dependencyDispositionName(DependencyDisposition disposition);

@@ -1,5 +1,12 @@
-// Mosaic — application compatibility analysis and reports.
-// SPDX-License-Identifier: AGPL-3.0-only
+/*
+ * Mosaic — application compatibility analysis and reports.
+ * Copyright (C) 2026 Mosaic contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Module: frontend-independent bundle, dependency and preparation analysis.
+ * Changelog:
+ * - 2026-08-27: expose categorized SDK dependency data in reports.
+ */
 #include <mosaic/compatibility/CompatibilityAnalyzer.h>
 
 #include <algorithm>
@@ -115,10 +122,12 @@ std::string CompatibilityReport::toMarkdown() const {
     if (dependencyRecords.empty()) {
         report << "- None detected\n";
     } else {
-        report << "| Install name | Disposition | Resolved path |\n"
-               << "| --- | --- | --- |\n";
+        report << "| SDK | Category | Install name | Disposition | Resolved path |\n"
+               << "| --- | --- | --- | --- | --- |\n";
         for (const auto& dependency : dependencyRecords) {
-            report << "| `" << dependency.installName << "` | "
+            report << "| `" << (dependency.sdk.empty() ? "-" : dependency.sdk) << "` | `"
+                   << (dependency.category.empty() ? "-" : dependency.category) << "` | `"
+                   << dependency.installName << "` | "
                    << dependencyDispositionName(dependency.disposition) << " | `"
                    << (dependency.resolvedPath.empty() ? "-" : dependency.resolvedPath)
                    << "` |\n";

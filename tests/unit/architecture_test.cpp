@@ -12,6 +12,7 @@
 #include <mosaic/compatibility/CompatibilityAnalyzer.h>
 #include <mosaic/compatibility/CompatibilityProfile.h>
 #include <mosaic/exec/ProviderRegistry.h>
+#include <mosaic/runtime/ApplicationRuntime.h>
 #include <mosaic/runtime/ExecutionPlanner.h>
 
 #include "TestSupport.h"
@@ -109,6 +110,12 @@ int main() {
     plan = planner.plan(compatibility::CompatibilityState::Unsupported,
                         compatibility::ExecutionPreference::Auto, snapshots);
     require(!plan.isReady(), "planner refuses an unsupported compatibility report");
+
+    runtime::ApplicationRuntime runtime;
+    const auto runtimePlan = runtime.planExecution(report, registry);
+    require(runtimePlan.provider == exec::ProviderKind::AOT &&
+                runtimePlan.requiresPreparation,
+            "application runtime exposes the shared execution planner");
 
     std::error_code error;
     std::filesystem::remove_all(root, error);

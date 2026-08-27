@@ -125,6 +125,10 @@ int main() {
     require(shim != nullptr && shim->category == "graphics" &&
                 shim->implementation == compatibility::ShimImplementation::MosaicReimplementation,
             "shim registry resolves simulated SDK components by category");
+    const auto media = compatibility::ShimRegistry::makeDefault().resolve("CoreMediaIO");
+    require(media != nullptr &&
+                media->implementation == compatibility::ShimImplementation::CompatibilityFallback,
+            "shim registry distinguishes fallback implementations from reimplementations");
 
     std::atomic<size_t> completedJobs = 0;
     core::WorkGroup workers(3);

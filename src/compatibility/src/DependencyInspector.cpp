@@ -105,6 +105,11 @@ core::Status DependencyInspector::inspect(const std::string& bundlePath,
             record.disposition = DependencyDisposition::NativeForwarded;
             record.resolvedPath = shim->runtimeInstallName;
             record.reason = shim->notes;
+        } else if (shim != nullptr &&
+                   shim->implementation == ShimImplementation::CompatibilityFallback) {
+            record.disposition = DependencyDisposition::CompatibilityFallback;
+            record.resolvedPath = shim->runtimeInstallName;
+            record.reason = shim->notes;
         } else if (startsWith(installName, "/System/Library/") ||
                    startsWith(installName, "/usr/lib/")) {
             record.disposition = DependencyDisposition::HostProvided;
@@ -124,6 +129,7 @@ const char* dependencyDispositionName(DependencyDisposition disposition) {
         case DependencyDisposition::HostProvided: return "Host provided";
         case DependencyDisposition::NativeForwarded: return "Native forwarded";
         case DependencyDisposition::MosaicImplemented: return "Mosaic implemented";
+        case DependencyDisposition::CompatibilityFallback: return "Compatibility fallback";
         case DependencyDisposition::Embedded: return "Embedded";
         case DependencyDisposition::Missing: return "Missing";
         case DependencyDisposition::Unsupported: return "Unsupported";

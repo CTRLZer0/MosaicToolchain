@@ -33,18 +33,22 @@ ShimRegistry ShimRegistry::makeDefault() {
         ShimImplementation::MosaicReimplementation, "AppKit surface backed by Mosaic.");
     for (const auto component : {"Cocoa", "CoreServices", "Carbon"}) {
         add("desktop-services", component, "@rpath/MC.framework/MC",
-            ShimImplementation::MosaicReimplementation, "Desktop API surface provided by Mosaic.");
+            ShimImplementation::CompatibilityFallback,
+            "Desktop API surface is currently a compatibility fallback.");
     }
     add("graphics", "OpenGL", "@rpath/M8.framework/M8",
         ShimImplementation::MosaicReimplementation, "Legacy OpenGL surface routed to the graphics backend.");
     add("hardware", "IOKit", "@rpath/MI.framework/MI",
-        ShimImplementation::MosaicReimplementation, "Hardware API surface exposed by the IOKit shim.");
+        ShimImplementation::CompatibilityFallback,
+        "Hardware API surface is currently a compatibility fallback.");
     add("audio", "AudioUnit", "@rpath/MH.framework/MH",
         ShimImplementation::MosaicReimplementation, "AudioUnit calls routed to AudioToolbox where available.");
     add("media", "CoreMediaIO", "@rpath/MQ.framework/MQ",
-        ShimImplementation::MosaicReimplementation, "Capture API surface with safe unavailable-device behavior.");
+        ShimImplementation::CompatibilityFallback,
+        "Capture API surface is currently a compatibility fallback with no devices.");
     add("input", "HIToolbox", "@rpath/MHIT.framework/MHIT",
-        ShimImplementation::MosaicReimplementation, "Keyboard/input surface backed by host input events.");
+        ShimImplementation::CompatibilityFallback,
+        "HIToolbox API surface is currently a compatibility fallback.");
     return registry;
 }
 
@@ -72,6 +76,7 @@ const char* shimImplementationName(ShimImplementation implementation) {
     switch (implementation) {
         case ShimImplementation::NativeForwarded: return "Native forwarded";
         case ShimImplementation::MosaicReimplementation: return "Mosaic reimplementation";
+        case ShimImplementation::CompatibilityFallback: return "Compatibility fallback";
     }
     return "Unknown";
 }

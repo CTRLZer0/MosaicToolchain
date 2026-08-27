@@ -22,6 +22,7 @@ enum class DependencyDisposition {
     HostProvided,
     NativeForwarded,
     MosaicImplemented,
+    CompatibilityFallback,
     Embedded,
     Missing,
     Unsupported,

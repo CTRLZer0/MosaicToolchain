@@ -4,9 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Module: declarative mapping between simulated SDK components and their
- * native or Mosaic-owned implementation.
+ * native, Mosaic-owned or fallback implementation.
  * Changelog:
- * - 2026-08-27: initial category-aware registry.
+ * - 2026-08-27: initial category-aware registry and implementation states.
  */
 #pragma once
 
@@ -19,6 +19,7 @@ namespace mosaic::compatibility {
 enum class ShimImplementation {
     NativeForwarded,
     MosaicReimplementation,
+    CompatibilityFallback,
 };
 
 struct ShimDescriptor {
@@ -26,7 +27,7 @@ struct ShimDescriptor {
     std::string category;
     std::string component;
     std::string runtimeInstallName;
-    ShimImplementation implementation = ShimImplementation::MosaicReimplementation;
+    ShimImplementation implementation = ShimImplementation::CompatibilityFallback;
     std::string notes;
 };
 

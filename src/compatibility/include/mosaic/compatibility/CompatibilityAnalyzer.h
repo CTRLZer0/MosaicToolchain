@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <mosaic/compatibility/CompatibilityProfile.h>
+#include <mosaic/compatibility/DependencyInspector.h>
 #include <mosaic/core/Status.h>
 #include <mosaic/loader/MachOLoader.h>
 #include <mosaic/process/ApplicationBundle.h>
@@ -22,6 +23,7 @@ struct CompatibilityReport {
     std::string reason;
     std::vector<std::string> findings;
     std::vector<std::string> dependencies;
+    std::vector<DependencyRecord> dependencyRecords;
     bool hasEntryPoint = false;
     bool hasCodeSignature = false;
 
@@ -42,6 +44,7 @@ private:
     const CompatibilityDatabase* database_ = nullptr;
     process::ApplicationBundle bundleInspector_;
     loader::MachOLoader loader_;
+    DependencyInspector dependencyInspector_;
 };
 
 }  // namespace mosaic::compatibility

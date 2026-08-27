@@ -11,6 +11,7 @@
 
 #include <mosaic/compatibility/CompatibilityAnalyzer.h>
 #include <mosaic/compatibility/CompatibilityProfile.h>
+#include <mosaic/compatibility/DependencyInspector.h>
 #include <mosaic/exec/ProviderRegistry.h>
 #include <mosaic/runtime/ApplicationRuntime.h>
 #include <mosaic/runtime/ExecutionPlanner.h>
@@ -89,6 +90,23 @@ int main() {
     report.findings.push_back("declarative profile selected");
     require(report.toMarkdown().find("# Mosaic Compatibility Report") != std::string::npos,
             "compatibility report exports human-readable Markdown");
+    std::filesystem::create_directories(root / "Contents" / "Frameworks" / "Widget.framework");
+    std::ofstream(root / "Contents" / "Frameworks" / "Widget.framework" / "Widget") << "fixture";
+    compatibility::DependencyInspector dependencyInspector;
+    std::vector<compatibility::DependencyRecord> dependencyRecords;
+    require(static_cast<bool>(dependencyInspector.inspect(
+                                 root.string(),
+                                 {"@rpath/Widget.framework/Widget",
+                                  "/System/Library/Frameworks/Foundation.framework/Foundation",
+                                  "/System/Library/Frameworks/AppKit.framework/AppKit",
+                                  "@rpath/Missing.dylib"},
+                                 dependencyRecords)) &&
+                dependencyRecords.size() == 4 &&
+                dependencyRecords[0].disposition == compatibility::DependencyDisposition::Embedded &&
+                dependencyRecords[1].disposition == compatibility::DependencyDisposition::NativeForwarded &&
+                dependencyRecords[2].disposition == compatibility::DependencyDisposition::MosaicImplemented &&
+                dependencyRecords[3].disposition == compatibility::DependencyDisposition::Missing,
+            "dependency inspector classifies embedded, forwarded, implemented and missing inputs");
     (void)analyzer;
 
     exec::ProviderRegistry registry;

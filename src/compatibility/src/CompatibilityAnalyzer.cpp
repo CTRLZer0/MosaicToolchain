@@ -55,6 +55,9 @@ core::Status CompatibilityAnalyzer::analyze(const std::string& bundlePath,
             report.dependencies.push_back(name);
         }
     }
+    status = dependencyInspector_.inspect(application.bundlePath, image.dependencies,
+                                          report.dependencyRecords);
+    if (!status) return status;
 
     const auto profile = database_ == nullptr ? std::nullopt : database_->resolve(report.identity);
     if (profile.has_value()) {
@@ -108,6 +111,20 @@ std::string CompatibilityReport::toMarkdown() const {
     report << "\n## Linked frameworks and libraries\n\n";
     if (dependencies.empty()) report << "- None detected\n";
     for (const auto& dependency : dependencies) report << "- `" << dependency << "`\n";
+    report << "\n## Dependency map\n\n";
+    if (dependencyRecords.empty()) {
+        report << "- None detected\n";
+    } else {
+        report << "| Install name | Disposition | Resolved path |\n"
+               << "| --- | --- | --- |\n";
+        for (const auto& dependency : dependencyRecords) {
+            report << "| `" << dependency.installName << "` | "
+                   << dependencyDispositionName(dependency.disposition) << " | `"
+                   << (dependency.resolvedPath.empty() ? "-" : dependency.resolvedPath)
+                   << "` |\n";
+            if (!dependency.reason.empty()) report << "  - " << dependency.reason << "\n";
+        }
+    }
     report << "\n## Mach-O\n\n";
     report << "- LC_MAIN entry point: " << (hasEntryPoint ? "yes" : "no") << "\n";
     report << "- Embedded code signature: " << (hasCodeSignature ? "yes" : "no") << "\n";

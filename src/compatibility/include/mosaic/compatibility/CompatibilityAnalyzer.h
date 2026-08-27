@@ -1,5 +1,12 @@
-// Mosaic — application compatibility analysis and reports.
-// SPDX-License-Identifier: AGPL-3.0-only
+/*
+ * Mosaic — application compatibility analysis and reports.
+ * Copyright (C) 2026 Mosaic contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Module: frontend-independent bundle, dependency and preparation analysis.
+ * Changelog:
+ * - 2026-08-27: expose categorized SDK dependency data in reports.
+ */
 #pragma once
 
 #include <optional>

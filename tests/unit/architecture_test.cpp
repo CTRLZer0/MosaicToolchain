@@ -1,0 +1,117 @@
+// Mosaic — architecture contract tests for profiles, providers and planning.
+// SPDX-License-Identifier: AGPL-3.0-only
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+
+#include <mosaic/compatibility/CompatibilityAnalyzer.h>
+#include <mosaic/compatibility/CompatibilityProfile.h>
+#include <mosaic/exec/ProviderRegistry.h>
+#include <mosaic/runtime/ExecutionPlanner.h>
+
+#include "TestSupport.h"
+
+namespace {
+
+class TestProvider final : public mosaic::exec::ExecutionProvider {
+public:
+    TestProvider(mosaic::exec::ProviderKind kind, std::string name, bool available,
+                 bool prepared)
+        : kind_(kind), name_(std::move(name)), available_(available), prepared_(prepared) {}
+
+    mosaic::exec::ProviderKind kind() const override { return kind_; }
+    std::string_view name() const override { return name_; }
+    bool isPrepared() const override { return prepared_; }
+    bool isAvailable() override { return available_; }
+    bool prepare() override {
+        prepared_ = available_;
+        return prepared_;
+    }
+    bool enableForProcess(pid_t) override { return prepared_; }
+    mosaic::exec::JITCapabilities capabilities() override {
+        mosaic::exec::JITCapabilities result;
+        result.jitEnabled = kind_ == mosaic::exec::ProviderKind::DebugJIT && prepared_;
+        return result;
+    }
+
+private:
+    mosaic::exec::ProviderKind kind_;
+    std::string name_;
+    bool available_;
+    bool prepared_;
+};
+
+}  // namespace
+
+int main() {
+    using namespace mosaic;
+
+    const auto root = std::filesystem::temp_directory_path() /
+        ("mosaic-compat-test-" + std::to_string(getpid()));
+    std::filesystem::create_directories(root);
+    const auto profilePath = root / "generic.profile";
+    {
+        std::ofstream profile(profilePath);
+        profile << "id=generic-app\n"
+                   "bundle_identifier=com.example.app\n"
+                   "executable=Example\n"
+                   "state=preparation_required\n"
+                   "provider=aot\n"
+                   "framework=AppKit\n"
+                   "flag=window-server\n";
+    }
+
+    compatibility::CompatibilityDatabase database;
+    require(static_cast<bool>(database.loadDirectory(root.string())),
+            "compatibility database loads profile packs");
+    const auto profile = database.resolve({"com.example.app", "Example", "1.0"});
+    require(profile.has_value(), "profile resolves by declarative identity");
+    require(profile->state == compatibility::CompatibilityState::PreparationRequired,
+            "profile state is data-driven");
+    require(profile->requiredFrameworks.size() == 1 &&
+                profile->requiredFrameworks.front() == "AppKit",
+            "profile preserves repeated framework requirements");
+
+    compatibility::CompatibilityAnalyzer analyzer(&database);
+    compatibility::CompatibilityReport report;
+    // The analyzer's report formatter is independent from the actual bundle;
+    // exercise it with the resolved profile to keep the test host portable.
+    report.identity = profile->match;
+    report.state = profile->state;
+    report.executionPreference = profile->executionPreference;
+    report.reason = "test report";
+    report.findings.push_back("declarative profile selected");
+    require(report.toMarkdown().find("# Mosaic Compatibility Report") != std::string::npos,
+            "compatibility report exports human-readable Markdown");
+    (void)analyzer;
+
+    exec::ProviderRegistry registry;
+    registry.registerProvider(std::make_shared<TestProvider>(
+        exec::ProviderKind::AOT, "AOT", true, false));
+    registry.registerProvider(std::make_shared<TestProvider>(
+        exec::ProviderKind::Interpreter, "Interpreter", true, true));
+    const auto snapshots = registry.snapshots();
+    require(snapshots.size() == 2 && !snapshots.front().prepared,
+            "provider registry exposes preparation state without side effects");
+
+    runtime::ExecutionPlanner planner;
+    auto plan = planner.plan(compatibility::CompatibilityState::PreparationRequired,
+                             compatibility::ExecutionPreference::Auto, snapshots);
+    require(plan.isReady() && plan.provider == exec::ProviderKind::AOT &&
+                plan.requiresPreparation,
+            "auto planner selects AOT and reports required preparation");
+
+    plan = planner.plan(compatibility::CompatibilityState::Unsupported,
+                        compatibility::ExecutionPreference::Auto, snapshots);
+    require(!plan.isReady(), "planner refuses an unsupported compatibility report");
+
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    std::cout << "mosaic architecture tests passed\n";
+    return 0;
+}

@@ -1,0 +1,47 @@
+// Mosaic — application compatibility analysis and reports.
+// SPDX-License-Identifier: AGPL-3.0-only
+#pragma once
+
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <mosaic/compatibility/CompatibilityProfile.h>
+#include <mosaic/core/Status.h>
+#include <mosaic/loader/MachOLoader.h>
+#include <mosaic/process/ApplicationBundle.h>
+
+namespace mosaic::compatibility {
+
+struct CompatibilityReport {
+    ApplicationIdentity identity;
+    CompatibilityState state = CompatibilityState::Unsupported;
+    ExecutionPreference executionPreference = ExecutionPreference::Auto;
+    loader::Architecture architecture = loader::Architecture::Arm64;
+    std::string profileID;
+    std::string reason;
+    std::vector<std::string> findings;
+    std::vector<std::string> dependencies;
+    bool hasEntryPoint = false;
+    bool hasCodeSignature = false;
+
+    std::string toMarkdown() const;
+};
+
+/// Performs bundle and Mach-O inspection without selecting a frontend or
+/// execution backend. It is intentionally generic: application-specific
+/// decisions come from CompatibilityDatabase profiles.
+class CompatibilityAnalyzer {
+public:
+    explicit CompatibilityAnalyzer(const CompatibilityDatabase* database = nullptr)
+        : database_(database) {}
+
+    core::Status analyze(const std::string& bundlePath, CompatibilityReport& out) const;
+
+private:
+    const CompatibilityDatabase* database_ = nullptr;
+    process::ApplicationBundle bundleInspector_;
+    loader::MachOLoader loader_;
+};
+
+}  // namespace mosaic::compatibility

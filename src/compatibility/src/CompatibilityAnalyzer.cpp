@@ -1,0 +1,117 @@
+// Mosaic — application compatibility analysis and reports.
+// SPDX-License-Identifier: AGPL-3.0-only
+#include <mosaic/compatibility/CompatibilityAnalyzer.h>
+
+#include <algorithm>
+#include <filesystem>
+#include <sstream>
+
+namespace mosaic::compatibility {
+
+namespace {
+
+std::string architectureName(loader::Architecture architecture) {
+    switch (architecture) {
+        case loader::Architecture::Arm64: return "ARM64";
+        case loader::Architecture::Arm64e: return "ARM64e";
+        case loader::Architecture::X86_64: return "x86_64";
+    }
+    return "unknown";
+}
+
+std::string frameworkName(const std::string& dependency) {
+    const auto framework = dependency.find(".framework/");
+    if (framework != std::string::npos) {
+        const auto start = dependency.rfind('/', framework == 0 ? 0 : framework - 1);
+        const auto begin = start == std::string::npos ? 0 : start + 1;
+        return dependency.substr(begin, framework - begin);
+    }
+    const auto slash = dependency.rfind('/');
+    return slash == std::string::npos ? dependency : dependency.substr(slash + 1);
+}
+
+}  // namespace
+
+core::Status CompatibilityAnalyzer::analyze(const std::string& bundlePath,
+                                             CompatibilityReport& out) const {
+    process::ApplicationInfo application;
+    auto status = bundleInspector_.inspect(bundlePath, application);
+    if (!status) return status;
+
+    loader::ImageInfo image;
+    status = loader_.inspectImage(application.executablePath, image);
+    if (!status) return status;
+
+    CompatibilityReport report;
+    report.identity = {application.bundleIdentifier, application.executableName,
+                       application.version};
+    report.architecture = image.architecture;
+    report.hasEntryPoint = image.entryPointOffset.has_value();
+    report.hasCodeSignature = image.codeSignature.has_value();
+    for (const auto& dependency : image.dependencies) {
+        const auto name = frameworkName(dependency);
+        if (std::find(report.dependencies.begin(), report.dependencies.end(), name) ==
+            report.dependencies.end()) {
+            report.dependencies.push_back(name);
+        }
+    }
+
+    const auto profile = database_ == nullptr ? std::nullopt : database_->resolve(report.identity);
+    if (profile.has_value()) {
+        report.profileID = profile->id;
+        report.state = profile->state;
+        report.executionPreference = profile->executionPreference;
+        if (!profile->notes.empty()) report.findings.push_back(profile->notes);
+    } else {
+        report.state = CompatibilityState::Experimental;
+        report.reason = "No declarative compatibility profile matched this application.";
+        report.findings.push_back(report.reason);
+    }
+
+    if (image.architecture == loader::Architecture::X86_64) {
+        report.state = CompatibilityState::Unsupported;
+        report.reason = "The executable has no native ARM64 slice for this device.";
+        report.findings.push_back(report.reason);
+    } else if (!report.hasEntryPoint) {
+        report.state = CompatibilityState::Unsupported;
+        report.reason = "The main Mach-O image has no LC_MAIN entry point.";
+        report.findings.push_back(report.reason);
+    } else if (!report.hasCodeSignature) {
+        report.findings.push_back("The main image has no embedded code signature; preparation may be required.");
+        if (report.state == CompatibilityState::Ready) {
+            report.state = CompatibilityState::PreparationRequired;
+        }
+    }
+    if (report.reason.empty()) {
+        report.reason = report.state == CompatibilityState::Ready
+            ? "The inspected image satisfies the profile's declared requirements."
+            : "The image requires the preparation or compatibility steps declared by its profile.";
+    }
+    out = std::move(report);
+    return core::Status::ok();
+}
+
+std::string CompatibilityReport::toMarkdown() const {
+    std::ostringstream report;
+    report << "# Mosaic Compatibility Report\n\n";
+    report << "- **Bundle identifier:** `" << identity.bundleIdentifier << "`\n";
+    report << "- **Executable:** `" << identity.executableName << "`\n";
+    report << "- **Version:** `" << (identity.version.empty() ? "unknown" : identity.version) << "`\n";
+    report << "- **Architecture:** " << architectureName(architecture) << "\n";
+    report << "- **State:** " << compatibilityStateName(state) << "\n";
+    report << "- **Execution preference:** " << executionPreferenceName(executionPreference) << "\n";
+    if (!profileID.empty()) report << "- **Profile:** `" << profileID << "`\n";
+    report << "\n## Reason\n\n" << reason << "\n\n";
+    report << "## Findings\n\n";
+    if (findings.empty()) report << "- None\n";
+    for (const auto& finding : findings) report << "- " << finding << "\n";
+    report << "\n## Linked frameworks and libraries\n\n";
+    if (dependencies.empty()) report << "- None detected\n";
+    for (const auto& dependency : dependencies) report << "- `" << dependency << "`\n";
+    report << "\n## Mach-O\n\n";
+    report << "- LC_MAIN entry point: " << (hasEntryPoint ? "yes" : "no") << "\n";
+    report << "- Embedded code signature: " << (hasCodeSignature ? "yes" : "no") << "\n";
+    return report.str();
+}
+
+}  // namespace mosaic::compatibility

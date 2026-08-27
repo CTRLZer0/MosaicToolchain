@@ -121,7 +121,7 @@ int main() {
     runtime::ExecutionPlanner planner;
     auto plan = planner.plan(compatibility::CompatibilityState::PreparationRequired,
                              compatibility::ExecutionPreference::Auto, snapshots);
-    require(plan.isReady() && plan.provider == exec::ProviderKind::AOT &&
+    require(!plan.isReady() && plan.provider == exec::ProviderKind::AOT &&
                 plan.requiresPreparation,
             "auto planner selects AOT and reports required preparation");
 

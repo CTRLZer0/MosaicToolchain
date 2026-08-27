@@ -69,6 +69,7 @@ PROVIDER_TO_SHIM = {
     "Metal": "MZ",
     "CoreVideo": "MZ",
     "CoreText": "MZ",
+    "CoreLocation": "MZ",
     "AuthenticationServices": "MZ",
     "SafariServices": "MZ",
     "LocalAuthenticationEmbeddedUI": "MZ",
@@ -82,7 +83,13 @@ ALIASES_TO_CANONICAL = {
     "MD": "MC", "ME": "MC", "MF": "MC", "MG": "MC",
     "MJ": "MC", "MK": "MC", "MU": "MZ", "MV": "MZ",
     "MW": "MZ", "MX": "MZ", "MY": "MZ", "NU": "MZ",
-    "NV": "MZ", "NW": "MZ",
+    "NV": "MZ", "NW": "MZ", "NX": "MZ",
+}
+
+NATIVE_PROVIDER_ALIASES = {
+    # The iOS AudioUnit ABI is re-exported by AudioToolbox, which is the
+    # native dependency behind Mosaic's MH compatibility image.
+    "AudioUnit": "AudioToolbox",
 }
 
 CATEGORY_BY_PROVIDER = {
@@ -191,6 +198,43 @@ def sdk_frameworks(sdk_root: pathlib.Path) -> set[str]:
     }
 
 
+def sdk_exports(sdk_root: pathlib.Path, frameworks: set[str]) -> dict[str, set[str]]:
+    """Read the symbols Apple actually publishes for this target SDK.
+
+    Framework presence alone is not enough: iOS ships CoreVideo, but it does
+    not ship macOS-only CVDisplayLink symbols. The text-based stubs let us
+    distinguish a native export from a framework that merely has the same
+    name. We parse the tbd directly because public umbrella stubs may
+    re-export a private implementation whose symbols are not printed by
+    ``nm`` when pointed only at the umbrella file.
+    """
+    framework_root = sdk_root / "System" / "Library" / "Frameworks"
+    collected: dict[str, set[str]] = {}
+    for framework in sorted(frameworks):
+        candidates = [
+            framework_root / f"{framework}.framework" / f"{framework}.tbd",
+            framework_root / f"{framework}.framework" / "Versions" / "A" / f"{framework}.tbd",
+        ]
+        stub = next((candidate for candidate in candidates if candidate.exists()), None)
+        if stub is None:
+            continue
+        try:
+            contents = stub.read_text(errors="ignore")
+        except OSError:
+            continue
+
+        symbols = set(re.findall(r"(?<![A-Za-z0-9])_[A-Za-z0-9_$]+", contents))
+        for block in re.findall(r"objc-classes:\s*\[(.*?)\]", contents, re.DOTALL):
+            for class_name in re.findall(r"(?<![A-Za-z0-9])([A-Z][A-Za-z0-9_]+)(?=\s*(?:,|$))", block):
+                symbols.add(f"_OBJC_CLASS_$_{class_name}")
+                symbols.add(f"_OBJC_METACLASS_$_{class_name}")
+        for block in re.findall(r"objc-eh-types:\s*\[(.*?)\]", contents, re.DOTALL):
+            for type_name in re.findall(r"(?<![A-Za-z0-9])([A-Z][A-Za-z0-9_]+)(?=\s*(?:,|$))", block):
+                symbols.add(f"_OBJC_EHTYPE_$_{type_name}")
+        collected[framework] = symbols
+    return collected
+
+
 def symbol_kind(symbol: str) -> str:
     if symbol.startswith("_OBJC_CLASS_$_"):
         return "objc-class"
@@ -207,21 +251,17 @@ def target_shim(provider: str) -> str | None:
     return PROVIDER_TO_SHIM.get(provider)
 
 
-def is_native_provider(provider: str, available_frameworks: set[str]) -> bool:
-    if provider in SYSTEM_PROVIDERS or provider.startswith("lib"):
-        return True
-    return provider in available_frameworks
-
-
 def classify(
     symbol: str,
     provider: str,
     weak: bool,
     exports: dict[str, set[str]],
-    available_frameworks: set[str],
+    native_exports: dict[str, set[str]],
 ) -> tuple[str, str | None]:
     if provider == "<weak-def-coalesce>":
         return "linker-weak", None
+    if provider in SYSTEM_PROVIDERS or provider.startswith("lib"):
+        return "native", None
 
     shim = target_shim(provider)
     canonical = ALIASES_TO_CANONICAL.get(shim or shim or "", shim)
@@ -229,7 +269,8 @@ def classify(
         return "mosaic", canonical
     if shim is not None and symbol in exports.get(shim, set()):
         return "mosaic", shim
-    if is_native_provider(provider, available_frameworks):
+    native_provider = NATIVE_PROVIDER_ALIASES.get(provider, provider)
+    if symbol in native_exports.get(native_provider, set()):
         return "native", None
     return ("optional-missing" if weak else "required-missing"), shim
 
@@ -245,6 +286,7 @@ def audit(guest: pathlib.Path, shim_root: pathlib.Path | None, sdk_root: pathlib
     binaries = guest_binaries(guest)
     exports = shim_exports(shim_root)
     available_frameworks = sdk_frameworks(sdk_root)
+    native_exports = sdk_exports(sdk_root, available_frameworks)
     imports: dict[tuple[str, str, bool], dict[str, object]] = {}
 
     for binary in binaries:
@@ -266,7 +308,7 @@ def audit(guest: pathlib.Path, shim_root: pathlib.Path | None, sdk_root: pathlib
             str(record["provider"]),
             bool(record["weak"]),
             exports,
-            available_frameworks,
+            native_exports,
         )
         record["status"] = status
         record["shim"] = shim

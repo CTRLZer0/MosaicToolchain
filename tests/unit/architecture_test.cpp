@@ -1,9 +1,17 @@
-// Mosaic — architecture contract tests for profiles, providers and planning.
-// SPDX-License-Identifier: AGPL-3.0-only
+/*
+ * Mosaic — architecture contract tests.
+ * Copyright (C) 2026 Mosaic contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Module: contracts for profiles, shim resolution, providers and concurrency.
+ * Changelog:
+ * - 2026-08-27: cover categorized shims and bounded worker execution.
+ */
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -12,6 +20,8 @@
 #include <mosaic/compatibility/CompatibilityAnalyzer.h>
 #include <mosaic/compatibility/CompatibilityProfile.h>
 #include <mosaic/compatibility/DependencyInspector.h>
+#include <mosaic/compatibility/ShimRegistry.h>
+#include <mosaic/core/WorkGroup.h>
 #include <mosaic/exec/ProviderRegistry.h>
 #include <mosaic/runtime/ApplicationRuntime.h>
 #include <mosaic/runtime/ExecutionPlanner.h>
@@ -107,6 +117,23 @@ int main() {
                 dependencyRecords[2].disposition == compatibility::DependencyDisposition::MosaicImplemented &&
                 dependencyRecords[3].disposition == compatibility::DependencyDisposition::Missing,
             "dependency inspector classifies embedded, forwarded, implemented and missing inputs");
+    require(dependencyRecords[1].sdk == "apple-ios" &&
+                dependencyRecords[1].category == "system" &&
+                dependencyRecords[2].category == "appkit",
+            "dependency records retain SDK and shim category metadata");
+    const auto shim = compatibility::ShimRegistry::makeDefault().resolve("OpenGL");
+    require(shim != nullptr && shim->category == "graphics" &&
+                shim->implementation == compatibility::ShimImplementation::MosaicReimplementation,
+            "shim registry resolves simulated SDK components by category");
+
+    std::atomic<size_t> completedJobs = 0;
+    core::WorkGroup workers(3);
+    for (size_t index = 0; index < 32; ++index) {
+        require(workers.submit([&completedJobs] { ++completedJobs; }),
+                "work group accepts jobs while running");
+    }
+    workers.wait();
+    require(completedJobs == 32, "work group completes concurrent jobs before returning");
     (void)analyzer;
 
     exec::ProviderRegistry registry;

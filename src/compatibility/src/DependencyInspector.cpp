@@ -1,12 +1,5 @@
-/*
- * Mosaic — dependency classification for compatibility reports.
- * Copyright (C) 2026 Mosaic contributors.
- * SPDX-License-Identifier: AGPL-3.0-only
- *
- * Module: dependency resolution and SDK-shim classification.
- * Changelog:
- * - 2026-08-27: connect inspection to the category-aware shim registry.
- */
+// Mosaic — dependency classification for compatibility reports.
+// SPDX-License-Identifier: AGPL-3.0-only
 #include <mosaic/compatibility/DependencyInspector.h>
 
 #include <array>
@@ -16,6 +9,15 @@
 namespace mosaic::compatibility {
 
 namespace {
+
+constexpr std::array<std::string_view, 12> kNativeForwardedFrameworks{
+    "Foundation", "CoreFoundation", "CoreGraphics", "QuartzCore", "Metal",
+    "Security", "Network", "CFNetwork", "AVFoundation", "UIKit", "CoreText",
+    "CoreVideo",
+};
+constexpr std::array<std::string_view, 6> kMosaicImplementedFrameworks{
+    "AppKit", "Cocoa", "IOKit", "OpenGL", "CoreServices", "Carbon",
+};
 
 bool startsWith(std::string_view value, std::string_view prefix) {
     return value.size() >= prefix.size() && value.substr(0, prefix.size()) == prefix;
@@ -35,6 +37,14 @@ std::string frameworkComponent(std::string_view installName) {
         component.resize(component.size() - 6);
     }
     return component;
+}
+
+template <typename Collection>
+bool contains(std::string_view value, const Collection& values) {
+    for (const auto candidate : values) {
+        if (value == candidate) return true;
+    }
+    return false;
 }
 
 std::optional<std::filesystem::path> embeddedPath(const std::filesystem::path& bundle,
@@ -62,11 +72,6 @@ std::optional<std::filesystem::path> embeddedPath(const std::filesystem::path& b
 
 }  // namespace
 
-DependencyInspector::DependencyInspector() : registry_(ShimRegistry::makeDefault()) {}
-
-DependencyInspector::DependencyInspector(ShimRegistry registry)
-    : registry_(std::move(registry)) {}
-
 core::Status DependencyInspector::inspect(const std::string& bundlePath,
                                           const std::vector<std::string>& installNames,
                                           std::vector<DependencyRecord>& out) const {
@@ -83,11 +88,6 @@ core::Status DependencyInspector::inspect(const std::string& bundlePath,
         DependencyRecord record;
         record.installName = installName;
         const auto component = frameworkComponent(installName);
-        const auto* shim = registry_.resolve(component);
-        if (shim != nullptr) {
-            record.sdk = shim->sdk;
-            record.category = shim->category;
-        }
 
         if (const auto path = embeddedPath(bundle, installName); path.has_value()) {
             record.resolvedPath = path->string();
@@ -96,20 +96,12 @@ core::Status DependencyInspector::inspect(const std::string& bundlePath,
         } else if (startsWith(installName, "@rpath/") || startsWith(installName, "@loader_path/")) {
             record.disposition = DependencyDisposition::Missing;
             record.reason = "The install name is relative to the bundle but no matching file was found.";
-        } else if (shim != nullptr &&
-                   shim->implementation == ShimImplementation::MosaicReimplementation) {
+        } else if (contains(component, kMosaicImplementedFrameworks)) {
             record.disposition = DependencyDisposition::MosaicImplemented;
-            record.reason = shim->notes;
-        } else if (shim != nullptr &&
-                   shim->implementation == ShimImplementation::NativeForwarded) {
+            record.reason = "Mosaic provides a compatibility implementation for this framework.";
+        } else if (contains(component, kNativeForwardedFrameworks)) {
             record.disposition = DependencyDisposition::NativeForwarded;
-            record.resolvedPath = shim->runtimeInstallName;
-            record.reason = shim->notes;
-        } else if (shim != nullptr &&
-                   shim->implementation == ShimImplementation::CompatibilityFallback) {
-            record.disposition = DependencyDisposition::CompatibilityFallback;
-            record.resolvedPath = shim->runtimeInstallName;
-            record.reason = shim->notes;
+            record.reason = "The framework is forwarded to an equivalent native host service.";
         } else if (startsWith(installName, "/System/Library/") ||
                    startsWith(installName, "/usr/lib/")) {
             record.disposition = DependencyDisposition::HostProvided;
@@ -129,7 +121,6 @@ const char* dependencyDispositionName(DependencyDisposition disposition) {
         case DependencyDisposition::HostProvided: return "Host provided";
         case DependencyDisposition::NativeForwarded: return "Native forwarded";
         case DependencyDisposition::MosaicImplemented: return "Mosaic implemented";
-        case DependencyDisposition::CompatibilityFallback: return "Compatibility fallback";
         case DependencyDisposition::Embedded: return "Embedded";
         case DependencyDisposition::Missing: return "Missing";
         case DependencyDisposition::Unsupported: return "Unsupported";

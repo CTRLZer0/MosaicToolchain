@@ -6,6 +6,7 @@
  * Module: default SDK/category mappings used by dependency inspection and
  * guest install-name routing.
  * Changelog:
+ * - 2026-08-28: avoid provider install-name copies on successful routing lookups.
  * - 2026-08-28: index components for allocation-free O(1)-average hot-path lookup.
  * - 2026-08-28: centralize mobile install-name policy and expose shim maturity.
  * - 2026-08-27: initial category-aware registry.
@@ -178,15 +179,14 @@ const ShimDescriptor* ShimRegistry::resolveInstallName(std::string_view installN
     return resolve(componentFromInstallName(installName));
 }
 
-std::optional<std::string> ShimRegistry::replacementForInstallName(
-    std::string_view installName) const {
+ResolvedInstallName ShimRegistry::replacementForInstallName(std::string_view installName) const {
     const auto* descriptor = resolveInstallName(installName);
     if (descriptor == nullptr ||
         descriptor->implementation == ShimImplementation::NativeForwarded ||
         descriptor->runtimeInstallName.empty()) {
-        return std::nullopt;
+        return {};
     }
-    return descriptor->runtimeInstallName;
+    return ResolvedInstallName(&descriptor->runtimeInstallName);
 }
 
 const char* shimImplementationName(ShimImplementation implementation) {

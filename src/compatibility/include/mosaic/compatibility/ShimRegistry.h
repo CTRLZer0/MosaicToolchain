@@ -6,6 +6,7 @@
  * Module: declarative mapping between simulated SDK components and their
  * native, augmented, Mosaic-owned or fallback implementation.
  * Changelog:
+ * - 2026-08-28: return zero-copy install-name views while preserving optional-like API.
  * - 2026-08-28: add allocation-free hashed component/install-name lookup.
  * - 2026-08-28: split routing strategy from maturity and add install-name lookup.
  * - 2026-08-27: initial category-aware registry and implementation states.
@@ -14,7 +15,6 @@
 
 #include <cstddef>
 #include <functional>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -55,6 +55,23 @@ struct ShimDescriptor {
     std::string notes;
 };
 
+/// Nullable view of a registered runtime install name. It mirrors the
+/// optional<string> operations already used by callers without allocating a
+/// copy of the provider path on every load-command lookup.
+class ResolvedInstallName {
+public:
+    ResolvedInstallName() noexcept = default;
+    explicit ResolvedInstallName(const std::string* value) noexcept : value_(value) {}
+
+    bool has_value() const noexcept { return value_ != nullptr; }
+    explicit operator bool() const noexcept { return has_value(); }
+    const std::string* operator->() const noexcept { return value_; }
+    const std::string& operator*() const noexcept { return *value_; }
+
+private:
+    const std::string* value_ = nullptr;
+};
+
 struct ShimStringHash {
     using is_transparent = void;
 
@@ -80,10 +97,10 @@ public:
     const ShimDescriptor* resolve(std::string_view component) const;
     const ShimDescriptor* resolveInstallName(std::string_view installName) const;
 
-    /// Returns the provider install name when Mosaic must redirect the guest.
-    /// Pure native forwarding deliberately returns std::nullopt so callers can
+    /// Returns a non-owning provider install-name view when Mosaic must redirect
+    /// the guest. Pure native forwarding returns an empty view so callers can
     /// apply generic platform canonicalization without embedding SDK policy.
-    std::optional<std::string> replacementForInstallName(std::string_view installName) const;
+    ResolvedInstallName replacementForInstallName(std::string_view installName) const;
 
     const std::vector<ShimDescriptor>& descriptors() const { return descriptors_; }
 

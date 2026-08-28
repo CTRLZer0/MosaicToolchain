@@ -66,6 +66,7 @@ PROVIDER_TO_SHIM = {
     "HIToolbox": "MHIT",
     "CoreFoundation": "MS",
     "CoreGraphics": "MT",
+    "ColorSync": "MT",
     "Foundation": "MZ",
     "Security": "MZ",
     "Metal": "MW",

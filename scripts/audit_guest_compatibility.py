@@ -32,7 +32,7 @@ MACHO_MAGICS = {
 }
 
 IMPORT_RE = re.compile(
-    r"^\s+0x[0-9A-Fa-f]+\s+(\S+)"
+    r"^\s+(?:0x[0-9A-Fa-f]+\s+)?(\S+)"
     r"(?:\s+\[([^\]]+)\])?\s+\(from\s+([^\)]+)\)"
 )
 SDK_FUNCTION_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)")
@@ -191,6 +191,14 @@ def shim_exports(root: pathlib.Path | None) -> dict[str, set[str]]:
     return dict(collected)
 
 
+def guest_exports(binaries: Iterable[pathlib.Path]) -> set[str]:
+    """Collect symbols supplied by another image in the guest closure."""
+    collected: set[str] = set()
+    for binary in binaries:
+        collected.update(parse_exports(binary))
+    return collected
+
+
 def sdk_frameworks(sdk_root: pathlib.Path) -> set[str]:
     framework_root = sdk_root / "System" / "Library" / "Frameworks"
     return {
@@ -284,11 +292,14 @@ def classify(
     symbol: str,
     provider: str,
     weak: bool,
+    guest_export_symbols: set[str],
     exports: dict[str, set[str]],
     native_exports: dict[str, set[str]],
 ) -> tuple[str, str | None]:
     if provider == "<weak-def-coalesce>":
         return "linker-weak", None
+    if symbol in guest_export_symbols:
+        return "guest", None
     if provider in SYSTEM_PROVIDERS or provider.startswith("lib"):
         return "native", None
 
@@ -318,6 +329,7 @@ def audit(
     macos_sdk_root: pathlib.Path | None = None,
 ) -> dict[str, object]:
     binaries = guest_binaries(guest)
+    guest_export_symbols = guest_exports(binaries)
     exports = shim_exports(shim_root)
     available_frameworks = sdk_frameworks(sdk_root)
     native_exports = sdk_exports(sdk_root, available_frameworks)
@@ -342,6 +354,7 @@ def audit(
             str(record["symbol"]),
             str(record["provider"]),
             bool(record["weak"]),
+            guest_export_symbols,
             exports,
             native_exports,
         )
@@ -360,6 +373,7 @@ def audit(
         "macosSdkRoot": str(macos_sdk_root) if macos_sdk_root else None,
         "shimRoot": str(shim_root) if shim_root else None,
         "binaries": [relative_path(path, guest if guest.is_dir() else path.parent) for path in binaries],
+        "guestExportCount": len(guest_export_symbols),
         "summary": dict(sorted(counts.items())),
         "requiredMissing": len([record for record in missing if record["status"] == "required-missing"]),
         "optionalMissing": len([record for record in missing if record["status"] == "optional-missing"]),

@@ -5,6 +5,7 @@
  *
  * Module: contracts for profiles, shim resolution, providers and concurrency.
  * Changelog:
+ * - 2026-08-28: enforce AOT-only product execution planning.
  * - 2026-08-28: cover native augmentation, shim maturity and install-name routing.
  * - 2026-08-27: cover categorized shims and bounded worker execution.
  */
@@ -49,6 +50,7 @@ public:
     mosaic::exec::JITCapabilities capabilities() override {
         mosaic::exec::JITCapabilities result;
         result.jitEnabled = kind_ == mosaic::exec::ProviderKind::DebugJIT && prepared_;
+        result.fileBackedExec = kind_ == mosaic::exec::ProviderKind::AOT && prepared_;
         return result;
     }
 
@@ -175,16 +177,35 @@ int main() {
         exec::ProviderKind::AOT, "AOT", true, false));
     registry.registerProvider(std::make_shared<TestProvider>(
         exec::ProviderKind::Interpreter, "Interpreter", true, true));
+    registry.registerProvider(std::make_shared<TestProvider>(
+        exec::ProviderKind::DebugJIT, "Debug JIT", true, true));
     const auto snapshots = registry.snapshots();
-    require(snapshots.size() == 2 && !snapshots.front().prepared,
+    require(snapshots.size() == 3 && !snapshots.front().prepared,
             "provider registry exposes preparation state without side effects");
 
     runtime::ExecutionPlanner planner;
     auto plan = planner.plan(compatibility::CompatibilityState::PreparationRequired,
                              compatibility::ExecutionPreference::Auto, snapshots);
     require(!plan.isReady() && plan.provider == exec::ProviderKind::AOT &&
-                plan.requiresPreparation,
-            "auto planner selects AOT and reports required preparation");
+                plan.requiresPreparation && !plan.usesJIT,
+            "product planner selects AOT and reports required preparation");
+
+    plan = planner.plan(compatibility::CompatibilityState::Compatible,
+                        compatibility::ExecutionPreference::DebugJIT, snapshots);
+    require(plan.provider == exec::ProviderKind::AOT && plan.requiresPreparation &&
+                !plan.usesJIT,
+            "legacy DebugJIT preference cannot override the AOT-only product policy");
+
+    exec::ProviderRegistry noAOTRegistry;
+    noAOTRegistry.registerProvider(std::make_shared<TestProvider>(
+        exec::ProviderKind::Interpreter, "Interpreter", true, true));
+    noAOTRegistry.registerProvider(std::make_shared<TestProvider>(
+        exec::ProviderKind::DebugJIT, "Debug JIT", true, true));
+    plan = planner.plan(compatibility::CompatibilityState::Compatible,
+                        compatibility::ExecutionPreference::Auto,
+                        noAOTRegistry.snapshots());
+    require(!plan.isReady() && plan.provider == exec::ProviderKind::Unknown,
+            "product planner refuses interpreter/JIT fallback when AOT is absent");
 
     plan = planner.plan(compatibility::CompatibilityState::Unsupported,
                         compatibility::ExecutionPreference::Auto, snapshots);
@@ -193,8 +214,8 @@ int main() {
     runtime::ApplicationRuntime runtime;
     const auto runtimePlan = runtime.planExecution(report, registry);
     require(runtimePlan.provider == exec::ProviderKind::AOT &&
-                runtimePlan.requiresPreparation,
-            "application runtime exposes the shared execution planner");
+                runtimePlan.requiresPreparation && !runtimePlan.usesJIT,
+            "application runtime exposes the AOT-only shared execution planner");
 
     std::error_code error;
     std::filesystem::remove_all(root, error);

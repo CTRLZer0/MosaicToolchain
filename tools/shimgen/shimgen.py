@@ -35,21 +35,37 @@ OBJC_CLASS_PREFIX = "_OBJC_CLASS_$_"
 OBJC_METACLASS_PREFIX = "_OBJC_METACLASS_$_"
 IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SHIM_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+KNOWN_SHIMS = (
+    "CFN", "MC", "MH", "MHIT", "MI", "MosaicAppKitCompat", "MQ", "MS",
+    "MT", "MV", "MW", "MZ",
+)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="mosaic-shimgen", description=__doc__)
-    parser.add_argument(
+    input_group = parser.add_mutually_exclusive_group(required=True)
+    input_group.add_argument(
         "--diff",
-        required=True,
         type=Path,
         help="compatibility audit or api-diff report (JSON)",
+    )
+    input_group.add_argument(
+        "--empty",
+        action="store_true",
+        help="create empty generated sources for a normal guest-independent build",
     )
     parser.add_argument(
         "--out-dir",
         default="generated/shims",
         type=Path,
         help="output directory (default: generated/shims)",
+    )
+    parser.add_argument(
+        "--existing-source",
+        action="append",
+        default=[],
+        type=Path,
+        help="source file or directory whose existing exports must be excluded",
     )
     return parser.parse_args(argv)
 
@@ -122,31 +138,71 @@ def objc_class_name(symbol: str) -> str | None:
     return None
 
 
-def generated_class_names(records: Iterable[dict[str, object]]) -> list[str]:
+def existing_symbols(paths: Iterable[Path]) -> tuple[set[str], set[str]]:
+    """Find class/data declarations already supplied by hand-written shims."""
+    classes: set[str] = set()
+    data: set[str] = set()
+    class_re = re.compile(r"@(?:interface|implementation)\s+([A-Za-z_][A-Za-z0-9_]*)")
+    macro_re = re.compile(r"MOSAIC_[A-Z_]*STUB\(([A-Za-z_][A-Za-z0-9_]*)\)")
+    data_re = re.compile(
+        r"^\s*(?:NSString\s*\*|CFStringRef|void\s*\*|"
+        r"(?:const\s+)?(?:double|float|CGFloat|NSInteger|NSUInteger|CGPoint|CGSize|CGRect)"
+        r")\s+(?:const\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=",
+        re.MULTILINE,
+    )
+    for path in paths:
+        candidates = [path] if path.is_file() else [
+            candidate
+            for candidate in path.rglob("*")
+            if candidate.is_file() and candidate.suffix in {".c", ".cc", ".cpp", ".h", ".m", ".mm"}
+        ]
+        for candidate in candidates:
+            try:
+                contents = candidate.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            classes.update(match.group(1) for match in class_re.finditer(contents))
+            classes.update(match.group(1) for match in macro_re.finditer(contents))
+            data.update(match.group(1) for match in data_re.finditer(contents))
+    return classes, data
+
+
+def generated_class_names(
+    records: Iterable[dict[str, object]], excluded: set[str] | None = None
+) -> list[str]:
+    excluded = excluded or set()
     names = {
         name
         for record in records
         if str(record.get("kind")) in {"objc-class", "objc-metaclass"}
         for name in [objc_class_name(str(record.get("symbol", "")))]
-        if name is not None
+        if name is not None and name not in excluded
     }
     return sorted(names)
 
 
-def generated_data_names(records: Iterable[dict[str, object]]) -> list[str]:
+def generated_data_names(
+    records: Iterable[dict[str, object]], excluded: set[str] | None = None
+) -> list[str]:
+    excluded = excluded or set()
     names = {
         name
         for record in records
         if str(record.get("kind")) == "data-or-constant"
         for name in [source_identifier(str(record.get("symbol", "")))]
-        if name is not None
+        if name is not None and name not in excluded
     }
     return sorted(names)
 
 
-def source_for(shim: str, records: list[dict[str, object]]) -> str:
-    classes = generated_class_names(records)
-    data = generated_data_names(records)
+def source_for(
+    shim: str,
+    records: list[dict[str, object]],
+    existing_classes: set[str] | None = None,
+    existing_data: set[str] | None = None,
+) -> str:
+    classes = generated_class_names(records, existing_classes)
+    data = generated_data_names(records, existing_data)
     lines = [HEADER]
     lines.extend([
         "#import <Foundation/Foundation.h>",
@@ -215,8 +271,13 @@ def review_manifest(records: list[dict[str, object]]) -> str:
     return "\n".join(lines)
 
 
-def generate(report: dict[str, object], out_dir: Path) -> tuple[int, int, int]:
+def generate(
+    report: dict[str, object],
+    out_dir: Path,
+    existing_sources: Iterable[Path] = (),
+) -> tuple[int, int, int]:
     records = missing_records(report)
+    existing_classes, existing_data = existing_symbols(existing_sources)
     grouped: dict[str, list[dict[str, object]]] = collections.defaultdict(list)
     for record in records:
         shim = record.get("shim")
@@ -225,11 +286,14 @@ def generate(report: dict[str, object], out_dir: Path) -> tuple[int, int, int]:
 
     out_dir.mkdir(parents=True, exist_ok=True)
     generated = 0
-    for shim, shim_records in sorted(grouped.items()):
-        source = source_for(shim, shim_records)
+    shims = set(KNOWN_SHIMS)
+    shims.update(grouped)
+    for shim in sorted(shims):
+        shim_records = grouped.get(shim, [])
+        source = source_for(shim, shim_records, existing_classes, existing_data)
         (out_dir / source_name(shim)).write_text(source, encoding="utf-8")
-        generated += len(generated_class_names(shim_records))
-        generated += len(generated_data_names(shim_records))
+        generated += len(generated_class_names(shim_records, existing_classes))
+        generated += len(generated_data_names(shim_records, existing_data))
 
     review = [record for record in records if str(record.get("kind")) not in {
         "objc-class", "objc-metaclass", "data-or-constant",
@@ -241,8 +305,8 @@ def generate(report: dict[str, object], out_dir: Path) -> tuple[int, int, int]:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        report = read_report(args.diff)
-        total, generated, review = generate(report, args.out_dir)
+        report = {"imports": []} if args.empty else read_report(args.diff)
+        total, generated, review = generate(report, args.out_dir, args.existing_source)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"mosaic-shimgen: {error}", file=sys.stderr)
         return 2

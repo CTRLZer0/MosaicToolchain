@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -76,6 +75,38 @@ class ShimgenTests(unittest.TestCase):
         records = shimgen.missing_records(report)
         self.assertEqual(records[0]["symbol"], "_kExample")
         self.assertEqual(records[0]["kind"], "function-or-unknown")
+
+    def test_existing_shim_declarations_are_not_repeated(self) -> None:
+        report = {
+            "imports": [
+                {
+                    "symbol": "_OBJC_CLASS_$_NSBox",
+                    "kind": "objc-class",
+                    "shim": "MosaicAppKitCompat",
+                    "status": "required-missing",
+                },
+                {
+                    "symbol": "_NSAccessibilityHandleRole",
+                    "kind": "data-or-constant",
+                    "shim": "MosaicAppKitCompat",
+                    "status": "required-missing",
+                },
+            ]
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            existing = Path(temporary) / "Existing.m"
+            existing.write_text(
+                "MOSAIC_APPKIT_STUB(NSBox)\n"
+                "void* const NSAccessibilityHandleRole = 0;\n",
+                encoding="utf-8",
+            )
+            output = Path(temporary) / "generated"
+            total, generated, review = shimgen.generate(report, output, [existing])
+            source = (output / "MosaicAppKitCompat.generated.m").read_text(encoding="utf-8")
+
+        self.assertEqual((total, generated, review), (2, 0, 0))
+        self.assertNotIn("@interface NSBox", source)
+        self.assertNotIn("NSAccessibilityHandleRole", source)
 
 
 if __name__ == "__main__":

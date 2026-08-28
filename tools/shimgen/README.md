@@ -33,3 +33,7 @@ The generated `.m` files are grouped by provider shim, for example
 `MosaicAppKitCompat.generated.m` and `MC.generated.m`. Add them to the
 corresponding Xcode target only after reviewing the report. The generated
 files are build artifacts and should normally remain under `.build/`.
+
+The build script invokes `--empty` when no guest was selected. This keeps the
+generated source references valid without coupling a generic build to one
+application.

@@ -6,6 +6,7 @@
  * Module: default SDK/category mappings used by dependency inspection and
  * guest install-name routing.
  * Changelog:
+ * - 2026-08-29: classify Network, SystemConfiguration and DNS-SD as native network providers.
  * - 2026-08-28: avoid provider install-name copies on successful routing lookups.
  * - 2026-08-28: index components for allocation-free O(1)-average hot-path lookup.
  * - 2026-08-28: centralize mobile install-name policy and expose shim maturity.
@@ -52,11 +53,16 @@ ShimRegistry ShimRegistry::makeDefault() {
     // Pure forwarding: no install-name rewrite is requested. The runtime name
     // remains descriptive for compatibility reports while platform-specific
     // canonicalization stays a generic loader concern.
-    for (const auto component : {"QuartzCore", "AVFoundation", "UIKit", "Network",
+    for (const auto component : {"QuartzCore", "AVFoundation", "UIKit",
                                  "CoreImage", "CoreMedia", "IOSurface", "ImageIO"}) {
         add("system", component, component, ShimImplementation::NativeForwarded,
             ShimMaturity::Implemented,
             "Forwarded to the matching Apple host framework.");
+    }
+    for (const auto component : {"Network", "SystemConfiguration", "libdns_sd"}) {
+        add("network", component, component, ShimImplementation::NativeForwarded,
+            ShimMaturity::Implemented,
+            "Forwarded to Apple's native iOS networking service provider.");
     }
 
     // Native augmentation is the preferred shim shape: re-export the iOS
@@ -66,7 +72,7 @@ ShimRegistry ShimRegistry::makeDefault() {
         "Re-exports CoreFoundation and adds typed macOS-only symbols.");
     add("network", "CFNetwork", "@rpath/CFN.framework/CFN",
         ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
-        "Re-exports CFNetwork and adds missing desktop proxy/data symbols.");
+        "Re-exports CFNetwork and adds missing desktop proxy/data symbols; URL loading remains native.");
     add("graphics", "CoreGraphics", "@rpath/MT.framework/MT",
         ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
         "Re-exports CoreGraphics and supplies the supported desktop display surface.");
@@ -108,7 +114,7 @@ ShimRegistry ShimRegistry::makeDefault() {
         "Routes the guest AudioUnit identity to the native AudioToolbox implementation.");
     add("system", "libSystem.B", "@rpath/MSys.framework/MSys",
         ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
-        "Re-exports libSystem and layers Mosaic process/dynamic-loading compatibility.");
+        "Re-exports libSystem and layers Mosaic process, DNS, socket-policy and dynamic-loading compatibility.");
 
     // Mosaic-owned implementations.
     add("appkit", "AppKit", "@rpath/MosaicAppKitCompat.framework/MosaicAppKitCompat",

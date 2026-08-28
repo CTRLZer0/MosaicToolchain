@@ -35,6 +35,7 @@ IMPORT_RE = re.compile(
     r"^\s+0x[0-9A-Fa-f]+\s+(\S+)"
     r"(?:\s+\[([^\]]+)\])?\s+\(from\s+([^\)]+)\)"
 )
+SDK_FUNCTION_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)")
 
 # These names mirror the Mach-O rewrite table and the frameworks packaged by
 # scripts/build_mobile_host.sh. Values are the canonical binary that owns the
@@ -235,13 +236,41 @@ def sdk_exports(sdk_root: pathlib.Path, frameworks: set[str]) -> dict[str, set[s
     return collected
 
 
-def symbol_kind(symbol: str) -> str:
+def sdk_function_symbols(sdk_root: pathlib.Path) -> set[str]:
+    """Collect C function names from the macOS SDK headers.
+
+    TAPI ``.tbd`` files expose symbol names but do not reliably distinguish
+    data from functions. That distinction matters to shim generation: a data
+    symbol can be represented by a pointer-sized export, while a guessed
+    function prototype is unsafe. The public headers provide the missing type
+    information without relying on a macOS framework binary being available.
+    """
+    framework_root = sdk_root / "System" / "Library" / "Frameworks"
+    if not framework_root.exists():
+        return set()
+    functions: set[str] = set()
+    for header in framework_root.rglob("*"):
+        if not header.is_file() or header.suffix not in {".h", ".inc", ".r"}:
+            continue
+        try:
+            contents = header.read_text(errors="ignore")
+        except OSError:
+            continue
+        functions.update(match.group(1) for match in SDK_FUNCTION_RE.finditer(contents))
+    return functions
+
+
+def symbol_kind(symbol: str, function_symbols: set[str] | None = None) -> str:
     if symbol.startswith("_OBJC_CLASS_$_"):
         return "objc-class"
     if symbol.startswith("_OBJC_METACLASS_$_"):
         return "objc-metaclass"
     if symbol.startswith("_OBJC_IVAR_$_"):
         return "objc-ivar"
+    if function_symbols:
+        identifier = symbol[1:] if symbol.startswith("_") else symbol
+        if identifier in function_symbols:
+            return "function-or-unknown"
     if symbol.startswith("_k") or symbol.startswith("_NS"):
         return "data-or-constant"
     return "function-or-unknown"
@@ -282,11 +311,17 @@ def relative_path(path: pathlib.Path, root: pathlib.Path) -> str:
         return str(path)
 
 
-def audit(guest: pathlib.Path, shim_root: pathlib.Path | None, sdk_root: pathlib.Path) -> dict[str, object]:
+def audit(
+    guest: pathlib.Path,
+    shim_root: pathlib.Path | None,
+    sdk_root: pathlib.Path,
+    macos_sdk_root: pathlib.Path | None = None,
+) -> dict[str, object]:
     binaries = guest_binaries(guest)
     exports = shim_exports(shim_root)
     available_frameworks = sdk_frameworks(sdk_root)
     native_exports = sdk_exports(sdk_root, available_frameworks)
+    function_symbols = sdk_function_symbols(macos_sdk_root) if macos_sdk_root else set()
     imports: dict[tuple[str, str, bool], dict[str, object]] = {}
 
     for binary in binaries:
@@ -296,7 +331,7 @@ def audit(guest: pathlib.Path, shim_root: pathlib.Path | None, sdk_root: pathlib
                 "symbol": imported["symbol"],
                 "provider": imported["provider"],
                 "weak": imported["weak"],
-                "kind": symbol_kind(str(imported["symbol"])),
+                "kind": symbol_kind(str(imported["symbol"]), function_symbols),
                 "binaries": [],
             })
             record["binaries"].append(relative_path(binary, guest if guest.is_dir() else binary.parent))
@@ -322,6 +357,7 @@ def audit(guest: pathlib.Path, shim_root: pathlib.Path | None, sdk_root: pathlib
         "schemaVersion": 1,
         "guest": str(guest),
         "sdkRoot": str(sdk_root),
+        "macosSdkRoot": str(macos_sdk_root) if macos_sdk_root else None,
         "shimRoot": str(shim_root) if shim_root else None,
         "binaries": [relative_path(path, guest if guest.is_dir() else path.parent) for path in binaries],
         "summary": dict(sorted(counts.items())),
@@ -362,6 +398,11 @@ def main() -> int:
         type=pathlib.Path,
         help="iPhoneOS SDK root (defaults to xcrun --sdk iphoneos --show-sdk-path)",
     )
+    parser.add_argument(
+        "--macos-sdk-root",
+        type=pathlib.Path,
+        help="macOS SDK root used to identify C functions from public headers",
+    )
     parser.add_argument("--output", type=pathlib.Path, help="Write the complete JSON report")
     parser.add_argument("--summary", action="store_true", help="Print a compact report")
     parser.add_argument(
@@ -375,7 +416,10 @@ def main() -> int:
         sdk_root = args.sdk_root or pathlib.Path(
             run(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"]).strip()
         )
-        report = audit(args.guest, args.shim_root, sdk_root)
+        macos_sdk_root = args.macos_sdk_root or pathlib.Path(
+            run(["xcrun", "--sdk", "macosx", "--show-sdk-path"]).strip()
+        )
+        report = audit(args.guest, args.shim_root, sdk_root, macos_sdk_root)
     except (OSError, RuntimeError) as error:
         print(f"audit_guest_compatibility: {error}", file=sys.stderr)
         return 2

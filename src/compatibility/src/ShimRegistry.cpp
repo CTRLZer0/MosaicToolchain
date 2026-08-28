@@ -3,8 +3,10 @@
  * Copyright (C) 2026 Mosaic contributors.
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Module: default SDK/category mappings used by dependency inspection.
+ * Module: default SDK/category mappings used by dependency inspection and
+ * guest install-name routing.
  * Changelog:
+ * - 2026-08-28: centralize mobile install-name policy and expose shim maturity.
  * - 2026-08-27: initial category-aware registry.
  */
 #include <mosaic/compatibility/ShimRegistry.h>
@@ -13,42 +15,142 @@
 
 namespace mosaic::compatibility {
 
+namespace {
+
+std::string componentFromInstallName(std::string_view installName) {
+    const auto framework = installName.find(".framework/");
+    if (framework != std::string_view::npos) {
+        const auto slash = installName.rfind('/', framework);
+        const auto begin = slash == std::string_view::npos ? 0 : slash + 1;
+        return std::string(installName.substr(begin, framework - begin));
+    }
+
+    const auto slash = installName.rfind('/');
+    const auto begin = slash == std::string_view::npos ? 0 : slash + 1;
+    auto component = std::string(installName.substr(begin));
+    if (component.size() > 6 && component.ends_with(".dylib")) {
+        component.resize(component.size() - 6);
+    }
+    return component;
+}
+
+}  // namespace
+
 ShimRegistry ShimRegistry::makeDefault() {
     ShimRegistry registry;
     const auto add = [&registry](std::string category, std::string component,
                                  std::string runtimeInstallName,
                                  ShimImplementation implementation,
+                                 ShimMaturity maturity,
                                  std::string notes) {
         registry.registerShim({"apple-ios", std::move(category), std::move(component),
-                               std::move(runtimeInstallName), implementation, std::move(notes)});
+                               std::move(runtimeInstallName), implementation, maturity,
+                               std::move(notes)});
     };
 
-    for (const auto component : {"Foundation", "CoreFoundation", "CoreGraphics", "QuartzCore",
-                                 "Metal", "Security", "Network", "CFNetwork", "AVFoundation",
-                                 "UIKit", "CoreText", "CoreVideo"}) {
+    // Pure forwarding: no install-name rewrite is requested. The runtime name
+    // remains descriptive for compatibility reports while platform-specific
+    // canonicalization stays a generic loader concern.
+    for (const auto component : {"QuartzCore", "AVFoundation", "UIKit", "Network",
+                                 "CoreImage", "CoreMedia", "IOSurface", "ImageIO"}) {
         add("system", component, component, ShimImplementation::NativeForwarded,
+            ShimMaturity::Implemented,
             "Forwarded to the matching Apple host framework.");
     }
-    add("appkit", "AppKit", "@rpath/MosaicAppKitCompat.framework/MosaicAppKitCompat",
-        ShimImplementation::MosaicReimplementation, "AppKit surface backed by Mosaic.");
-    for (const auto component : {"Cocoa", "CoreServices", "Carbon"}) {
-        add("desktop-services", component, "@rpath/MC.framework/MC",
-            ShimImplementation::CompatibilityFallback,
-            "Desktop API surface is currently a compatibility fallback.");
-    }
-    add("graphics", "OpenGL", "@rpath/M8.framework/M8",
-        ShimImplementation::MosaicReimplementation, "Legacy OpenGL surface routed to the graphics backend.");
+
+    // Native augmentation is the preferred shim shape: re-export the iOS
+    // framework and add only the typed macOS symbols that are genuinely absent.
+    add("foundation", "CoreFoundation", "@rpath/MS.framework/MS",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports CoreFoundation and adds typed macOS-only symbols.");
+    add("network", "CFNetwork", "@rpath/CFN.framework/CFN",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports CFNetwork and adds missing desktop proxy/data symbols.");
+    add("graphics", "CoreGraphics", "@rpath/MT.framework/MT",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports CoreGraphics and supplies the supported desktop display surface.");
+    add("foundation", "Foundation", "@rpath/MY.framework/MY",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports Foundation and provides selected macOS-only classes and symbols.");
+    add("security", "Security", "@rpath/MU.framework/MU",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports Security and provides selected desktop authorization/keychain APIs.");
+    add("graphics", "Metal", "@rpath/MW.framework/MW",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports Metal and fills guest-visible desktop symbol gaps.");
+    add("graphics", "CoreVideo", "@rpath/MV.framework/MV",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports CoreVideo and provides the supported CVDisplayLink compatibility surface.");
+    add("graphics", "CoreText", "@rpath/MX.framework/MX",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports CoreText and adds missing macOS exports.");
+    add("authentication", "AuthenticationServices", "@rpath/NU.framework/NU",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports AuthenticationServices and adds missing macOS exports.");
+    add("authentication", "SafariServices", "@rpath/NV.framework/NV",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports SafariServices and adds missing macOS exports.");
+    add("authentication", "LocalAuthenticationEmbeddedUI", "@rpath/NW.framework/NW",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports the iOS framework and adds guest-visible macOS exports.");
+    add("location", "CoreLocation", "@rpath/NX.framework/NX",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports CoreLocation and supplies missing macOS data symbols.");
+    add("graphics", "ColorSync", "@rpath/ColorSync.framework/ColorSync",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Provides a distinct re-export identity for macOS ColorSync imports.");
     add("hardware", "IOKit", "@rpath/MI.framework/MI",
-        ShimImplementation::CompatibilityFallback,
-        "Hardware API surface is currently a compatibility fallback.");
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports IOKit and provides the supported desktop IODisplay surface.");
     add("audio", "AudioUnit", "@rpath/MH.framework/MH",
-        ShimImplementation::MosaicReimplementation, "AudioUnit calls routed to AudioToolbox where available.");
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Routes the guest AudioUnit identity to the native AudioToolbox implementation.");
+    add("system", "libSystem.B", "@rpath/MSys.framework/MSys",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports libSystem and layers Mosaic process/dynamic-loading compatibility.");
+
+    // Mosaic-owned implementations.
+    add("appkit", "AppKit", "@rpath/MosaicAppKitCompat.framework/MosaicAppKitCompat",
+        ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
+        "AppKit surface translated through Mosaic and native UIKit presentation.");
+    add("graphics", "OpenGL", "@rpath/M8.framework/M8",
+        ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
+        "Legacy OpenGL surface routed through Mosaic's graphics compatibility backend.");
+
+    // Desktop frameworks that currently exist primarily to keep the loader and
+    // application bootstrap moving. These must remain visibly classified as
+    // fallbacks until their guest-observable behavior is implemented.
+    const auto fallback = [&add](std::string component, std::string runtimeInstallName,
+                                 std::string category = "desktop-services") {
+        add(std::move(category), std::move(component), std::move(runtimeInstallName),
+            ShimImplementation::CompatibilityFallback, ShimMaturity::Fallback,
+            "Desktop API surface is present as a compatibility fallback; behavior is incomplete.");
+    };
+    fallback("Cocoa", "@rpath/M0.framework/M0", "appkit");
+    fallback("ApplicationServices", "@rpath/M1.framework/M1");
+    fallback("Carbon", "@rpath/M2.framework/M2");
+    fallback("CoreWLAN", "@rpath/M3.framework/M3", "network");
+    fallback("DiskArbitration", "@rpath/M4.framework/M4", "storage");
+    fallback("ForceFeedback", "@rpath/M5.framework/M5", "input");
+    fallback("IOBluetooth", "@rpath/M6.framework/M6", "hardware");
+    fallback("OpenDirectory", "@rpath/M7.framework/M7", "directory-services");
+    fallback("Quartz", "@rpath/M9.framework/M9", "graphics");
+    fallback("ScreenCaptureKit", "@rpath/MA.framework/MA", "media");
+    fallback("SecurityInterface", "@rpath/MB.framework/MB", "security");
+    fallback("ServiceManagement", "@rpath/MD.framework/MD", "system");
+    fallback("CoreServices", "@rpath/MJ.framework/MJ");
+    fallback("libsandbox.1", "@rpath/MK.framework/MK", "system");
+    fallback("libcups.2", "@rpath/ME.framework/ME", "printing");
+    fallback("libpmenergy", "@rpath/MF.framework/MF", "power");
+    fallback("libpmsample", "@rpath/MG.framework/MG", "power");
+
     add("media", "CoreMediaIO", "@rpath/MQ.framework/MQ",
-        ShimImplementation::CompatibilityFallback,
-        "Capture API surface is currently a compatibility fallback with no devices.");
+        ShimImplementation::CompatibilityFallback, ShimMaturity::StubOnly,
+        "CoreMediaIO is currently a no-device typed stub surface.");
     add("input", "HIToolbox", "@rpath/MHIT.framework/MHIT",
-        ShimImplementation::CompatibilityFallback,
-        "HIToolbox API surface is currently a compatibility fallback.");
+        ShimImplementation::CompatibilityFallback, ShimMaturity::FunctionalSubset,
+        "Implements the TIS/CFBundle surface required by supported desktop input clients.");
+
     return registry;
 }
 
@@ -72,11 +174,37 @@ const ShimDescriptor* ShimRegistry::resolve(std::string_view component) const {
     return found == descriptors_.end() ? nullptr : &*found;
 }
 
+const ShimDescriptor* ShimRegistry::resolveInstallName(std::string_view installName) const {
+    return resolve(componentFromInstallName(installName));
+}
+
+std::optional<std::string> ShimRegistry::replacementForInstallName(
+    std::string_view installName) const {
+    const auto* descriptor = resolveInstallName(installName);
+    if (descriptor == nullptr ||
+        descriptor->implementation == ShimImplementation::NativeForwarded ||
+        descriptor->runtimeInstallName.empty()) {
+        return std::nullopt;
+    }
+    return descriptor->runtimeInstallName;
+}
+
 const char* shimImplementationName(ShimImplementation implementation) {
     switch (implementation) {
         case ShimImplementation::NativeForwarded: return "Native forwarded";
+        case ShimImplementation::NativeAugmented: return "Native augmented";
         case ShimImplementation::MosaicReimplementation: return "Mosaic reimplementation";
         case ShimImplementation::CompatibilityFallback: return "Compatibility fallback";
+    }
+    return "Unknown";
+}
+
+const char* shimMaturityName(ShimMaturity maturity) {
+    switch (maturity) {
+        case ShimMaturity::Implemented: return "Implemented";
+        case ShimMaturity::FunctionalSubset: return "Functional subset";
+        case ShimMaturity::Fallback: return "Fallback";
+        case ShimMaturity::StubOnly: return "Stub only";
     }
     return "Unknown";
 }

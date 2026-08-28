@@ -6,30 +6,30 @@
  * Module: default SDK/category mappings used by dependency inspection and
  * guest install-name routing.
  * Changelog:
+ * - 2026-08-28: index components for allocation-free O(1)-average hot-path lookup.
  * - 2026-08-28: centralize mobile install-name policy and expose shim maturity.
  * - 2026-08-27: initial category-aware registry.
  */
 #include <mosaic/compatibility/ShimRegistry.h>
 
-#include <algorithm>
-
 namespace mosaic::compatibility {
 
 namespace {
 
-std::string componentFromInstallName(std::string_view installName) {
+std::string_view componentFromInstallName(std::string_view installName) {
     const auto framework = installName.find(".framework/");
     if (framework != std::string_view::npos) {
         const auto slash = installName.rfind('/', framework);
         const auto begin = slash == std::string_view::npos ? 0 : slash + 1;
-        return std::string(installName.substr(begin, framework - begin));
+        return installName.substr(begin, framework - begin);
     }
 
     const auto slash = installName.rfind('/');
     const auto begin = slash == std::string_view::npos ? 0 : slash + 1;
-    auto component = std::string(installName.substr(begin));
-    if (component.size() > 6 && component.ends_with(".dylib")) {
-        component.resize(component.size() - 6);
+    auto component = installName.substr(begin);
+    constexpr std::string_view kDylibSuffix = ".dylib";
+    if (component.size() > kDylibSuffix.size() && component.ends_with(kDylibSuffix)) {
+        component.remove_suffix(kDylibSuffix.size());
     }
     return component;
 }
@@ -155,23 +155,23 @@ ShimRegistry ShimRegistry::makeDefault() {
 }
 
 void ShimRegistry::registerShim(ShimDescriptor descriptor) {
-    const auto existing = std::find_if(descriptors_.begin(), descriptors_.end(),
-                                       [&](const auto& item) {
-        return item.component == descriptor.component;
-    });
-    if (existing == descriptors_.end()) {
-        descriptors_.push_back(std::move(descriptor));
-    } else {
-        *existing = std::move(descriptor);
+    if (const auto found = componentIndex_.find(descriptor.component);
+        found != componentIndex_.end()) {
+        descriptors_[found->second] = std::move(descriptor);
+        // Component identity is unchanged because the lookup above used the
+        // incoming component as the key. The index therefore remains valid.
+        return;
     }
+
+    const size_t index = descriptors_.size();
+    descriptors_.push_back(std::move(descriptor));
+    componentIndex_.emplace(descriptors_[index].component, index);
 }
 
 const ShimDescriptor* ShimRegistry::resolve(std::string_view component) const {
-    const auto found = std::find_if(descriptors_.begin(), descriptors_.end(),
-                                    [&](const auto& item) {
-        return item.component == component;
-    });
-    return found == descriptors_.end() ? nullptr : &*found;
+    const auto found = componentIndex_.find(component);
+    if (found == componentIndex_.end() || found->second >= descriptors_.size()) return nullptr;
+    return &descriptors_[found->second];
 }
 
 const ShimDescriptor* ShimRegistry::resolveInstallName(std::string_view installName) const {

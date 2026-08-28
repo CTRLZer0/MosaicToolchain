@@ -6,14 +6,18 @@
  * Module: declarative mapping between simulated SDK components and their
  * native, augmented, Mosaic-owned or fallback implementation.
  * Changelog:
+ * - 2026-08-28: add allocation-free hashed component/install-name lookup.
  * - 2026-08-28: split routing strategy from maturity and add install-name lookup.
  * - 2026-08-27: initial category-aware registry and implementation states.
  */
 #pragma once
 
+#include <cstddef>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace mosaic::compatibility {
@@ -51,6 +55,18 @@ struct ShimDescriptor {
     std::string notes;
 };
 
+struct ShimStringHash {
+    using is_transparent = void;
+
+    size_t operator()(std::string_view value) const noexcept {
+        return std::hash<std::string_view>{}(value);
+    }
+
+    size_t operator()(const std::string& value) const noexcept {
+        return (*this)(std::string_view(value));
+    }
+};
+
 /// Resolves guest SDK components and install names to their compatibility
 /// providers. Policy is data-driven so mobile-host Mach-O mechanics never need
 /// app- or framework-specific routing branches.
@@ -73,6 +89,7 @@ public:
 
 private:
     std::vector<ShimDescriptor> descriptors_;
+    std::unordered_map<std::string, size_t, ShimStringHash, std::equal_to<>> componentIndex_;
 };
 
 const char* shimImplementationName(ShimImplementation implementation);

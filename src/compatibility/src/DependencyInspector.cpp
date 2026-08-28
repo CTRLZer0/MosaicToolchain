@@ -5,6 +5,7 @@
  *
  * Module: dependency resolution and SDK-shim classification.
  * Changelog:
+ * - 2026-08-28: consume centralized install-name policy and report shim maturity.
  * - 2026-08-27: connect inspection to the category-aware shim registry.
  */
 #include <mosaic/compatibility/DependencyInspector.h>
@@ -19,22 +20,6 @@ namespace {
 
 bool startsWith(std::string_view value, std::string_view prefix) {
     return value.size() >= prefix.size() && value.substr(0, prefix.size()) == prefix;
-}
-
-std::string frameworkComponent(std::string_view installName) {
-    const auto framework = installName.find(".framework/");
-    if (framework != std::string_view::npos) {
-        const auto slash = installName.rfind('/', framework);
-        const auto begin = slash == std::string_view::npos ? 0 : slash + 1;
-        return std::string(installName.substr(begin, framework - begin));
-    }
-    const auto slash = installName.rfind('/');
-    const auto begin = slash == std::string_view::npos ? 0 : slash + 1;
-    auto component = std::string(installName.substr(begin));
-    if (component.size() > 6 && component.ends_with(".dylib")) {
-        component.resize(component.size() - 6);
-    }
-    return component;
 }
 
 std::optional<std::filesystem::path> embeddedPath(const std::filesystem::path& bundle,
@@ -60,6 +45,15 @@ std::optional<std::filesystem::path> embeddedPath(const std::filesystem::path& b
     return std::nullopt;
 }
 
+std::string shimReason(const ShimDescriptor& shim) {
+    std::string reason = shim.notes;
+    if (!reason.empty() && reason.back() != ' ') reason += ' ';
+    reason += "Maturity: ";
+    reason += shimMaturityName(shim.maturity);
+    reason += '.';
+    return reason;
+}
+
 }  // namespace
 
 DependencyInspector::DependencyInspector() : registry_(ShimRegistry::makeDefault()) {}
@@ -82,11 +76,12 @@ core::Status DependencyInspector::inspect(const std::string& bundlePath,
     for (const auto& installName : installNames) {
         DependencyRecord record;
         record.installName = installName;
-        const auto component = frameworkComponent(installName);
-        const auto* shim = registry_.resolve(component);
+        const auto* shim = registry_.resolveInstallName(installName);
         if (shim != nullptr) {
             record.sdk = shim->sdk;
             record.category = shim->category;
+            record.implementation = shim->implementation;
+            record.maturity = shim->maturity;
         }
 
         if (const auto path = embeddedPath(bundle, installName); path.has_value()) {
@@ -99,17 +94,23 @@ core::Status DependencyInspector::inspect(const std::string& bundlePath,
         } else if (shim != nullptr &&
                    shim->implementation == ShimImplementation::MosaicReimplementation) {
             record.disposition = DependencyDisposition::MosaicImplemented;
-            record.reason = shim->notes;
+            record.resolvedPath = shim->runtimeInstallName;
+            record.reason = shimReason(*shim);
+        } else if (shim != nullptr &&
+                   shim->implementation == ShimImplementation::NativeAugmented) {
+            record.disposition = DependencyDisposition::NativeAugmented;
+            record.resolvedPath = shim->runtimeInstallName;
+            record.reason = shimReason(*shim);
         } else if (shim != nullptr &&
                    shim->implementation == ShimImplementation::NativeForwarded) {
             record.disposition = DependencyDisposition::NativeForwarded;
             record.resolvedPath = shim->runtimeInstallName;
-            record.reason = shim->notes;
+            record.reason = shimReason(*shim);
         } else if (shim != nullptr &&
                    shim->implementation == ShimImplementation::CompatibilityFallback) {
             record.disposition = DependencyDisposition::CompatibilityFallback;
             record.resolvedPath = shim->runtimeInstallName;
-            record.reason = shim->notes;
+            record.reason = shimReason(*shim);
         } else if (startsWith(installName, "/System/Library/") ||
                    startsWith(installName, "/usr/lib/")) {
             record.disposition = DependencyDisposition::HostProvided;
@@ -128,6 +129,7 @@ const char* dependencyDispositionName(DependencyDisposition disposition) {
     switch (disposition) {
         case DependencyDisposition::HostProvided: return "Host provided";
         case DependencyDisposition::NativeForwarded: return "Native forwarded";
+        case DependencyDisposition::NativeAugmented: return "Native augmented";
         case DependencyDisposition::MosaicImplemented: return "Mosaic implemented";
         case DependencyDisposition::CompatibilityFallback: return "Compatibility fallback";
         case DependencyDisposition::Embedded: return "Embedded";

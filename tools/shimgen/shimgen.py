@@ -195,6 +195,13 @@ def generated_data_names(
     return sorted(names)
 
 
+def data_declaration(name: str) -> str:
+    """Return a declaration compatible with the common Apple data ABIs."""
+    if name.startswith(("kAX", "kCF", "kMD", "kOD", "kSec", "kTIS")):
+        return f"CFStringRef const {name}"
+    return f"const void* const {name}"
+
+
 def source_for(
     shim: str,
     records: list[dict[str, object]],
@@ -204,8 +211,10 @@ def source_for(
     classes = generated_class_names(records, existing_classes)
     data = generated_data_names(records, existing_data)
     lines = [HEADER]
+    lines.extend(["#import <Foundation/Foundation.h>"])
+    if any(name.startswith(("kAX", "kCF", "kMD", "kOD", "kSec", "kTIS")) for name in data):
+        lines.append("#import <CoreFoundation/CoreFoundation.h>")
     lines.extend([
-        "#import <Foundation/Foundation.h>",
         "",
         "// This file contains only loader-safe fallbacks. Stateful behavior belongs",
         "// in the category-specific compatibility implementation, not here.",
@@ -224,7 +233,7 @@ def source_for(
         for name in data:
             lines.append(
                 f'__attribute__((used, visibility("default"))) '
-                f"const void* const {name} = NULL;"
+                f"{data_declaration(name)} = NULL;"
             )
         lines.append("")
     if not classes and not data:

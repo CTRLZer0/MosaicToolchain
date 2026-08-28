@@ -21,6 +21,10 @@ class ShimgenTests(unittest.TestCase):
         self.assertEqual(shimgen.source_identifier("_kTISPropertyLocalizedName"), "kTISPropertyLocalizedName")
         self.assertEqual(shimgen.source_identifier("__NSAppendToKillRing"), "_NSAppendToKillRing")
         self.assertIsNone(shimgen.source_identifier("_$s7SwiftUI4TextVMn"))
+        self.assertEqual(
+            shimgen.data_declaration("kTISPropertyLocalizedName"),
+            "CFStringRef const kTISPropertyLocalizedName",
+        )
 
     def test_generation_keeps_functions_out_of_source(self) -> None:
         report = {

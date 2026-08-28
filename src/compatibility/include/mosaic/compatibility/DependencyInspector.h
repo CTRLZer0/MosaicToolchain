@@ -5,10 +5,12 @@
  *
  * Module: dependency resolution and SDK-shim classification.
  * Changelog:
+ * - 2026-08-28: expose augmented-native routing and shim maturity in reports.
  * - 2026-08-27: connect inspection to the category-aware shim registry.
  */
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,6 +23,7 @@ namespace mosaic::compatibility {
 enum class DependencyDisposition {
     HostProvided,
     NativeForwarded,
+    NativeAugmented,
     MosaicImplemented,
     CompatibilityFallback,
     Embedded,
@@ -35,6 +38,8 @@ struct DependencyRecord {
     std::string sdk;
     std::string category;
     DependencyDisposition disposition = DependencyDisposition::Missing;
+    std::optional<ShimImplementation> implementation;
+    std::optional<ShimMaturity> maturity;
     std::string reason;
 };
 

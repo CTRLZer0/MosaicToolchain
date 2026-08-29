@@ -7,6 +7,7 @@
  * macOS bundle plugins and Python .mosaicplugin packages. Plugins are never
  * loaded into Studio's process and are disabled until explicitly approved.
  * Changelog:
+ * - 2026-08-30: expose deterministic fingerprinting for pre-spawn revalidation.
  * - 2026-08-30: bind approval to a deterministic SHA-256 package fingerprint.
  * - 2026-08-30: require explicit approval for newly discovered plugins.
  * - 2026-08-30: initial manifest validation and runtime resolution.
@@ -216,7 +217,7 @@ final class PluginCatalog: ObservableObject {
         }
     }
 
-    private nonisolated static func packageFingerprint(root: URL) throws -> String {
+    nonisolated static func packageFingerprint(root: URL) throws -> String {
         let fileManager = FileManager.default
         let root = root.standardizedFileURL.resolvingSymlinksInPath()
         guard let enumerator = fileManager.enumerator(

@@ -5,12 +5,17 @@
  *
  * Module: project validation, filesystem I/O and enum conversion.
  * Changelog:
+ * - 2026-08-30: validate UTF-8/NUL/field bounds and persist projects atomically.
  * - 2026-08-30: preserve precise validation errors on save.
  * - 2026-08-30: initial portable codec shared by GUI, CLI and mobile engine.
  */
 #include <mosaic/compatibility/SupportProject.h>
 
+#include "AtomicFile.h"
+#include "TextValidation.h"
+
 #include <fstream>
+#include <span>
 #include <unordered_set>
 
 namespace mosaic::compatibility {
@@ -18,6 +23,27 @@ namespace mosaic::compatibility {
 namespace {
 void setError(SupportProjectError* error, SupportProjectError value) {
     if (error != nullptr) *error = value;
+}
+
+bool validProjectText(const SupportProjectDocument& project) {
+    using detail::isValidTextField;
+    if (!isValidTextField(project.name, kSupportProjectMaxNameBytes, false) ||
+        !isValidTextField(project.identifier, kSupportProjectMaxIdentifierBytes, false) ||
+        !isValidTextField(project.version, kSupportProjectMaxVersionBytes, false) ||
+        !isValidTextField(project.minimumMosaicVersion, kSupportProjectMaxVersionBytes, false)) {
+        return false;
+    }
+
+    for (const auto& shim : project.shims) {
+        if (!isValidTextField(shim.sdk, kSupportProjectMaxSdkBytes, false) ||
+            !isValidTextField(shim.category, kSupportProjectMaxCategoryBytes, false) ||
+            !isValidTextField(shim.component, kSupportProjectMaxComponentBytes, false) ||
+            !isValidTextField(shim.runtimeInstallName, kSupportProjectMaxInstallNameBytes, true) ||
+            !isValidTextField(shim.notes, kSupportProjectMaxNotesBytes, true)) {
+            return false;
+        }
+    }
+    return true;
 }
 }  // namespace
 
@@ -28,18 +54,14 @@ bool SupportProjectCodec::validate(const SupportProjectDocument& project,
         setError(error, SupportProjectError::UnsupportedVersion);
         return false;
     }
-    if (project.name.empty() || project.identifier.empty() || project.version.empty() ||
-        project.minimumMosaicVersion.empty() || project.shims.size() > kSupportProjectMaxShims) {
+    if (project.shims.size() > kSupportProjectMaxShims || !validProjectText(project)) {
         setError(error, SupportProjectError::InvalidField);
         return false;
     }
+
     std::unordered_set<std::string_view> components;
     components.reserve(project.shims.size());
     for (const auto& shim : project.shims) {
-        if (shim.sdk.empty() || shim.category.empty() || shim.component.empty()) {
-            setError(error, SupportProjectError::InvalidField);
-            return false;
-        }
         if (!components.emplace(shim.component).second) {
             setError(error, SupportProjectError::DuplicateComponent);
             return false;
@@ -76,12 +98,13 @@ bool SupportProjectCodec::save(const std::filesystem::path& path,
     setError(error, SupportProjectError::None);
     if (!validate(project, error)) return false;
     const std::string json = encode(project);
-    if (json.empty()) {
-        setError(error, SupportProjectError::InvalidField);
+    if (json.empty() || json.size() > kSupportProjectMaxBytes) {
+        setError(error, json.size() > kSupportProjectMaxBytes
+                            ? SupportProjectError::TooLarge
+                            : SupportProjectError::InvalidField);
         return false;
     }
-    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-    if (!stream || !stream.write(json.data(), static_cast<std::streamsize>(json.size()))) {
+    if (!detail::writeFileAtomically(path, std::span<const char>(json.data(), json.size()))) {
         setError(error, SupportProjectError::Io);
         return false;
     }

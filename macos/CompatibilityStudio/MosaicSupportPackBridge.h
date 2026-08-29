@@ -12,4 +12,9 @@ FOUNDATION_EXPORT BOOL MosaicCompileSupportProjectData(
     NSURL *outputURL,
     NSError * _Nullable * _Nullable error);
 
+/// Returns the compiled shim baseline using the same descriptor schema as the
+/// shared Swift authoring model. Studio never maintains a duplicate framework list.
+FOUNDATION_EXPORT NSData * _Nullable MosaicBuiltInShimDescriptorsJSON(
+    NSError * _Nullable * _Nullable error);
+
 NS_ASSUME_NONNULL_END

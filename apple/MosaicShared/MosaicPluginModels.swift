@@ -6,6 +6,7 @@
  * Module: language-neutral plugin metadata shared by native macOS bundles,
  * Python packages and Compatibility Studio. Execution policy stays platform-local.
  * Changelog:
+ * - 2026-08-30: bind local enable grants to immutable package fingerprints.
  * - 2026-08-30: initial native/Python plugin schema and capability model.
  */
 import Foundation
@@ -107,17 +108,22 @@ public struct MosaicInstalledPlugin: Identifiable, Hashable, Sendable {
     public var id: String { manifest.identifier }
     public var manifest: MosaicPluginManifest
     public var rootURL: URL
+    /// SHA-256 over the validated plugin package. A changed package receives a
+    /// different local approval identity even when its manifest ID is reused.
+    public var approvalFingerprint: String
     public var isEnabled: Bool
     public var validationMessage: String?
 
     public init(
         manifest: MosaicPluginManifest,
         rootURL: URL,
-        isEnabled: Bool = true,
+        approvalFingerprint: String = "",
+        isEnabled: Bool = false,
         validationMessage: String? = nil
     ) {
         self.manifest = manifest
         self.rootURL = rootURL
+        self.approvalFingerprint = approvalFingerprint
         self.isEnabled = isEnabled
         self.validationMessage = validationMessage
     }

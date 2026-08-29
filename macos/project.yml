@@ -17,6 +17,9 @@ targets:
       - path: CompatibilityStudio
       - path: ../apple/MosaicShared
       - path: ../src/compatibility/src/SupportPack.cpp
+      - path: ../src/compatibility/src/SupportProject.cpp
+      - path: ../src/compatibility/src/SupportProjectJson.cpp
+      - path: ../src/compatibility/src/CompatibilityLearning.cpp
       - path: ../src/compatibility/src/ShimRegistry.cpp
     settings:
       base:

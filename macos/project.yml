@@ -16,6 +16,8 @@ targets:
     sources:
       - path: CompatibilityStudio
       - path: ../apple/MosaicShared
+      - path: ../src/compatibility/src/AtomicFile.cpp
+      - path: ../src/compatibility/src/TextValidation.cpp
       - path: ../src/compatibility/src/SupportPack.cpp
       - path: ../src/compatibility/src/SupportProject.cpp
       - path: ../src/compatibility/src/SupportProjectJson.cpp

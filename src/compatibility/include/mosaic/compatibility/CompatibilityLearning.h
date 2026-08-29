@@ -1,0 +1,100 @@
+/*
+ * Mosaic — portable compatibility learning engine.
+ * Copyright (C) 2026 Mosaic contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Module: aggregates runtime evidence and produces reviewable compatibility
+ * suggestions without downloading or generating native executable code.
+ * Changelog:
+ * - 2026-08-30: initial log learning, persistence and confidence scoring.
+ */
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include <mosaic/compatibility/ShimRegistry.h>
+
+namespace mosaic::compatibility {
+
+inline constexpr size_t kCompatibilityKnowledgeMaxEntries = 100000;
+
+enum class RuntimeObservationKind : uint8_t {
+    MissingDependency,
+    MissingSymbol,
+    MissingSelector,
+    FallbackHit,
+    LaunchSuccess,
+    LaunchFailure,
+    Crash,
+};
+
+struct RuntimeObservation {
+    RuntimeObservationKind kind = RuntimeObservationKind::LaunchFailure;
+    std::string component;
+    std::string subject;
+    std::string detail;
+    uint32_t weight = 1;
+};
+
+struct CompatibilityKnowledgeEntry {
+    RuntimeObservationKind kind = RuntimeObservationKind::LaunchFailure;
+    std::string component;
+    std::string subject;
+    std::string detail;
+    uint64_t hits = 0;
+};
+
+enum class CompatibilitySuggestionKind : uint8_t {
+    DependencyProvider,
+    SymbolSurface,
+    SelectorSurface,
+    FallbackReplacement,
+    StabilityInvestigation,
+};
+
+struct CompatibilitySuggestion {
+    CompatibilitySuggestionKind kind = CompatibilitySuggestionKind::StabilityInvestigation;
+    std::string component;
+    std::string subject;
+    double confidence = 0.0;
+    uint64_t evidenceCount = 0;
+    bool automatic = false;
+    std::string rationale;
+};
+
+class CompatibilityKnowledgeBase {
+public:
+    void clear();
+    void observe(RuntimeObservation observation);
+
+    /// Recognizes generic loader/runtime failure signatures. Returns true when
+    /// the line contributed evidence and false for unrelated output.
+    bool ingestLogLine(std::string_view line);
+
+    std::vector<CompatibilitySuggestion> suggestions(const ShimRegistry& registry) const;
+
+    bool load(const std::filesystem::path& path);
+    bool save(const std::filesystem::path& path) const;
+
+    const std::vector<CompatibilityKnowledgeEntry>& entries() const noexcept { return entries_; }
+    uint64_t totalEvidence() const noexcept { return totalEvidence_; }
+
+private:
+    static std::string makeKey(RuntimeObservationKind kind, std::string_view component,
+                               std::string_view subject);
+
+    std::vector<CompatibilityKnowledgeEntry> entries_;
+    std::unordered_map<std::string, size_t> index_;
+    uint64_t totalEvidence_ = 0;
+};
+
+const char* runtimeObservationKindName(RuntimeObservationKind kind) noexcept;
+const char* compatibilitySuggestionKindName(CompatibilitySuggestionKind kind) noexcept;
+
+}  // namespace mosaic::compatibility

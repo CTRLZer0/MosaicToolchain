@@ -7,8 +7,10 @@
  * A plugin crash never occurs inside Studio; stdin/stdout use one bounded,
  * length-prefixed JSON request/response frame.
  * Changelog:
+ * - 2026-08-30: keep the global Lab Bridge token out of plugin environments and hard-kill timeouts.
  * - 2026-08-30: initial isolated runner with timeout/output bounds.
  */
+import Darwin
 import Foundation
 
 struct MosaicPluginInvocationResult: Sendable {
@@ -48,6 +50,7 @@ final class PluginRunner: @unchecked Sendable {
     static let maximumRequestBytes = 1024 * 1024
     static let maximumResponseBytes = 8 * 1024 * 1024
     static let maximumDiagnosticsBytes = 1024 * 1024
+    static let maximumMethodBytes = 128
     static let defaultTimeout: TimeInterval = 60
     static let maximumTimeout: TimeInterval = 300
 
@@ -89,6 +92,11 @@ final class PluginRunner: @unchecked Sendable {
                 plugin.validationMessage ?? "Plugin entry point is invalid."
             )
         }
+        guard !method.isEmpty,
+              method.utf8.count <= Self.maximumMethodBytes,
+              payload.count <= Self.maximumRequestBytes else {
+            throw MosaicPluginRunnerError.requestTooLarge
+        }
 
         let request = MosaicPluginRequest(method: method, payload: payload)
         let requestData = try JSONEncoder().encode(request)
@@ -123,6 +131,19 @@ final class PluginRunner: @unchecked Sendable {
             throw MosaicPluginRunnerError.launchFailed(error.localizedDescription)
         }
 
+        let output = BoundedPipeCollector(
+            handle: outputPipe.fileHandleForReading,
+            limit: Self.maximumResponseBytes + 4,
+            onOverflow: { Self.forceTerminate(process) }
+        )
+        let diagnostics = BoundedPipeCollector(
+            handle: diagnosticsPipe.fileHandleForReading,
+            limit: Self.maximumDiagnosticsBytes,
+            onOverflow: { Self.forceTerminate(process) }
+        )
+        output.start()
+        diagnostics.start()
+
         var framedRequest = Data(capacity: requestData.count + 4)
         var requestLength = UInt32(requestData.count).bigEndian
         withUnsafeBytes(of: &requestLength) { framedRequest.append(contentsOf: $0) }
@@ -131,22 +152,9 @@ final class PluginRunner: @unchecked Sendable {
             try inputPipe.fileHandleForWriting.write(contentsOf: framedRequest)
             try inputPipe.fileHandleForWriting.close()
         } catch {
-            process.terminate()
+            Self.forceTerminate(process)
             throw MosaicPluginRunnerError.launchFailed("Could not send plugin request: \(error.localizedDescription)")
         }
-
-        let output = BoundedPipeCollector(
-            handle: outputPipe.fileHandleForReading,
-            limit: Self.maximumResponseBytes + 4,
-            onOverflow: { process.terminate() }
-        )
-        let diagnostics = BoundedPipeCollector(
-            handle: diagnosticsPipe.fileHandleForReading,
-            limit: Self.maximumDiagnosticsBytes,
-            onOverflow: { process.terminate() }
-        )
-        output.start()
-        diagnostics.start()
 
         let deadline = Date().addingTimeInterval(timeout)
         while process.isRunning && Date() < deadline {
@@ -154,11 +162,12 @@ final class PluginRunner: @unchecked Sendable {
         }
         if process.isRunning {
             process.terminate()
-            let terminationDeadline = Date().addingTimeInterval(1)
+            let terminationDeadline = Date().addingTimeInterval(0.75)
             while process.isRunning && Date() < terminationDeadline {
                 Thread.sleep(forTimeInterval: 0.01)
             }
-            if process.isRunning { process.interrupt() }
+            if process.isRunning { Self.forceTerminate(process) }
+            process.waitUntilExit()
             output.wait()
             diagnostics.wait()
             throw MosaicPluginRunnerError.timedOut
@@ -195,7 +204,8 @@ final class PluginRunner: @unchecked Sendable {
         let responseData = Data(outputData.dropFirst(4))
         let response = try JSONDecoder().decode(MosaicPluginResponse.self, from: responseData)
         guard response.protocolVersion == 1,
-              response.requestID == request.requestID else {
+              response.requestID == request.requestID,
+              response.payload.count <= Self.maximumResponseBytes else {
             throw MosaicPluginRunnerError.malformedResponse
         }
 
@@ -219,8 +229,17 @@ final class PluginRunner: @unchecked Sendable {
         environment["MOSAIC_PLUGIN_ID"] = plugin.manifest.identifier
         environment["MOSAIC_PLUGIN_VERSION"] = plugin.manifest.version
         environment["MOSAIC_PLUGIN_PROTOCOL"] = "1"
-        environment["MOSAIC_LAB_BRIDGE_FILE"] = LabBridgeServer.discoveryURL.path
+        environment["MOSAIC_PLUGIN_CAPABILITIES"] = plugin.manifest.capabilities
+            .map(\.rawValue)
+            .sorted()
+            .joined(separator: ",")
         return environment
+    }
+
+    private static func forceTerminate(_ process: Process) {
+        guard process.isRunning else { return }
+        let pid = process.processIdentifier
+        if pid > 0 { _ = kill(pid, SIGKILL) }
     }
 }
 
@@ -262,19 +281,14 @@ private final class BoundedPipeCollector: @unchecked Sendable {
                 let chunk = handle.readData(ofLength: 16 * 1024)
                 if chunk.isEmpty { return }
                 lock.lock()
-                if storage.count > limit - min(chunk.count, limit) {
+                let wouldOverflow = chunk.count > limit || storage.count > limit - chunk.count
+                if wouldOverflow {
                     overflow = true
                     lock.unlock()
                     onOverflow()
                     return
                 }
                 storage.append(chunk)
-                if storage.count > limit {
-                    overflow = true
-                    lock.unlock()
-                    onOverflow()
-                    return
-                }
                 lock.unlock()
             }
         }

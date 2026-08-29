@@ -2,6 +2,7 @@ import SwiftUI
 
 enum StudioSection: String, CaseIterable, Identifiable {
     case overview = "Overview"
+    case baseline = "Mosaic Baseline"
     case project = "Project"
     case shims = "Shim Overrides"
     case build = "Build & Export"
@@ -11,6 +12,7 @@ enum StudioSection: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .overview: "square.grid.2x2"
+        case .baseline: "square.stack.3d.up"
         case .project: "doc.badge.gearshape"
         case .shims: "shippingbox.and.arrow.backward"
         case .build: "hammer"
@@ -49,6 +51,8 @@ struct StudioView: View {
                 switch section ?? .overview {
                 case .overview:
                     OverviewView(store: store)
+                case .baseline:
+                    BaselineShimView(store: store)
                 case .project:
                     ProjectSettingsView(store: store)
                 case .shims:
@@ -104,6 +108,7 @@ private struct OverviewView: View {
                 )
 
                 HStack(spacing: 14) {
+                    MetricCard(title: "Baseline shims", value: "\(store.builtInShims.count)", symbol: "square.stack.3d.up")
                     MetricCard(title: "Overrides", value: "\(store.project.shims.count)", symbol: "shippingbox")
                     MetricCard(title: "Project format", value: "v\(store.project.formatVersion)", symbol: "doc")
                     MetricCard(title: "Runtime pack", value: "v1", symbol: "bolt.horizontal.circle")
@@ -119,14 +124,9 @@ private struct OverviewView: View {
                         }
                         Text(".mosaicproj remains readable and contributor-friendly. Build & Export compiles it through the same C++ codec consumed by the runtime into a compact .mosaicpack file.")
                             .foregroundStyle(.secondary)
-                        HStack {
-                            Button("Edit overrides") { }
-                                .buttonStyle(.bordered)
-                                .disabled(true)
-                            Text("Use Shim Overrides in the sidebar to edit the current project.")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                        }
+                        Text("The Mosaic Baseline page is populated directly from the compiled ShimRegistry, so contributors can extend an existing framework without maintaining a second framework database in the desktop application.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -147,7 +147,7 @@ private struct OverviewView: View {
                 }
             }
             .padding(28)
-            .frame(maxWidth: 1000, alignment: .leading)
+            .frame(maxWidth: 1100, alignment: .leading)
         }
     }
 }
@@ -168,6 +168,136 @@ private struct MetricCard: View {
                     .monospacedDigit()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+private struct BaselineShimView: View {
+    @ObservedObject var store: StudioStore
+    @State private var searchText = ""
+
+    private var filteredShims: [SupportShim] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return store.builtInShims }
+        return store.builtInShims.filter { shim in
+            shim.component.lowercased().contains(query) ||
+                shim.category.lowercased().contains(query) ||
+                shim.runtimeInstallName.lowercased().contains(query) ||
+                shim.notes.lowercased().contains(query)
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                PageHeader(
+                    title: "Mosaic Baseline",
+                    subtitle: "Browse the exact compatibility registry compiled into this Mosaic engine and promote any existing component into an editable project override."
+                )
+
+                HStack(spacing: 10) {
+                    MosaicStatusBadge("Live core registry", status: .ready)
+                    Text("\(store.builtInShims.count) compiled descriptors")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.bottom, 4)
+
+                ForEach(filteredShims) { shim in
+                    BaselineShimCard(
+                        shim: shim,
+                        isOverridden: store.project.shims.contains(where: { $0.component == shim.component }),
+                        onImport: { store.importBuiltInShim(shim) }
+                    )
+                }
+
+                if filteredShims.isEmpty {
+                    ContentUnavailableView.search(text: searchText)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 44)
+                }
+            }
+            .padding(28)
+            .frame(maxWidth: 1040, alignment: .leading)
+        }
+        .searchable(text: $searchText, placement: .toolbar, prompt: "Framework, component, category…")
+        .navigationTitle("Mosaic Baseline")
+    }
+}
+
+private struct BaselineShimCard: View {
+    let shim: SupportShim
+    let isOverridden: Bool
+    let onImport: () -> Void
+
+    var body: some View {
+        MosaicCard {
+            HStack(alignment: .top, spacing: 18) {
+                Image(systemName: symbol)
+                    .font(.title2)
+                    .frame(width: 34, height: 34)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text(shim.component)
+                            .font(.headline)
+                        Text(shim.category.uppercased())
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(shim.runtimeInstallName)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    HStack(spacing: 8) {
+                        MosaicStatusBadge(shim.maturity.displayName, status: maturityStatus)
+                        Text(shim.implementation.displayName)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    if !shim.notes.isEmpty {
+                        Text(shim.notes)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+
+                Spacer(minLength: 20)
+
+                if isOverridden {
+                    MosaicStatusBadge("In project", status: .ready)
+                } else {
+                    Button("Add Override", action: onImport)
+                        .buttonStyle(.bordered)
+                }
+            }
+        }
+    }
+
+    private var maturityStatus: MosaicStatusBadge.Status {
+        switch shim.maturity {
+        case .implemented:
+            .ready
+        case .functionalSubset:
+            .inactive
+        case .fallback, .stubOnly:
+            .warning
+        }
+    }
+
+    private var symbol: String {
+        switch shim.implementation {
+        case .nativeForwarded:
+            "arrow.forward.circle"
+        case .nativeAugmented:
+            "puzzlepiece.extension"
+        case .mosaicReimplementation:
+            "square.3.layers.3d"
+        case .compatibilityFallback:
+            "lifepreserver"
         }
     }
 }
@@ -347,7 +477,7 @@ private struct BuildView: View {
                             Spacer()
                             MosaicStatusBadge("Runtime codec", status: .ready)
                         }
-                        Text("The generated file uses a fixed 64-byte header, aligned descriptor table, deduplicated string pool and integrity hash. Runtime loading feeds the existing ShimRegistry instead of introducing a second routing system.")
+                        Text("The generated file uses a fixed 64-byte header, section directory, aligned descriptor table, deduplicated string pool and integrity hash. Runtime loading feeds the existing ShimRegistry instead of introducing a second routing system.")
                             .foregroundStyle(.secondary)
                         Divider()
                         LabeledContent("Shim overrides", value: "\(store.project.shims.count)")

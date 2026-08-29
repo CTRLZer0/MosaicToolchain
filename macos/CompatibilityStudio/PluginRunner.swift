@@ -1,0 +1,286 @@
+/*
+ * Mosaic — Compatibility Studio plugin runner.
+ * Copyright (C) 2026 Mosaic contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Module: one-shot out-of-process execution for native and Python plugins.
+ * A plugin crash never occurs inside Studio; stdin/stdout use one bounded,
+ * length-prefixed JSON request/response frame.
+ * Changelog:
+ * - 2026-08-30: initial isolated runner with timeout/output bounds.
+ */
+import Foundation
+
+struct MosaicPluginInvocationResult: Sendable {
+    var response: MosaicPluginResponse
+    var diagnostics: String
+    var duration: TimeInterval
+}
+
+enum MosaicPluginRunnerError: Error, LocalizedError {
+    case pluginDisabled
+    case invalidPlugin(String)
+    case pythonUnavailable
+    case requestTooLarge
+    case launchFailed(String)
+    case timedOut
+    case outputTooLarge
+    case malformedResponse
+    case pluginExited(Int32, String)
+
+    var errorDescription: String? {
+        switch self {
+        case .pluginDisabled: "The plugin is disabled."
+        case .invalidPlugin(let message): message
+        case .pythonUnavailable: "Python 3 is required by this plugin but is unavailable."
+        case .requestTooLarge: "The plugin request exceeds the protocol limit."
+        case .launchFailed(let message): "Plugin launch failed: \(message)"
+        case .timedOut: "The plugin exceeded its execution timeout."
+        case .outputTooLarge: "The plugin exceeded the output safety limit."
+        case .malformedResponse: "The plugin returned a malformed protocol response."
+        case .pluginExited(let code, let diagnostics):
+            diagnostics.isEmpty ? "Plugin exited with status \(code)." : "Plugin exited with status \(code): \(diagnostics)"
+        }
+    }
+}
+
+final class PluginRunner: @unchecked Sendable {
+    static let maximumRequestBytes = 1024 * 1024
+    static let maximumResponseBytes = 8 * 1024 * 1024
+    static let maximumDiagnosticsBytes = 1024 * 1024
+    static let defaultTimeout: TimeInterval = 60
+    static let maximumTimeout: TimeInterval = 300
+
+    let pythonExecutable: String?
+
+    init(pythonExecutable: String?) {
+        self.pythonExecutable = pythonExecutable
+    }
+
+    func invoke(
+        _ plugin: MosaicInstalledPlugin,
+        method: String,
+        payload: Data = Data(),
+        timeout: TimeInterval = defaultTimeout
+    ) async throws -> MosaicPluginInvocationResult {
+        try await Task.detached(priority: .userInitiated) {
+            try self.invokeSynchronously(
+                plugin,
+                method: method,
+                payload: payload,
+                timeout: min(max(1, timeout), Self.maximumTimeout)
+            )
+        }.value
+    }
+
+    private func invokeSynchronously(
+        _ plugin: MosaicInstalledPlugin,
+        method: String,
+        payload: Data,
+        timeout: TimeInterval
+    ) throws -> MosaicPluginInvocationResult {
+        guard plugin.isEnabled else { throw MosaicPluginRunnerError.pluginDisabled }
+        guard plugin.validationMessage == nil,
+              let entryPoint = PluginCatalog.resolveEntryPoint(
+                manifest: plugin.manifest,
+                root: plugin.rootURL
+              ) else {
+            throw MosaicPluginRunnerError.invalidPlugin(
+                plugin.validationMessage ?? "Plugin entry point is invalid."
+            )
+        }
+
+        let request = MosaicPluginRequest(method: method, payload: payload)
+        let requestData = try JSONEncoder().encode(request)
+        guard requestData.count <= Self.maximumRequestBytes else {
+            throw MosaicPluginRunnerError.requestTooLarge
+        }
+
+        let process = Process()
+        switch plugin.manifest.runtime {
+        case .nativeExecutable:
+            process.executableURL = entryPoint
+            process.arguments = []
+        case .python3:
+            guard let pythonExecutable else { throw MosaicPluginRunnerError.pythonUnavailable }
+            process.executableURL = URL(fileURLWithPath: pythonExecutable)
+            process.arguments = ["-I", "-u", entryPoint.path]
+        }
+        process.currentDirectoryURL = plugin.rootURL
+        process.environment = sanitizedEnvironment(for: plugin)
+
+        let inputPipe = Pipe()
+        let outputPipe = Pipe()
+        let diagnosticsPipe = Pipe()
+        process.standardInput = inputPipe
+        process.standardOutput = outputPipe
+        process.standardError = diagnosticsPipe
+
+        let start = ContinuousClock.now
+        do {
+            try process.run()
+        } catch {
+            throw MosaicPluginRunnerError.launchFailed(error.localizedDescription)
+        }
+
+        var framedRequest = Data(capacity: requestData.count + 4)
+        var requestLength = UInt32(requestData.count).bigEndian
+        withUnsafeBytes(of: &requestLength) { framedRequest.append(contentsOf: $0) }
+        framedRequest.append(requestData)
+        do {
+            try inputPipe.fileHandleForWriting.write(contentsOf: framedRequest)
+            try inputPipe.fileHandleForWriting.close()
+        } catch {
+            process.terminate()
+            throw MosaicPluginRunnerError.launchFailed("Could not send plugin request: \(error.localizedDescription)")
+        }
+
+        let output = BoundedPipeCollector(
+            handle: outputPipe.fileHandleForReading,
+            limit: Self.maximumResponseBytes + 4,
+            onOverflow: { process.terminate() }
+        )
+        let diagnostics = BoundedPipeCollector(
+            handle: diagnosticsPipe.fileHandleForReading,
+            limit: Self.maximumDiagnosticsBytes,
+            onOverflow: { process.terminate() }
+        )
+        output.start()
+        diagnostics.start()
+
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        if process.isRunning {
+            process.terminate()
+            let terminationDeadline = Date().addingTimeInterval(1)
+            while process.isRunning && Date() < terminationDeadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            if process.isRunning { process.interrupt() }
+            output.wait()
+            diagnostics.wait()
+            throw MosaicPluginRunnerError.timedOut
+        }
+
+        process.waitUntilExit()
+        output.wait()
+        diagnostics.wait()
+        let outputData = output.data
+        let diagnosticText = String(decoding: diagnostics.data, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if output.didOverflow || diagnostics.didOverflow {
+            throw MosaicPluginRunnerError.outputTooLarge
+        }
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+            throw MosaicPluginRunnerError.pluginExited(
+                process.terminationStatus,
+                String(diagnosticText.prefix(4096))
+            )
+        }
+        guard outputData.count >= 4 else { throw MosaicPluginRunnerError.malformedResponse }
+
+        let responseLength = outputData.prefix(4).withUnsafeBytes { raw -> UInt32 in
+            var value: UInt32 = 0
+            withUnsafeMutableBytes(of: &value) { $0.copyBytes(from: raw) }
+            return UInt32(bigEndian: value)
+        }
+        guard responseLength > 0,
+              responseLength <= UInt32(Self.maximumResponseBytes),
+              outputData.count == Int(responseLength) + 4 else {
+            throw MosaicPluginRunnerError.malformedResponse
+        }
+        let responseData = Data(outputData.dropFirst(4))
+        let response = try JSONDecoder().decode(MosaicPluginResponse.self, from: responseData)
+        guard response.protocolVersion == 1,
+              response.requestID == request.requestID else {
+            throw MosaicPluginRunnerError.malformedResponse
+        }
+
+        let duration = start.duration(to: .now)
+        let seconds = Double(duration.components.seconds) +
+            Double(duration.components.attoseconds) / 1_000_000_000_000_000_000
+        return MosaicPluginInvocationResult(
+            response: response,
+            diagnostics: diagnosticText,
+            duration: seconds
+        )
+    }
+
+    private func sanitizedEnvironment(for plugin: MosaicInstalledPlugin) -> [String: String] {
+        let source = ProcessInfo.processInfo.environment
+        let allowed = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "LOGNAME"]
+        var environment: [String: String] = [:]
+        for key in allowed {
+            if let value = source[key] { environment[key] = value }
+        }
+        environment["MOSAIC_PLUGIN_ID"] = plugin.manifest.identifier
+        environment["MOSAIC_PLUGIN_VERSION"] = plugin.manifest.version
+        environment["MOSAIC_PLUGIN_PROTOCOL"] = "1"
+        environment["MOSAIC_LAB_BRIDGE_FILE"] = LabBridgeServer.discoveryURL.path
+        return environment
+    }
+}
+
+private final class BoundedPipeCollector: @unchecked Sendable {
+    private let handle: FileHandle
+    private let limit: Int
+    private let onOverflow: @Sendable () -> Void
+    private let group = DispatchGroup()
+    private let lock = NSLock()
+    private var storage = Data()
+    private var overflow = false
+
+    init(handle: FileHandle, limit: Int, onOverflow: @escaping @Sendable () -> Void) {
+        self.handle = handle
+        self.limit = limit
+        self.onOverflow = onOverflow
+    }
+
+    var data: Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+
+    var didOverflow: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return overflow
+    }
+
+    func start() {
+        group.enter()
+        DispatchQueue.global(qos: .utility).async { [self] in
+            defer {
+                try? handle.close()
+                group.leave()
+            }
+            while true {
+                let chunk = handle.readData(ofLength: 16 * 1024)
+                if chunk.isEmpty { return }
+                lock.lock()
+                if storage.count > limit - min(chunk.count, limit) {
+                    overflow = true
+                    lock.unlock()
+                    onOverflow()
+                    return
+                }
+                storage.append(chunk)
+                if storage.count > limit {
+                    overflow = true
+                    lock.unlock()
+                    onOverflow()
+                    return
+                }
+                lock.unlock()
+            }
+        }
+    }
+
+    func wait() {
+        group.wait()
+    }
+}

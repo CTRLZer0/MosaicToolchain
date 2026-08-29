@@ -6,6 +6,7 @@
  * Module: stable models for optional external tools and third-party Lab Bridge
  * clients. No process spawning, transport or UI belongs here.
  * Changelog:
+ * - 2026-08-30: make Lab Bridge capability advertisement method-accurate.
  * - 2026-08-30: initial external-tool and bridge capability schema.
  */
 import Foundation
@@ -114,9 +115,12 @@ public struct MosaicLabToolStatus: Identifiable, Sendable {
 }
 
 public enum MosaicLabBridgeCapability: String, Codable, CaseIterable, Sendable {
+    case readLabStatus
     case readWorkspace
     case readDeviceSnapshot
     case readRuntimeLogs
+    case readPluginCatalog
+    case readToolCatalog
     case submitEvidence
     case requestExperiment
     case requestDiagnostics

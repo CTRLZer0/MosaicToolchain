@@ -7,6 +7,7 @@
  * Pairing, payload semantics and UI remain separate and reusable across other
  * transports such as a future USB tunnel.
  * Changelog:
+ * - 2026-08-30: enforce concurrent connection limits without exhausting NWListener.
  * - 2026-08-30: initial Bonjour browser/host and framed connection transport.
  */
 import Foundation
@@ -136,7 +137,6 @@ public final class DeviceLabHost: ObservableObject {
                 domain: nil,
                 txtRecord: txtRecord
             )
-            listener.newConnectionLimit = DeviceLabNetworking.maximumConnections
             listener.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor in
                     guard let self else { return }

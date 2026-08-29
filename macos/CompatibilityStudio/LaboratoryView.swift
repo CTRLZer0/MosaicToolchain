@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Module: responsive, action-oriented UI for Device Lab, external tools,
- * plugins and the local Lab Bridge. All grids adapt to window width.
+ * plugins and the local Lab Bridge. Layouts adapt instead of clipping.
  * Changelog:
+ * - 2026-08-30: harden narrow-window layouts and state rendering.
  * - 2026-08-30: initial laboratory UI.
  */
 import AppKit
@@ -72,7 +73,7 @@ struct LaboratoryView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
-                Spacer()
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 10)
@@ -90,7 +91,23 @@ private struct LabPageHeader: View {
             Text(title)
                 .font(.largeTitle.bold())
             Text(subtitle)
-                .font(.body)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct LabSectionHeader: View {
+    let title: String
+    let subtitle: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.title2.weight(.semibold))
+            Text(subtitle)
+                .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -103,61 +120,65 @@ private struct DeviceLabView: View {
     @ObservedObject var browser: DeviceLabBrowser
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            if let session = store.activeSession {
-                ConnectedDeviceView(store: store, session: session)
-            } else {
-                discovery
-            }
-        }
-    }
-
-    private var discovery: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Available Mosaic devices")
-                        .font(.title2.weight(.semibold))
-                    Text("Devices advertise only while Device Lab is enabled. Pairing still requires verification on both screens.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+        if let session = store.activeSession {
+            ConnectedDeviceView(store: store, session: session)
+        } else {
+            VStack(alignment: .leading, spacing: 16) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 16) {
+                        LabSectionHeader(
+                            title: "Available Mosaic devices",
+                            subtitle: "Devices advertise only while Device Lab is enabled. Pairing still requires verification on both screens."
+                        )
+                        Button {
+                            browser.stop()
+                            browser.start()
+                        } label: {
+                            Label("Refresh", systemImage: "arrow.clockwise")
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 10) {
+                        LabSectionHeader(
+                            title: "Available Mosaic devices",
+                            subtitle: "Devices advertise only while Device Lab is enabled. Pairing still requires verification on both screens."
+                        )
+                        Button {
+                            browser.stop()
+                            browser.start()
+                        } label: {
+                            Label("Refresh", systemImage: "arrow.clockwise")
+                        }
+                    }
                 }
-                Spacer(minLength: 16)
-                Button {
-                    browser.stop()
-                    browser.start()
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
-            }
 
-            if let error = browser.errorMessage {
-                LabNotice(
-                    title: "Discovery needs attention",
-                    message: error,
-                    symbol: "wifi.exclamationmark",
-                    warning: true
-                )
-            }
-
-            if browser.peers.isEmpty {
-                MosaicCard {
-                    ContentUnavailableView(
-                        "No devices found",
-                        systemImage: "ipad.and.iphone.slash",
-                        description: Text("Enable Device Lab on a Mosaic iPhone or iPad connected to the same local network. Peer-to-peer discovery is also enabled.")
+                if let error = browser.errorMessage {
+                    LabNotice(
+                        title: "Discovery needs attention",
+                        message: error,
+                        symbol: "wifi.exclamationmark",
+                        warning: true
                     )
-                    .frame(maxWidth: .infinity, minHeight: 220)
                 }
-            } else {
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 240, maximum: 360), spacing: 14)],
-                    alignment: .leading,
-                    spacing: 14
-                ) {
-                    ForEach(browser.peers) { peer in
-                        DeviceDiscoveryCard(peer: peer) {
-                            store.connect(to: peer)
+
+                if browser.peers.isEmpty {
+                    MosaicCard {
+                        ContentUnavailableView(
+                            "No devices found",
+                            systemImage: "ipad.and.iphone",
+                            description: Text("Enable Device Lab on a Mosaic iPhone or iPad connected to the same local network. Peer-to-peer discovery is enabled too.")
+                        )
+                        .frame(maxWidth: .infinity, minHeight: 210)
+                    }
+                } else {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 230, maximum: 360), spacing: 14)],
+                        alignment: .leading,
+                        spacing: 14
+                    ) {
+                        ForEach(browser.peers) { peer in
+                            DeviceDiscoveryCard(peer: peer) {
+                                store.connect(to: peer)
+                            }
                         }
                     }
                 }
@@ -177,7 +198,6 @@ private struct DeviceDiscoveryCard: View {
                     Image(systemName: peer.deviceClass?.symbolName ?? "display")
                         .font(.system(size: 34, weight: .medium))
                         .frame(width: 44, height: 44)
-                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(peer.displayName)
                             .font(.headline)
@@ -201,6 +221,7 @@ private struct DeviceDiscoveryCard: View {
                 }
                 .buttonStyle(.borderedProminent)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
@@ -211,11 +232,23 @@ private struct ConnectedDeviceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            deviceHero
+            MosaicCard {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 18) {
+                        deviceIdentity
+                        Spacer(minLength: 20)
+                        deviceActions
+                    }
+                    VStack(alignment: .leading, spacing: 16) {
+                        deviceIdentity
+                        deviceActions
+                    }
+                }
+            }
 
             switch session.state {
             case .verificationRequired(let code), .waitingForPeerVerification(let code):
-                verificationCard(code: code)
+                VerificationCard(code: code, store: store)
             case .failed(let message):
                 LabNotice(
                     title: "Connection failed",
@@ -247,23 +280,7 @@ private struct ConnectedDeviceView: View {
         }
     }
 
-    private var deviceHero: some View {
-        MosaicCard {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .center, spacing: 18) {
-                    heroIdentity
-                    Spacer()
-                    heroActions
-                }
-                VStack(alignment: .leading, spacing: 16) {
-                    heroIdentity
-                    heroActions
-                }
-            }
-        }
-    }
-
-    private var heroIdentity: some View {
+    private var deviceIdentity: some View {
         HStack(spacing: 14) {
             Image(systemName: session.snapshot?.technical.deviceClass.symbolName ?? "ipad.and.iphone")
                 .font(.system(size: 42, weight: .medium))
@@ -271,6 +288,7 @@ private struct ConnectedDeviceView: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(session.snapshot?.technical.deviceName ?? session.peerName ?? "Mosaic device")
                     .font(.title2.weight(.semibold))
+                    .lineLimit(2)
                 if let technical = session.snapshot?.technical {
                     Text("\(technical.modelName) • \(technical.osName) \(technical.osVersion)")
                         .foregroundStyle(.secondary)
@@ -284,29 +302,21 @@ private struct ConnectedDeviceView: View {
     }
 
     private var connectionBadge: some View {
-        let label: String
-        let status: MosaicStatusBadge.Status
         switch session.state {
         case .connected:
-            label = "Connected & verified"
-            status = .ready
-        case .verificationRequired, .waitingForPeerVerification:
-            label = "Verification required"
-            status = .warning
-        case .failed:
-            label = "Connection failed"
-            status = .warning
+            MosaicStatusBadge("Connected & verified", status: .ready)
+        case .verificationRequired(_), .waitingForPeerVerification(_):
+            MosaicStatusBadge("Verification required", status: .warning)
+        case .failed(_):
+            MosaicStatusBadge("Connection failed", status: .warning)
         case .closed:
-            label = "Disconnected"
-            status = .inactive
+            MosaicStatusBadge("Disconnected", status: .inactive)
         default:
-            label = "Connecting"
-            status = .inactive
+            MosaicStatusBadge("Connecting", status: .inactive)
         }
-        return MosaicStatusBadge(label, status: status)
     }
 
-    private var heroActions: some View {
+    private var deviceActions: some View {
         HStack(spacing: 8) {
             if case .connected = session.state {
                 Button(action: store.refreshDeviceSnapshot) {
@@ -318,24 +328,29 @@ private struct ConnectedDeviceView: View {
             }
         }
     }
+}
 
-    private func verificationCard(code: String) -> some View {
+private struct VerificationCard: View {
+    let code: String
+    @ObservedObject var store: LaboratoryStore
+
+    var body: some View {
         MosaicCard {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 24) {
-                    verificationContent(code: code)
-                    Spacer()
-                    verificationActions
+                    content
+                    Spacer(minLength: 18)
+                    actions
                 }
                 VStack(alignment: .leading, spacing: 18) {
-                    verificationContent(code: code)
-                    verificationActions
+                    content
+                    actions
                 }
             }
         }
     }
 
-    private func verificationContent(code: String) -> some View {
+    private var content: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label("Verify this connection", systemImage: "person.badge.key.fill")
                 .font(.headline)
@@ -351,7 +366,7 @@ private struct ConnectedDeviceView: View {
         }
     }
 
-    private var verificationActions: some View {
+    private var actions: some View {
         HStack(spacing: 8) {
             Button("Reject", role: .destructive) {
                 store.confirmPairing(false)
@@ -369,27 +384,29 @@ private struct SnapshotView: View {
     let snapshot: DeviceLabSnapshot
     let refresh: () -> Void
 
-    private var metricColumns: [GridItem] {
-        [GridItem(.adaptive(minimum: 180, maximum: 260), spacing: 12)]
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Environment health")
-                        .font(.title2.weight(.semibold))
-                    Text("Snapshot captured \(snapshot.capturedAt.formatted(date: .abbreviated, time: .standard)).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline) {
+                    snapshotHeader
+                    Spacer(minLength: 20)
+                    Button(action: refresh) {
+                        Label("Refresh snapshot", systemImage: "arrow.clockwise")
+                    }
                 }
-                Spacer()
-                Button(action: refresh) {
-                    Label("Refresh snapshot", systemImage: "arrow.clockwise")
+                VStack(alignment: .leading, spacing: 10) {
+                    snapshotHeader
+                    Button(action: refresh) {
+                        Label("Refresh snapshot", systemImage: "arrow.clockwise")
+                    }
                 }
             }
 
-            LazyVGrid(columns: metricColumns, alignment: .leading, spacing: 12) {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 175, maximum: 260), spacing: 12)],
+                alignment: .leading,
+                spacing: 12
+            ) {
                 LabMetricCard(
                     title: "Health score",
                     value: "\(snapshot.health.score)",
@@ -398,7 +415,7 @@ private struct SnapshotView: View {
                 )
                 LabMetricCard(
                     title: "Memory",
-                    value: ByteCountFormatter.string(fromByteCount: Int64(clamping: snapshot.technical.physicalMemoryBytes), countStyle: .memory),
+                    value: byteString(snapshot.technical.physicalMemoryBytes, style: .memory),
                     detail: "\(snapshot.technical.activeProcessorCount)/\(snapshot.technical.processorCount) CPU cores active",
                     symbol: "memorychip"
                 )
@@ -442,6 +459,21 @@ private struct SnapshotView: View {
             AOTInventoryView(records: snapshot.aotImages)
         }
     }
+
+    private var snapshotHeader: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Environment health")
+                .font(.title2.weight(.semibold))
+            Text("Snapshot captured \(snapshot.capturedAt.formatted(date: .abbreviated, time: .standard)).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func byteString(_ value: UInt64, style: ByteCountFormatter.CountStyle) -> String {
+        let clamped = value > UInt64(Int64.max) ? Int64.max : Int64(value)
+        return ByteCountFormatter.string(fromByteCount: clamped, countStyle: style)
+    }
 }
 
 private struct LabMetricCard: View {
@@ -459,7 +491,7 @@ private struct LabMetricCard: View {
                 Text(value)
                     .font(.title3.bold())
                     .lineLimit(2)
-                    .minimumScaleFactor(0.78)
+                    .minimumScaleFactor(0.75)
                 Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -480,14 +512,8 @@ private struct HealthIssueRow: View {
                     .foregroundStyle(issue.severity >= .error ? .red : .orange)
                     .font(.title3)
                 VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text(issue.message)
-                            .font(.headline)
-                        Spacer()
-                        Text(issue.category.uppercased())
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.secondary)
-                    }
+                    Text(issue.message)
+                        .font(.headline)
                     if !issue.subject.isEmpty {
                         Text(issue.subject)
                             .font(.caption.monospaced())
@@ -501,6 +527,10 @@ private struct HealthIssueRow: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                Spacer(minLength: 0)
+                Text(issue.category.uppercased())
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -517,19 +547,19 @@ private struct TechnicalInfoCard: View {
                     .font(.headline)
                 Divider()
                 Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 8) {
-                    infoRow("Device", "\(info.modelName) (\(info.modelIdentifier))")
-                    infoRow("OS", "\(info.osName) \(info.osVersion) (\(info.osBuild))")
-                    infoRow("Architecture", info.architecture)
-                    infoRow("Mosaic", "\(info.mosaicVersion) (\(info.mosaicBuild))")
-                    infoRow("Device ID", info.deviceID.uuidString)
-                    infoRow("Support packs", packs.isEmpty ? "None active" : packs.joined(separator: ", "))
+                    row("Device", "\(info.modelName) (\(info.modelIdentifier))")
+                    row("OS", "\(info.osName) \(info.osVersion) (\(info.osBuild))")
+                    row("Architecture", info.architecture)
+                    row("Mosaic", "\(info.mosaicVersion) (\(info.mosaicBuild))")
+                    row("Device ID", info.deviceID.uuidString)
+                    row("Support packs", packs.isEmpty ? "None active" : packs.joined(separator: ", "))
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func infoRow(_ label: String, _ value: String) -> some View {
+    private func row(_ label: String, _ value: String) -> some View {
         GridRow {
             Text(label)
                 .foregroundStyle(.secondary)
@@ -557,14 +587,14 @@ private struct AOTInventoryView: View {
                 ForEach(records) { record in
                     MosaicCard {
                         ViewThatFits(in: .horizontal) {
-                            HStack(alignment: .center, spacing: 14) {
-                                aotIdentity(record)
-                                Spacer()
-                                aotStats(record)
+                            HStack(spacing: 14) {
+                                identity(record)
+                                Spacer(minLength: 18)
+                                stats(record)
                             }
                             VStack(alignment: .leading, spacing: 12) {
-                                aotIdentity(record)
-                                aotStats(record)
+                                identity(record)
+                                stats(record)
                             }
                         }
                     }
@@ -573,7 +603,7 @@ private struct AOTInventoryView: View {
         }
     }
 
-    private func aotIdentity(_ record: DeviceLabAOTRecord) -> some View {
+    private func identity(_ record: DeviceLabAOTRecord) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
                 Text(record.applicationName)
@@ -595,9 +625,9 @@ private struct AOTInventoryView: View {
         }
     }
 
-    private func aotStats(_ record: DeviceLabAOTRecord) -> some View {
+    private func stats(_ record: DeviceLabAOTRecord) -> some View {
         VStack(alignment: .trailing, spacing: 4) {
-            Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: record.imageBytes), countStyle: .file))
+            Text(byteString(record.imageBytes))
                 .font(.callout.monospacedDigit())
             Text("v\(record.formatVersion) • \(record.segmentCount) segments")
                 .font(.caption)
@@ -609,6 +639,11 @@ private struct AOTInventoryView: View {
             }
         }
     }
+
+    private func byteString(_ value: UInt64) -> String {
+        let clamped = value > UInt64(Int64.max) ? Int64.max : Int64(value)
+        return ByteCountFormatter.string(fromByteCount: clamped, countStyle: .file)
+    }
 }
 
 private struct ExternalToolsView: View {
@@ -617,32 +652,29 @@ private struct ExternalToolsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            sectionTitle(
-                "External developer tools",
-                "Optional integrations are detected automatically. Mosaic never requires them to launch or analyze an application."
+            LabSectionHeader(
+                title: "External developer tools",
+                subtitle: "Optional integrations are detected automatically. Mosaic never requires them to launch or analyze an application."
             )
 
             LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 270, maximum: 390), spacing: 14)],
+                columns: [GridItem(.adaptive(minimum: 260, maximum: 390), spacing: 14)],
                 alignment: .leading,
                 spacing: 14
             ) {
                 ForEach(catalog.tools) { tool in
                     MosaicCard {
                         VStack(alignment: .leading, spacing: 12) {
-                            HStack(alignment: .top) {
-                                Image(systemName: tool.descriptor.kind.symbolName)
-                                    .font(.title2)
-                                    .frame(width: 32)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(tool.descriptor.displayName)
-                                        .font(.headline)
-                                    Text(tool.descriptor.kind.displayName)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                            ViewThatFits(in: .horizontal) {
+                                HStack(alignment: .top) {
+                                    toolIdentity(tool)
+                                    Spacer(minLength: 12)
+                                    availabilityBadge(tool.availability)
                                 }
-                                Spacer()
-                                availabilityBadge(tool.availability)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    toolIdentity(tool)
+                                    availabilityBadge(tool.availability)
+                                }
                             }
 
                             Text(tool.descriptor.notes)
@@ -658,19 +690,28 @@ private struct ExternalToolsView: View {
                                     .textSelection(.enabled)
                             }
 
-                            FlowCapabilities(capabilities: toolCapabilityNames(tool.descriptor.capabilities))
+                            CapabilityGrid(values: toolCapabilityNames(tool.descriptor.capabilities))
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
 
-            HStack {
-                Button(action: store.refreshLocalIntegrations) {
-                    Label("Rescan tools", systemImage: "arrow.clockwise")
-                }
-                Spacer()
-                Text("LLDB and xctrace are resolved through the active Xcode toolchain when possible.")
+            Button(action: store.refreshLocalIntegrations) {
+                Label("Rescan tools", systemImage: "arrow.clockwise")
+            }
+        }
+    }
+
+    private func toolIdentity(_ tool: MosaicLabToolStatus) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: tool.descriptor.kind.symbolName)
+                .font(.title2)
+                .frame(width: 32)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(tool.descriptor.displayName)
+                    .font(.headline)
+                Text(tool.descriptor.kind.displayName)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -680,13 +721,13 @@ private struct ExternalToolsView: View {
     private func availabilityBadge(_ availability: MosaicLabToolAvailability) -> some View {
         switch availability {
         case .checking:
-            return MosaicStatusBadge("Checking", status: .inactive)
+            MosaicStatusBadge("Checking", status: .inactive)
         case .available(let version):
-            return MosaicStatusBadge(version ?? "Available", status: .ready)
-        case .unavailable:
-            return MosaicStatusBadge("Not installed", status: .inactive)
+            MosaicStatusBadge(version ?? "Available", status: .ready)
+        case .unavailable(_):
+            MosaicStatusBadge("Not installed", status: .inactive)
         case .disabled:
-            return MosaicStatusBadge("Disabled", status: .inactive)
+            MosaicStatusBadge("Disabled", status: .inactive)
         }
     }
 
@@ -710,29 +751,44 @@ private struct PluginsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .firstTextBaseline) {
-                sectionTitle(
-                    "Mosaic plugins",
-                    "Native macOS bundles and Python packages run outside Studio and communicate through a bounded protocol."
-                )
-                Spacer(minLength: 16)
-                Button {
-                    NSWorkspace.shared.open(PluginCatalog.pluginsDirectory)
-                } label: {
-                    Label("Open Plugins Folder", systemImage: "folder")
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 16) {
+                    LabSectionHeader(
+                        title: "Mosaic plugins",
+                        subtitle: "Native macOS bundles and Python packages run outside Studio and communicate through a bounded protocol."
+                    )
+                    Button {
+                        NSWorkspace.shared.open(PluginCatalog.pluginsDirectory)
+                    } label: {
+                        Label("Open Plugins Folder", systemImage: "folder")
+                    }
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    LabSectionHeader(
+                        title: "Mosaic plugins",
+                        subtitle: "Native macOS bundles and Python packages run outside Studio and communicate through a bounded protocol."
+                    )
+                    Button {
+                        NSWorkspace.shared.open(PluginCatalog.pluginsDirectory)
+                    } label: {
+                        Label("Open Plugins Folder", systemImage: "folder")
+                    }
                 }
             }
 
-            HStack(spacing: 10) {
-                MosaicStatusBadge(
-                    catalog.pythonExecutable == nil ? "Python unavailable" : "Python ready",
-                    status: catalog.pythonExecutable == nil ? .inactive : .ready
-                )
-                Text(catalog.pythonExecutable ?? "Python plugins remain disabled until Python 3 is installed.")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .textSelection(.enabled)
+            MosaicCard {
+                HStack(alignment: .top, spacing: 10) {
+                    MosaicStatusBadge(
+                        catalog.pythonExecutable == nil ? "Python unavailable" : "Python ready",
+                        status: catalog.pythonExecutable == nil ? .inactive : .ready
+                    )
+                    Text(catalog.pythonExecutable ?? "Python plugins remain disabled until Python 3 is installed.")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
             }
 
             if let error = catalog.lastError {
@@ -751,7 +807,7 @@ private struct PluginsView: View {
                         systemImage: "puzzlepiece.extension",
                         description: Text("Drop a native .bundle or Python .mosaicplugin package into the Plugins folder. Compatibility Studio validates it before enabling execution.")
                     )
-                    .frame(maxWidth: .infinity, minHeight: 220)
+                    .frame(maxWidth: .infinity, minHeight: 210)
                 }
             } else {
                 VStack(spacing: 12) {
@@ -784,19 +840,18 @@ private struct PluginCard: View {
             VStack(alignment: .leading, spacing: 14) {
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .top, spacing: 14) {
-                        pluginIdentity
-                        Spacer()
-                        pluginControls
+                        identity
+                        Spacer(minLength: 14)
+                        controls
                     }
                     VStack(alignment: .leading, spacing: 12) {
-                        pluginIdentity
-                        pluginControls
+                        identity
+                        controls
                     }
                 }
 
                 Divider()
-
-                FlowCapabilities(capabilities: plugin.manifest.capabilities.map(\.rawValue))
+                CapabilityGrid(values: plugin.manifest.capabilities.map(\.rawValue))
 
                 if !plugin.manifest.commands.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
@@ -804,22 +859,18 @@ private struct PluginCard: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         ForEach(plugin.manifest.commands) { command in
-                            HStack(alignment: .center, spacing: 10) {
-                                Image(systemName: command.symbolName ?? "play.circle")
-                                    .frame(width: 20)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(command.title)
-                                        .font(.callout.weight(.medium))
-                                    if !command.summary.isEmpty {
-                                        Text(command.summary)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 10) {
+                                    commandIdentity(command)
+                                    Spacer(minLength: 12)
+                                    Button("Run") { onRun(command) }
+                                        .disabled(!plugin.isEnabled || plugin.validationMessage != nil)
                                 }
-                                Spacer()
-                                Button("Run") { onRun(command) }
-                                    .disabled(!plugin.isEnabled || plugin.validationMessage != nil)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    commandIdentity(command)
+                                    Button("Run") { onRun(command) }
+                                        .disabled(!plugin.isEnabled || plugin.validationMessage != nil)
+                                }
                             }
                         }
                     }
@@ -832,24 +883,22 @@ private struct PluginCard: View {
         }
     }
 
-    private var pluginIdentity: some View {
+    private var identity: some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: plugin.manifest.runtime == .python3 ? "chevron.left.forwardslash.chevron.right" : "shippingbox")
                 .font(.title2)
                 .frame(width: 34)
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text(plugin.manifest.name)
-                        .font(.headline)
-                    MosaicStatusBadge(
-                        plugin.manifest.runtime.displayName,
-                        status: plugin.validationMessage == nil ? .ready : .warning
-                    )
-                }
+                Text(plugin.manifest.name)
+                    .font(.headline)
                 Text("\(plugin.manifest.identifier) • v\(plugin.manifest.version)")
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
+                MosaicStatusBadge(
+                    plugin.manifest.runtime.displayName,
+                    status: plugin.validationMessage == nil ? .ready : .warning
+                )
                 if let message = plugin.validationMessage {
                     Text(message)
                         .font(.callout)
@@ -860,10 +909,27 @@ private struct PluginCard: View {
         }
     }
 
-    private var pluginControls: some View {
+    private var controls: some View {
         Toggle("Enabled", isOn: Binding(get: { plugin.isEnabled }, set: onToggle))
             .toggleStyle(.switch)
             .disabled(plugin.validationMessage != nil)
+    }
+
+    private func commandIdentity(_ command: MosaicPluginCommand) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: command.symbolName ?? "play.circle")
+                .frame(width: 20)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(command.title)
+                    .font(.callout.weight(.medium))
+                if !command.summary.isEmpty {
+                    Text(command.summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
     }
 }
 
@@ -883,7 +949,7 @@ private struct PluginRunResultView: View {
                 }
                 Text(record.commandTitle)
                     .font(.callout.weight(.semibold))
-                Spacer()
+                Spacer(minLength: 0)
                 if let duration = record.duration {
                     Text(duration.formatted(.number.precision(.fractionLength(3))) + " s")
                         .font(.caption.monospacedDigit())
@@ -893,6 +959,7 @@ private struct PluginRunResultView: View {
             Text(record.message)
                 .font(.callout)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             if !record.diagnostics.isEmpty {
                 DisclosureGroup("Plugin diagnostics") {
                     Text(record.diagnostics)
@@ -914,16 +981,16 @@ private struct LabBridgeView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            sectionTitle(
-                "Lab Bridge API",
-                "A loopback-only API for scripts, editor extensions and external tools that need structured access to the Mosaic laboratory."
+            LabSectionHeader(
+                title: "Lab Bridge API",
+                subtitle: "A loopback-only API for scripts, editor extensions and external tools that need structured access to the Mosaic laboratory."
             )
 
             MosaicCard {
                 ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .center, spacing: 18) {
+                    HStack(spacing: 18) {
                         bridgeIdentity
-                        Spacer()
+                        Spacer(minLength: 18)
                         bridgeAction
                     }
                     VStack(alignment: .leading, spacing: 16) {
@@ -975,14 +1042,12 @@ private struct LabBridgeView: View {
 
     private var bridgeIdentity: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text("Local integration endpoint")
-                    .font(.title3.weight(.semibold))
-                MosaicStatusBadge(
-                    bridge.isRunning ? "Running" : "Stopped",
-                    status: bridge.isRunning ? .ready : .inactive
-                )
-            }
+            Text("Local integration endpoint")
+                .font(.title3.weight(.semibold))
+            MosaicStatusBadge(
+                bridge.isRunning ? "Running" : "Stopped",
+                status: bridge.isRunning ? .ready : .inactive
+            )
             Text("Use this for VS Code extensions, Python/Rust utilities and custom contributor tooling. It is separate from the encrypted mobile Device Lab transport.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -1001,13 +1066,22 @@ private struct LabBridgeView: View {
     }
 
     private func bridgeMethod(_ name: String, _ summary: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 14) {
-            Text(name)
-                .font(.callout.monospaced().weight(.semibold))
-                .frame(minWidth: 130, alignment: .leading)
-            Text(summary)
-                .font(.callout)
-                .foregroundStyle(.secondary)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 14) {
+                Text(name)
+                    .font(.callout.monospaced().weight(.semibold))
+                    .frame(minWidth: 130, alignment: .leading)
+                Text(summary)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name)
+                    .font(.callout.monospaced().weight(.semibold))
+                Text(summary)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }
@@ -1037,39 +1111,27 @@ private struct LabNotice: View {
     }
 }
 
-private struct FlowCapabilities: View {
-    let capabilities: [String]
+private struct CapabilityGrid: View {
+    let values: [String]
 
     var body: some View {
-        if capabilities.isEmpty {
-            EmptyView()
-        } else {
-            HStack(spacing: 6) {
-                ForEach(capabilities.prefix(5), id: \.self) { capability in
-                    Text(capability)
+        if !values.isEmpty {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 86, maximum: 170), spacing: 6)],
+                alignment: .leading,
+                spacing: 6
+            ) {
+                ForEach(values, id: \.self) { value in
+                    Text(value)
                         .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .background(.quaternary, in: Capsule())
-                }
-                if capabilities.count > 5 {
-                    Text("+\(capabilities.count - 5)")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
                 }
             }
         }
-    }
-}
-
-@ViewBuilder
-private func sectionTitle(_ title: String, _ subtitle: String) -> some View {
-    VStack(alignment: .leading, spacing: 4) {
-        Text(title)
-            .font(.title2.weight(.semibold))
-        Text(subtitle)
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
     }
 }

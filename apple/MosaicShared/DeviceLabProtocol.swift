@@ -6,6 +6,7 @@
  * Module: bounded framing and authenticated session primitives shared by the
  * desktop laboratory and mobile host. Keep transport/UI out of this file.
  * Changelog:
+ * - 2026-08-30: reject unknown v1 frame flags and add explicit timeout/response errors.
  * - 2026-08-30: use explicit mutable byte buffers for CSPRNG output.
  * - 2026-08-30: import Security for platform CSPRNG.
  * - 2026-08-30: initial versioned framing, pairing and secure envelopes.
@@ -25,6 +26,10 @@ public enum DeviceLabProtocolError: Error, LocalizedError, Sendable {
     case pairingNotEstablished
     case invalidSecurePayload
     case unexpectedSequence
+    case unexpectedResponse
+    case handshakeTimedOut
+    case requestTimedOut
+    case unsupportedMessage
 
     public var errorDescription: String? {
         switch self {
@@ -38,6 +43,10 @@ public enum DeviceLabProtocolError: Error, LocalizedError, Sendable {
         case .pairingNotEstablished: "Device Lab secure session is not established."
         case .invalidSecurePayload: "Device Lab secure payload failed authentication."
         case .unexpectedSequence: "Device Lab secure message sequence is discontinuous."
+        case .unexpectedResponse: "Device Lab received a response that does not match an outstanding request."
+        case .handshakeTimedOut: "Device Lab pairing timed out before both peers verified the session."
+        case .requestTimedOut: "Device Lab request timed out."
+        case .unsupportedMessage: "The peer sent a Device Lab message that this host does not currently support."
         }
     }
 }
@@ -187,6 +196,7 @@ public enum DeviceLabWireCodec {
     private static let magic: [UInt8] = [0x4d, 0x4f, 0x53, 0x44, 0x4c, 0x41, 0x42, 0x00]
 
     public static func encode(_ frame: DeviceLabFrame) throws -> Data {
+        guard frame.flags == 0 else { throw DeviceLabProtocolError.malformedFrame }
         guard frame.payload.count <= maximumPayloadBytes else {
             throw DeviceLabProtocolError.payloadTooLarge
         }
@@ -223,8 +233,11 @@ public enum DeviceLabWireCodec {
             let payloadLength: UInt32 = read(buffer, 16)
             let requestID: UInt64 = read(buffer, 20)
             let reserved: UInt32 = read(buffer, 28)
-            guard reserved == 0, Int(payloadLength) <= maximumPayloadBytes else {
-                throw reserved == 0 ? DeviceLabProtocolError.payloadTooLarge : .malformedFrame
+            guard flags == 0, reserved == 0,
+                  Int(payloadLength) <= maximumPayloadBytes else {
+                throw Int(payloadLength) > maximumPayloadBytes
+                    ? DeviceLabProtocolError.payloadTooLarge
+                    : .malformedFrame
             }
             let frameLength = headerBytes + Int(payloadLength)
             guard buffer.count >= frameLength else { break }
@@ -292,7 +305,9 @@ public final class DeviceLabSecureSession: @unchecked Sendable {
               hello.protocolMinor <= DeviceLabWireCodec.protocolMinor,
               hello.role != role,
               hello.publicKey.count == 32,
-              hello.nonce.count == 32 else {
+              hello.nonce.count == 32,
+              hello.displayName.utf8.count <= 1024,
+              hello.mosaicVersion.utf8.count <= 512 else {
             throw DeviceLabProtocolError.invalidPairingHello
         }
         let peerKey = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: hello.publicKey)

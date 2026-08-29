@@ -6,10 +6,12 @@
  * Module: bounded framing and authenticated session primitives shared by the
  * desktop laboratory and mobile host. Keep transport/UI out of this file.
  * Changelog:
+ * - 2026-08-30: import Security for platform CSPRNG.
  * - 2026-08-30: initial versioned framing, pairing and secure envelopes.
  */
 import CryptoKit
 import Foundation
+import Security
 
 public enum DeviceLabProtocolError: Error, LocalizedError, Sendable {
     case invalidMagic
@@ -266,7 +268,7 @@ public final class DeviceLabSecureSession: @unchecked Sendable {
         self.role = role
         self.instanceID = instanceID
         var bytes = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        precondition(SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess)
         nonce = Data(bytes)
     }
 
@@ -346,13 +348,15 @@ public final class DeviceLabSecureSession: @unchecked Sendable {
         let box = try ChaChaPoly.SealedBox(combined: data)
         let clear: Data
         do {
-            clear = try ChaChaPoly.open(box, using: key, authenticating: aad(sequence: expected, outbound: false))
+            clear = try ChaChaPoly.open(box, using: key,
+                                        authenticating: aad(sequence: expected, outbound: false))
         } catch {
             throw DeviceLabProtocolError.invalidSecurePayload
         }
         let envelope = try DeviceLabPayloadCodec.decode(DeviceLabSecureEnvelope.self, from: clear)
-        guard envelope.sequence == expected else { throw DeviceLabProtocolError.unexpectedSequence }
-        guard receiveSequence != UInt64.max else { throw DeviceLabProtocolError.unexpectedSequence }
+        guard envelope.sequence == expected, receiveSequence != UInt64.max else {
+            throw DeviceLabProtocolError.unexpectedSequence
+        }
         receiveSequence += 1
         return envelope
     }
@@ -372,7 +376,7 @@ public final class DeviceLabSecureSession: @unchecked Sendable {
     private func nonceData(sequence: UInt64, outbound: Bool) -> Data {
         let direction: UInt32
         if role == .desktop {
-            direction = outbound ? 0x4445534b : 0x4d4f424c // DESK / MOBL
+            direction = outbound ? 0x4445534b : 0x4d4f424c
         } else {
             direction = outbound ? 0x4d4f424c : 0x4445534b
         }

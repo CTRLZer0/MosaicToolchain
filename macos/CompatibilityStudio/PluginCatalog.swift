@@ -3,11 +3,15 @@
  * Copyright (C) 2026 Mosaic contributors.
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Module: bounded discovery and validation for native macOS bundle plugins and
- * Python .mosaicplugin packages. Plugins are never loaded into Studio's process.
+ * Module: bounded discovery, package fingerprinting and validation for native
+ * macOS bundle plugins and Python .mosaicplugin packages. Plugins are never
+ * loaded into Studio's process and are disabled until explicitly approved.
  * Changelog:
+ * - 2026-08-30: bind approval to a deterministic SHA-256 package fingerprint.
+ * - 2026-08-30: require explicit approval for newly discovered plugins.
  * - 2026-08-30: initial manifest validation and runtime resolution.
  */
+import CryptoKit
 import Foundation
 
 @MainActor
@@ -18,6 +22,10 @@ final class PluginCatalog: ObservableObject {
 
     static let maximumPlugins = 256
     static let maximumManifestBytes = 256 * 1024
+    static let maximumPackageFiles = 4096
+    static let maximumPackageBytes: UInt64 = 512 * 1024 * 1024
+
+    private static let approvedPluginsKey = "MosaicApprovedPluginFingerprintsV1"
 
     init() {
         refresh()
@@ -37,10 +45,22 @@ final class PluginCatalog: ObservableObject {
 
     func setEnabled(_ enabled: Bool, pluginID: String) {
         guard let index = plugins.firstIndex(where: { $0.id == pluginID }) else { return }
+        let plugin = plugins[index]
+        guard plugin.validationMessage == nil,
+              !plugin.approvalFingerprint.isEmpty else {
+            plugins[index].isEnabled = false
+            return
+        }
+
+        var approved = Set(UserDefaults.standard.stringArray(forKey: Self.approvedPluginsKey) ?? [])
+        let approval = Self.approvalKey(for: plugin)
+        if enabled {
+            approved.insert(approval)
+        } else {
+            approved.remove(approval)
+        }
+        UserDefaults.standard.set(Array(approved).sorted(), forKey: Self.approvedPluginsKey)
         plugins[index].isEnabled = enabled
-        var disabled = Set(UserDefaults.standard.stringArray(forKey: "MosaicDisabledPlugins") ?? [])
-        if enabled { disabled.remove(pluginID) } else { disabled.insert(pluginID) }
-        UserDefaults.standard.set(Array(disabled).sorted(), forKey: "MosaicDisabledPlugins")
     }
 
     static var pluginsDirectory: URL {
@@ -61,7 +81,7 @@ final class PluginCatalog: ObservableObject {
                 includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                 options: [.skipsHiddenFiles]
             )
-            let disabled = Set(UserDefaults.standard.stringArray(forKey: "MosaicDisabledPlugins") ?? [])
+            let approved = Set(UserDefaults.standard.stringArray(forKey: approvedPluginsKey) ?? [])
             var installed: [MosaicInstalledPlugin] = []
             installed.reserveCapacity(min(urls.count, maximumPlugins))
 
@@ -75,12 +95,11 @@ final class PluginCatalog: ObservableObject {
                 guard url.pathExtension == "bundle" || url.pathExtension == "mosaicplugin" else {
                     continue
                 }
-                if let plugin = loadPlugin(at: url, pythonExecutable: pythonExecutable,
-                                           enabled: true) {
-                    var plugin = plugin
-                    plugin.isEnabled = !disabled.contains(plugin.id)
-                    installed.append(plugin)
-                }
+                installed.append(loadPlugin(
+                    at: url,
+                    pythonExecutable: pythonExecutable,
+                    approved: approved
+                ))
             }
 
             let duplicateIDs = Dictionary(grouping: installed, by: \.id)
@@ -104,8 +123,8 @@ final class PluginCatalog: ObservableObject {
     private nonisolated static func loadPlugin(
         at root: URL,
         pythonExecutable: String?,
-        enabled: Bool
-    ) -> MosaicInstalledPlugin? {
+        approved: Set<String>
+    ) -> MosaicInstalledPlugin {
         let manifestURL: URL
         if root.pathExtension == "bundle" {
             manifestURL = root
@@ -123,7 +142,8 @@ final class PluginCatalog: ObservableObject {
               let data = try? Data(contentsOf: manifestURL, options: .mappedIfSafe),
               let manifest = try? JSONDecoder().decode(MosaicPluginManifest.self, from: data) else {
             return MosaicInstalledPlugin(
-                manifest: invalidManifest(for: root), rootURL: root, isEnabled: false,
+                manifest: invalidManifest(for: root), rootURL: root,
+                approvalFingerprint: "", isEnabled: false,
                 validationMessage: "Missing, oversized or malformed mosaic-plugin.json."
             )
         }
@@ -132,9 +152,13 @@ final class PluginCatalog: ObservableObject {
         if manifest.formatVersion != MosaicPluginManifest.currentFormatVersion ||
             !validIdentifier(manifest.identifier) || manifest.name.isEmpty ||
             manifest.name.utf8.count > 256 || manifest.version.isEmpty ||
-            manifest.version.utf8.count > 128 || manifest.entryPoint.isEmpty ||
-            manifest.entryPoint.utf8.count > 1024 || manifest.commands.count > 256 {
-            validationMessage = "Plugin manifest contains unsupported or invalid fields."
+            manifest.version.utf8.count > 128 || manifest.minimumMosaicVersion.isEmpty ||
+            manifest.minimumMosaicVersion.utf8.count > 128 || manifest.entryPoint.isEmpty ||
+            manifest.entryPoint.utf8.count > 1024 || manifest.commands.count > 256 ||
+            Set(manifest.commands.map(\.id)).count != manifest.commands.count ||
+            Set(manifest.capabilities).count != manifest.capabilities.count ||
+            Set(manifest.contributions).count != manifest.contributions.count {
+            validationMessage = "Plugin manifest contains unsupported, duplicate or invalid fields."
         } else if root.pathExtension == "bundle" && manifest.runtime != .nativeExecutable {
             validationMessage = "A .bundle plugin must use the nativeExecutable runtime."
         } else if root.pathExtension == "mosaicplugin" && manifest.runtime == .nativeExecutable {
@@ -145,12 +169,29 @@ final class PluginCatalog: ObservableObject {
             validationMessage = "Plugin entry point is missing, outside its package, or not executable/readable."
         }
 
-        return MosaicInstalledPlugin(
+        let fingerprint: String
+        do {
+            fingerprint = try packageFingerprint(root: root)
+        } catch {
+            fingerprint = ""
+            if validationMessage == nil {
+                validationMessage = "Plugin package could not be fingerprinted safely: \(error.localizedDescription)"
+            }
+        }
+
+        var plugin = MosaicInstalledPlugin(
             manifest: manifest,
             rootURL: root,
-            isEnabled: enabled && validationMessage == nil,
+            approvalFingerprint: fingerprint,
+            isEnabled: false,
             validationMessage: validationMessage
         )
+        if validationMessage == nil,
+           !fingerprint.isEmpty,
+           approved.contains(approvalKey(for: plugin)) {
+            plugin.isEnabled = true
+        }
+        return plugin
     }
 
     nonisolated static func resolveEntryPoint(
@@ -173,6 +214,105 @@ final class PluginCatalog: ObservableObject {
             return candidate.pathExtension == "py" && FileManager.default.isReadableFile(atPath: candidate.path)
                 ? candidate : nil
         }
+    }
+
+    private nonisolated static func packageFingerprint(root: URL) throws -> String {
+        let fileManager = FileManager.default
+        let root = root.standardizedFileURL.resolvingSymlinksInPath()
+        guard let enumerator = fileManager.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey],
+            options: [],
+            errorHandler: { _, _ in false }
+        ) else {
+            throw PluginFingerprintError.enumerationFailed
+        }
+
+        var entries: [URL] = []
+        while let url = enumerator.nextObject() as? URL {
+            entries.append(url)
+            if entries.count > maximumPackageFiles {
+                throw PluginFingerprintError.tooManyFiles
+            }
+        }
+        entries.sort {
+            relativePath(of: $0, root: root) < relativePath(of: $1, root: root)
+        }
+
+        var hasher = SHA256()
+        var totalBytes: UInt64 = 0
+        for url in entries {
+            let relative = relativePath(of: url, root: root)
+            guard !relative.isEmpty,
+                  let values = try? url.resourceValues(
+                    forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
+                  ) else {
+                throw PluginFingerprintError.invalidEntry
+            }
+
+            if values.isSymbolicLink == true {
+                let destination = try fileManager.destinationOfSymbolicLink(atPath: url.path)
+                let resolved = url.deletingLastPathComponent()
+                    .appendingPathComponent(destination)
+                    .standardizedFileURL.resolvingSymlinksInPath()
+                guard isContained(resolved, by: root) else {
+                    throw PluginFingerprintError.externalSymlink
+                }
+                update(&hasher, marker: "L", path: relative)
+                hasher.update(data: Data(destination.utf8))
+                hasher.update(data: Data([0]))
+                continue
+            }
+            if values.isDirectory == true {
+                update(&hasher, marker: "D", path: relative)
+                continue
+            }
+            guard values.isRegularFile == true else {
+                throw PluginFingerprintError.invalidEntry
+            }
+
+            let size = UInt64(max(0, values.fileSize ?? 0))
+            guard totalBytes <= maximumPackageBytes - min(size, maximumPackageBytes) else {
+                throw PluginFingerprintError.packageTooLarge
+            }
+            totalBytes += size
+            guard totalBytes <= maximumPackageBytes else {
+                throw PluginFingerprintError.packageTooLarge
+            }
+            update(&hasher, marker: "F", path: relative)
+            var bigEndianSize = size.bigEndian
+            withUnsafeBytes(of: &bigEndianSize) { hasher.update(data: Data($0)) }
+
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            while true {
+                let chunk = handle.readData(ofLength: 64 * 1024)
+                if chunk.isEmpty { break }
+                hasher.update(data: chunk)
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private nonisolated static func update(
+        _ hasher: inout SHA256,
+        marker: String,
+        path: String
+    ) {
+        hasher.update(data: Data(marker.utf8))
+        hasher.update(data: Data([0]))
+        hasher.update(data: Data(path.utf8))
+        hasher.update(data: Data([0]))
+    }
+
+    private nonisolated static func approvalKey(for plugin: MosaicInstalledPlugin) -> String {
+        plugin.manifest.identifier + "|" + plugin.approvalFingerprint
+    }
+
+    private nonisolated static func relativePath(of child: URL, root: URL) -> String {
+        let rootPath = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        guard child.path.hasPrefix(rootPath) else { return "" }
+        return String(child.path.dropFirst(rootPath.count))
     }
 
     private nonisolated static func invalidManifest(for root: URL) -> MosaicPluginManifest {
@@ -217,5 +357,23 @@ final class PluginCatalog: ObservableObject {
             if FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
         }
         return nil
+    }
+}
+
+private enum PluginFingerprintError: LocalizedError {
+    case enumerationFailed
+    case tooManyFiles
+    case packageTooLarge
+    case invalidEntry
+    case externalSymlink
+
+    var errorDescription: String? {
+        switch self {
+        case .enumerationFailed: "Could not enumerate the plugin package."
+        case .tooManyFiles: "Plugin package contains too many files."
+        case .packageTooLarge: "Plugin package exceeds the 512 MiB fingerprint limit."
+        case .invalidEntry: "Plugin package contains an unsupported filesystem entry."
+        case .externalSymlink: "Plugin package contains a symlink outside its package root."
+        }
     }
 }

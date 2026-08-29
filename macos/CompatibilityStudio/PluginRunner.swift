@@ -7,6 +7,7 @@
  * A plugin crash never occurs inside Studio; stdin/stdout use one bounded,
  * length-prefixed JSON request/response frame.
  * Changelog:
+ * - 2026-08-30: re-fingerprint before spawn and allow only package-local Python imports.
  * - 2026-08-30: keep the global Lab Bridge token out of plugin environments and hard-kill timeouts.
  * - 2026-08-30: initial isolated runner with timeout/output bounds.
  */
@@ -22,6 +23,7 @@ struct MosaicPluginInvocationResult: Sendable {
 enum MosaicPluginRunnerError: Error, LocalizedError {
     case pluginDisabled
     case invalidPlugin(String)
+    case packageChanged
     case pythonUnavailable
     case requestTooLarge
     case launchFailed(String)
@@ -34,6 +36,7 @@ enum MosaicPluginRunnerError: Error, LocalizedError {
         switch self {
         case .pluginDisabled: "The plugin is disabled."
         case .invalidPlugin(let message): message
+        case .packageChanged: "The plugin package changed after it was approved. Rescan and approve the new fingerprint before running it."
         case .pythonUnavailable: "Python 3 is required by this plugin but is unavailable."
         case .requestTooLarge: "The plugin request exceeds the protocol limit."
         case .launchFailed(let message): "Plugin launch failed: \(message)"
@@ -84,13 +87,27 @@ final class PluginRunner: @unchecked Sendable {
     ) throws -> MosaicPluginInvocationResult {
         guard plugin.isEnabled else { throw MosaicPluginRunnerError.pluginDisabled }
         guard plugin.validationMessage == nil,
-              let entryPoint = PluginCatalog.resolveEntryPoint(
-                manifest: plugin.manifest,
-                root: plugin.rootURL
-              ) else {
+              !plugin.approvalFingerprint.isEmpty else {
             throw MosaicPluginRunnerError.invalidPlugin(
-                plugin.validationMessage ?? "Plugin entry point is invalid."
+                plugin.validationMessage ?? "Plugin approval fingerprint is invalid."
             )
+        }
+        let currentFingerprint: String
+        do {
+            currentFingerprint = try PluginCatalog.packageFingerprint(root: plugin.rootURL)
+        } catch {
+            throw MosaicPluginRunnerError.invalidPlugin(
+                "Plugin package could not be revalidated: \(error.localizedDescription)"
+            )
+        }
+        guard currentFingerprint == plugin.approvalFingerprint else {
+            throw MosaicPluginRunnerError.packageChanged
+        }
+        guard let entryPoint = PluginCatalog.resolveEntryPoint(
+            manifest: plugin.manifest,
+            root: plugin.rootURL
+        ) else {
+            throw MosaicPluginRunnerError.invalidPlugin("Plugin entry point is invalid.")
         }
         guard !method.isEmpty,
               method.utf8.count <= Self.maximumMethodBytes,
@@ -112,7 +129,8 @@ final class PluginRunner: @unchecked Sendable {
         case .python3:
             guard let pythonExecutable else { throw MosaicPluginRunnerError.pythonUnavailable }
             process.executableURL = URL(fileURLWithPath: pythonExecutable)
-            process.arguments = ["-I", "-u", entryPoint.path]
+            let bootstrap = "import runpy,sys; root,entry=sys.argv[1:3]; sys.path.insert(0,root); sys.argv=[entry]; runpy.run_path(entry,run_name='__main__')"
+            process.arguments = ["-I", "-u", "-c", bootstrap, plugin.rootURL.path, entryPoint.path]
         }
         process.currentDirectoryURL = plugin.rootURL
         process.environment = sanitizedEnvironment(for: plugin)
@@ -229,7 +247,7 @@ final class PluginRunner: @unchecked Sendable {
         environment["MOSAIC_PLUGIN_ID"] = plugin.manifest.identifier
         environment["MOSAIC_PLUGIN_VERSION"] = plugin.manifest.version
         environment["MOSAIC_PLUGIN_PROTOCOL"] = "1"
-        environment["MOSAIC_PLUGIN_CAPABILITIES"] = plugin.manifest.capabilities
+        environment["MOSAIC_PLUGIN_REQUESTED_CAPABILITIES"] = plugin.manifest.capabilities
             .map(\.rawValue)
             .sorted()
             .joined(separator: ",")

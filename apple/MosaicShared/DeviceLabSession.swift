@@ -6,6 +6,7 @@
  * Module: converts framed transport events into semantic pairing, snapshot and
  * experiment operations. UI never handles cryptographic/session details.
  * Changelog:
+ * - 2026-08-30: bound pairing/requests and correlate secure responses by request ID.
  * - 2026-08-30: handle verification confirmation from either pending state.
  * - 2026-08-30: initial verified session state machine.
  */
@@ -35,6 +36,11 @@ public final class DeviceLabSession: ObservableObject, Identifiable {
     private var nextRequestID: UInt64 = 1
     private var helloSent = false
     private var started = false
+    private var handshakeTimeoutTask: Task<Void, Never>?
+    private var snapshotTimeoutTask: Task<Void, Never>?
+    private var experimentTimeoutTask: Task<Void, Never>?
+    private var pendingSnapshotRequestID: UInt64?
+    private var pendingExperimentRequestID: UInt64?
 
     public init(
         transport: DeviceLabTransportConnection,
@@ -49,6 +55,12 @@ public final class DeviceLabSession: ObservableObject, Identifiable {
         self.secureSession = DeviceLabSecureSession(role: role)
     }
 
+    deinit {
+        handshakeTimeoutTask?.cancel()
+        snapshotTimeoutTask?.cancel()
+        experimentTimeoutTask?.cancel()
+    }
+
     public func start(displayName: String, mosaicVersion: String) {
         guard !started else { return }
         started = true
@@ -57,6 +69,7 @@ public final class DeviceLabSession: ObservableObject, Identifiable {
             await self?.handle(frame)
         }
         transport.start()
+        scheduleHandshakeTimeout()
         do {
             let hello = secureSession.makeHello(
                 displayName: displayName,
@@ -86,8 +99,7 @@ public final class DeviceLabSession: ObservableObject, Identifiable {
             let payload = try DeviceLabPayloadCodec.encode(decision)
             try sendSecure(type: .verificationDecision, payload: payload)
             if !accepted {
-                state = .closed
-                transport.close()
+                closeInternal(sendClose: false)
                 return
             }
             if peerVerificationAccepted {
@@ -101,37 +113,46 @@ public final class DeviceLabSession: ObservableObject, Identifiable {
     }
 
     public func refreshSnapshot() {
-        guard case .connected = state else { return }
+        guard case .connected = state, pendingSnapshotRequestID == nil else { return }
         do {
             let requestID = allocateRequestID()
+            pendingSnapshotRequestID = requestID
             try sendSecure(type: .requestSnapshot, requestID: requestID)
+            scheduleSnapshotTimeout(requestID: requestID)
         } catch {
+            pendingSnapshotRequestID = nil
             fail(error)
         }
     }
 
     public func runExperiment(_ plan: DeviceLabExperimentPlan) {
-        guard case .connected = state else { return }
+        guard case .connected = state, pendingExperimentRequestID == nil else { return }
         do {
+            let requestID = allocateRequestID()
             let payload = try DeviceLabPayloadCodec.encode(plan)
-            try sendSecure(type: .runExperiment, requestID: allocateRequestID(), payload: payload)
+            pendingExperimentRequestID = requestID
+            try sendSecure(type: .runExperiment, requestID: requestID, payload: payload)
+            scheduleExperimentTimeout(
+                requestID: requestID,
+                duration: TimeInterval(plan.maximumDurationSeconds) + 15
+            )
         } catch {
+            pendingExperimentRequestID = nil
             fail(error)
         }
     }
 
     public func close() {
-        guard state != .closed else { return }
-        try? transport.send(DeviceLabFrame(type: .close))
-        transport.close()
-        state = .closed
+        closeInternal(sendClose: true)
     }
 
     private func handle(_ frame: DeviceLabFrame) async {
         do {
             switch frame.type {
             case .pairingHello:
-                guard !localVerificationAccepted,
+                guard frame.requestID == 0,
+                      !frame.payload.isEmpty,
+                      !localVerificationAccepted,
                       peerName == nil,
                       helloSent else {
                     throw DeviceLabProtocolError.malformedFrame
@@ -145,11 +166,16 @@ public final class DeviceLabSession: ObservableObject, Identifiable {
 
             case .secure:
                 let envelope = try secureSession.open(frame.payload)
+                guard frame.requestID == envelope.requestID else {
+                    throw DeviceLabProtocolError.unexpectedResponse
+                }
                 try await handleSecure(envelope)
 
             case .close:
-                transport.close()
-                state = .closed
+                guard frame.requestID == 0, frame.payload.isEmpty else {
+                    throw DeviceLabProtocolError.malformedFrame
+                }
+                closeInternal(sendClose: false)
             }
         } catch {
             fail(error)
@@ -159,14 +185,14 @@ public final class DeviceLabSession: ObservableObject, Identifiable {
     private func handleSecure(_ envelope: DeviceLabSecureEnvelope) async throws {
         switch envelope.type {
         case .verificationDecision:
+            guard envelope.requestID == 0 else { throw DeviceLabProtocolError.unexpectedResponse }
             let decision = try DeviceLabPayloadCodec.decode(
                 DeviceLabVerificationDecision.self,
                 from: envelope.payload
             )
             peerVerificationAccepted = decision.accepted
             if !decision.accepted {
-                transport.close()
-                state = .closed
+                closeInternal(sendClose: false)
                 return
             }
             if localVerificationAccepted {
@@ -175,7 +201,8 @@ public final class DeviceLabSession: ObservableObject, Identifiable {
 
         case .requestSnapshot:
             try requireVerified()
-            guard let snapshotProvider else {
+            guard envelope.requestID != 0, envelope.payload.isEmpty,
+                  let snapshotProvider else {
                 throw DeviceLabProtocolError.malformedFrame
             }
             let snapshot = try await snapshotProvider()
@@ -184,19 +211,30 @@ public final class DeviceLabSession: ObservableObject, Identifiable {
 
         case .snapshot:
             try requireVerified()
+            guard envelope.requestID != 0,
+                  pendingSnapshotRequestID == envelope.requestID else {
+                throw DeviceLabProtocolError.unexpectedResponse
+            }
+            pendingSnapshotRequestID = nil
+            snapshotTimeoutTask?.cancel()
+            snapshotTimeoutTask = nil
             snapshot = try DeviceLabPayloadCodec.decode(DeviceLabSnapshot.self, from: envelope.payload)
+            lastError = nil
 
         case .ping:
             try requireVerified()
+            guard envelope.payload.isEmpty else { throw DeviceLabProtocolError.malformedFrame }
             try sendSecure(type: .pong, requestID: envelope.requestID)
 
         case .pong:
             try requireVerified()
+            guard envelope.payload.isEmpty else { throw DeviceLabProtocolError.malformedFrame }
 
         case .runExperiment:
             try requireVerified()
-            guard let experimentProvider else {
-                throw DeviceLabProtocolError.malformedFrame
+            guard envelope.requestID != 0,
+                  let experimentProvider else {
+                throw DeviceLabProtocolError.unsupportedMessage
             }
             let plan = try DeviceLabPayloadCodec.decode(DeviceLabExperimentPlan.self, from: envelope.payload)
             let result = try await experimentProvider(plan)
@@ -205,10 +243,18 @@ public final class DeviceLabSession: ObservableObject, Identifiable {
 
         case .experimentResult:
             try requireVerified()
+            guard envelope.requestID != 0,
+                  pendingExperimentRequestID == envelope.requestID else {
+                throw DeviceLabProtocolError.unexpectedResponse
+            }
+            pendingExperimentRequestID = nil
+            experimentTimeoutTask?.cancel()
+            experimentTimeoutTask = nil
             lastExperiment = try DeviceLabPayloadCodec.decode(
                 DeviceLabExperimentResult.self,
                 from: envelope.payload
             )
+            lastError = nil
 
         case .startLogStream,
              .stopLogStream,
@@ -218,11 +264,15 @@ public final class DeviceLabSession: ObservableObject, Identifiable {
              .supportPackOffer,
              .supportPackResult:
             try requireVerified()
+            throw DeviceLabProtocolError.unsupportedMessage
         }
     }
 
     private func becomeConnected() {
+        handshakeTimeoutTask?.cancel()
+        handshakeTimeoutTask = nil
         state = .connected
+        lastError = nil
         if role == .desktop { refreshSnapshot() }
     }
 
@@ -247,11 +297,73 @@ public final class DeviceLabSession: ObservableObject, Identifiable {
 
     private func allocateRequestID() -> UInt64 {
         if nextRequestID == UInt64.max { nextRequestID = 1 }
-        defer { nextRequestID += 1 }
-        return nextRequestID
+        let value = nextRequestID
+        nextRequestID += 1
+        if nextRequestID == 0 { nextRequestID = 1 }
+        return value
+    }
+
+    private func scheduleHandshakeTimeout() {
+        handshakeTimeoutTask?.cancel()
+        handshakeTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(30))
+            guard let self, !Task.isCancelled else { return }
+            guard case .connected = self.state else {
+                self.fail(DeviceLabProtocolError.handshakeTimedOut)
+                return
+            }
+        }
+    }
+
+    private func scheduleSnapshotTimeout(requestID: UInt64) {
+        snapshotTimeoutTask?.cancel()
+        snapshotTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard let self, !Task.isCancelled,
+                  self.pendingSnapshotRequestID == requestID else { return }
+            self.pendingSnapshotRequestID = nil
+            self.snapshotTimeoutTask = nil
+            self.lastError = DeviceLabProtocolError.requestTimedOut.localizedDescription
+        }
+    }
+
+    private func scheduleExperimentTimeout(requestID: UInt64, duration: TimeInterval) {
+        experimentTimeoutTask?.cancel()
+        experimentTimeoutTask = Task { @MainActor [weak self] in
+            let bounded = max(1, min(915, duration))
+            try? await Task.sleep(for: .seconds(bounded))
+            guard let self, !Task.isCancelled,
+                  self.pendingExperimentRequestID == requestID else { return }
+            self.pendingExperimentRequestID = nil
+            self.experimentTimeoutTask = nil
+            self.lastError = DeviceLabProtocolError.requestTimedOut.localizedDescription
+        }
+    }
+
+    private func closeInternal(sendClose: Bool) {
+        guard state != .closed else { return }
+        handshakeTimeoutTask?.cancel()
+        snapshotTimeoutTask?.cancel()
+        experimentTimeoutTask?.cancel()
+        handshakeTimeoutTask = nil
+        snapshotTimeoutTask = nil
+        experimentTimeoutTask = nil
+        pendingSnapshotRequestID = nil
+        pendingExperimentRequestID = nil
+        if sendClose { try? transport.send(DeviceLabFrame(type: .close)) }
+        transport.close()
+        state = .closed
     }
 
     private func fail(_ error: Error) {
+        handshakeTimeoutTask?.cancel()
+        snapshotTimeoutTask?.cancel()
+        experimentTimeoutTask?.cancel()
+        handshakeTimeoutTask = nil
+        snapshotTimeoutTask = nil
+        experimentTimeoutTask = nil
+        pendingSnapshotRequestID = nil
+        pendingExperimentRequestID = nil
         lastError = error.localizedDescription
         state = .failed(message: error.localizedDescription)
         transport.close()

@@ -6,6 +6,7 @@
  * Module: language-neutral plugin metadata shared by native macOS bundles,
  * Python packages and Compatibility Studio. Execution policy stays platform-local.
  * Changelog:
+ * - 2026-08-30: add capability-scoped command invocation context.
  * - 2026-08-30: make manifest enums explicitly Hashable for duplicate validation.
  * - 2026-08-30: bind local enable grants to immutable package fingerprints.
  * - 2026-08-30: initial native/Python plugin schema and capability model.
@@ -127,6 +128,29 @@ public struct MosaicInstalledPlugin: Identifiable, Hashable, Sendable {
         self.approvalFingerprint = approvalFingerprint
         self.isEnabled = isEnabled
         self.validationMessage = validationMessage
+    }
+}
+
+/// Standard payload for `command.execute`. The host includes only capability
+/// data it currently implements and the user-approved plugin requested. A nil
+/// field means the data is unavailable or was not granted; plugins must not
+/// infer permission from package contents or the local Lab Bridge.
+public struct MosaicPluginCommandInvocation: Codable, Sendable {
+    public var commandID: String
+    public var grantedCapabilities: [MosaicPluginCapability]
+    public var deviceSnapshot: DeviceLabSnapshot?
+    public var aotInventory: [DeviceLabAOTRecord]?
+
+    public init(
+        commandID: String,
+        grantedCapabilities: [MosaicPluginCapability] = [],
+        deviceSnapshot: DeviceLabSnapshot? = nil,
+        aotInventory: [DeviceLabAOTRecord]? = nil
+    ) {
+        self.commandID = String(commandID.prefix(128))
+        self.grantedCapabilities = grantedCapabilities
+        self.deviceSnapshot = deviceSnapshot
+        self.aotInventory = aotInventory
     }
 }
 

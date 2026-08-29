@@ -7,6 +7,8 @@
  * Pairing, payload semantics and UI remain separate and reusable across other
  * transports such as a future USB tunnel.
  * Changelog:
+ * - 2026-08-30: filter incompatible Bonjour peers and bound service text by UTF-8 bytes.
+ * - 2026-08-30: make transport start idempotent before NWConnection becomes ready.
  * - 2026-08-30: enforce concurrent connection limits without exhausting NWListener.
  * - 2026-08-30: initial Bonjour browser/host and framed connection transport.
  */
@@ -16,6 +18,24 @@ import Network
 public enum DeviceLabNetworking {
     public static let bonjourType = "_mosaiclab._tcp"
     public static let maximumConnections = 8
+    public static let advertisedProtocolMajor = "1"
+
+    static func boundedUTF8(_ value: String, maximumBytes: Int, fallback: String = "") -> String {
+        guard maximumBytes > 0 else { return "" }
+        var result = ""
+        result.reserveCapacity(min(value.count, maximumBytes))
+        var used = 0
+        for character in value {
+            let text = String(character)
+            let bytes = text.utf8.count
+            if used + bytes > maximumBytes { break }
+            result.append(character)
+            used += bytes
+        }
+        if !result.isEmpty { return result }
+        if !fallback.isEmpty, fallback.utf8.count <= maximumBytes { return fallback }
+        return ""
+    }
 }
 
 @MainActor
@@ -38,12 +58,22 @@ public final class DeviceLabBrowser: ObservableObject {
             using: parameters
         )
         browser.stateUpdateHandler = { [weak self] state in
-            if case .failed(let error) = state {
-                Task { @MainActor in self?.errorMessage = error.localizedDescription }
+            Task { @MainActor in
+                guard let self else { return }
+                switch state {
+                case .ready:
+                    self.errorMessage = nil
+                case .failed(let error):
+                    self.errorMessage = error.localizedDescription
+                case .cancelled:
+                    break
+                default:
+                    break
+                }
             }
         }
         browser.browseResultsChangedHandler = { [weak self] results, _ in
-            let resolved = results.map(Self.resolve)
+            let resolved = results.compactMap(Self.resolve)
             Task { @MainActor in
                 guard let self else { return }
                 self.endpoints = Dictionary(uniqueKeysWithValues: resolved.map { ($0.peer.id, $0.endpoint) })
@@ -61,6 +91,7 @@ public final class DeviceLabBrowser: ObservableObject {
         browser = nil
         peers = []
         endpoints = [:]
+        errorMessage = nil
     }
 
     public func connect(to peer: DeviceLabPeer) -> DeviceLabTransportConnection? {
@@ -74,7 +105,12 @@ public final class DeviceLabBrowser: ObservableObject {
 
     private nonisolated static func resolve(
         _ result: NWBrowser.Result
-    ) -> (peer: DeviceLabPeer, endpoint: NWEndpoint) {
+    ) -> (peer: DeviceLabPeer, endpoint: NWEndpoint)? {
+        guard case let .bonjour(txtRecord) = result.metadata,
+              txtRecord["protocol"] == DeviceLabNetworking.advertisedProtocolMajor else {
+            return nil
+        }
+
         var displayName = result.endpoint.debugDescription
         var identifier = result.endpoint.debugDescription
         if case let .service(name, type, domain, _) = result.endpoint {
@@ -82,12 +118,7 @@ public final class DeviceLabBrowser: ObservableObject {
             identifier = "\(name)|\(type)|\(domain)"
         }
 
-        var deviceClass: DeviceLabDeviceClass?
-        if case let .bonjour(txtRecord) = result.metadata,
-           let rawClass = txtRecord["class"] {
-            deviceClass = DeviceLabDeviceClass(rawValue: rawClass)
-        }
-
+        let deviceClass = txtRecord["class"].flatMap(DeviceLabDeviceClass.init(rawValue:))
         return (
             DeviceLabPeer(
                 id: identifier,
@@ -127,12 +158,16 @@ public final class DeviceLabHost: ObservableObject {
             parameters.includePeerToPeer = true
             let listener = try NWListener(using: parameters, on: .any)
             let txtRecord = NWTXTRecord([
-                "protocol": "1",
+                "protocol": DeviceLabNetworking.advertisedProtocolMajor,
                 "class": deviceClass.rawValue,
-                "mosaic": String(mosaicVersion.prefix(64)),
+                "mosaic": DeviceLabNetworking.boundedUTF8(mosaicVersion, maximumBytes: 64),
             ])
             listener.service = NWListener.Service(
-                name: String(serviceName.prefix(63)),
+                name: DeviceLabNetworking.boundedUTF8(
+                    serviceName.trimmingCharacters(in: .whitespacesAndNewlines),
+                    maximumBytes: 63,
+                    fallback: "Mosaic Device"
+                ),
                 type: DeviceLabNetworking.bonjourType,
                 domain: nil,
                 txtRecord: txtRecord
@@ -200,6 +235,7 @@ public final class DeviceLabTransportConnection: ObservableObject, Identifiable 
     private var receiveBuffer = Data()
     private let onClose: (() -> Void)?
     private var closeNotified = false
+    private var started = false
 
     public init(connection: NWConnection, onClose: (() -> Void)? = nil) {
         self.connection = connection
@@ -209,7 +245,8 @@ public final class DeviceLabTransportConnection: ObservableObject, Identifiable 
     deinit { connection.cancel() }
 
     public func start() {
-        guard !isReady, !isClosed else { return }
+        guard !started, !isClosed else { return }
+        started = true
         connection.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in self?.handle(state) }
         }
@@ -218,7 +255,7 @@ public final class DeviceLabTransportConnection: ObservableObject, Identifiable 
     }
 
     public func send(_ frame: DeviceLabFrame) throws {
-        guard !isClosed else { throw DeviceLabProtocolError.malformedFrame }
+        guard started, !isClosed else { throw DeviceLabProtocolError.malformedFrame }
         let data = try DeviceLabWireCodec.encode(frame)
         connection.send(content: data, completion: .contentProcessed { [weak self] error in
             guard let error else { return }
@@ -285,6 +322,7 @@ public final class DeviceLabTransportConnection: ObservableObject, Identifiable 
         guard !isClosed else { return }
         isClosed = true
         isReady = false
+        receiveBuffer.removeAll(keepingCapacity: false)
         if !closeNotified {
             closeNotified = true
             onClose?()

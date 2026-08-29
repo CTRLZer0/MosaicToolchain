@@ -13,8 +13,10 @@ final class StudioStore: ObservableObject {
     @Published var project: SupportProject = .starter
     @Published var selectedShimID: String? = SupportProject.starter.shims.first?.id
     @Published var builtInShims: [SupportShim] = []
+    @Published var compatibilitySuggestions: [CompatibilitySuggestionRecord] = []
     @Published var projectURL: URL?
     @Published var lastBuildURL: URL?
+    @Published var analyzedLogURL: URL?
     @Published var statusMessage = "Ready to author a hot-loadable compatibility update."
     @Published var lastOperationSucceeded = true
 
@@ -39,10 +41,12 @@ final class StudioStore: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         do {
-            project = try SupportProjectCodec.decode(Data(contentsOf: url))
+            let rawData = try Data(contentsOf: url)
+            let canonicalData = try canonicalProjectData(rawData)
+            project = try SupportProjectCodec.decode(canonicalData)
             projectURL = url
             selectedShimID = project.shims.first?.id
-            statusMessage = "Opened \(url.lastPathComponent)."
+            statusMessage = "Opened and engine-validated \(url.lastPathComponent)."
             lastOperationSucceeded = true
         } catch {
             statusMessage = "Could not open project: \(error.localizedDescription)"
@@ -62,9 +66,11 @@ final class StudioStore: ObservableObject {
         guard let destination else { return }
 
         do {
-            try SupportProjectCodec.encode(project).write(to: destination, options: .atomic)
+            let draftData = try SupportProjectCodec.encode(project)
+            let canonicalData = try canonicalProjectData(draftData)
+            try canonicalData.write(to: destination, options: .atomic)
             projectURL = destination
-            statusMessage = "Saved \(destination.lastPathComponent)."
+            statusMessage = "Saved \(destination.lastPathComponent) using the shared engine schema."
             lastOperationSucceeded = true
         } catch {
             statusMessage = "Could not save project: \(error.localizedDescription)"
@@ -91,6 +97,47 @@ final class StudioStore: ObservableObject {
             statusMessage = "Build failed: \(error.localizedDescription)"
             lastOperationSucceeded = false
         }
+    }
+
+    func analyzeRuntimeLog() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.plainText, .data]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.message = "Choose a Mosaic or guest runtime log to extract reusable compatibility evidence."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        analyzeRuntimeLog(at: url)
+    }
+
+    func analyzeRuntimeLog(at url: URL) {
+        do {
+            let logData = try Data(contentsOf: url, options: .mappedIfSafe)
+            var bridgeError: NSError?
+            guard let suggestionData = MosaicCompatibilitySuggestionsForLogData(logData as NSData, &bridgeError) else {
+                throw bridgeError ?? CocoaError(.fileReadCorruptFile)
+            }
+            compatibilitySuggestions = try JSONDecoder().decode(
+                [CompatibilitySuggestionRecord].self,
+                from: suggestionData as Data
+            )
+            analyzedLogURL = url
+            statusMessage = compatibilitySuggestions.isEmpty
+                ? "No reusable compatibility evidence found in \(url.lastPathComponent)."
+                : "Learned \(compatibilitySuggestions.count) candidate fixes from \(url.lastPathComponent)."
+            lastOperationSucceeded = true
+        } catch {
+            compatibilitySuggestions = []
+            analyzedLogURL = nil
+            statusMessage = "Could not analyze runtime log: \(error.localizedDescription)"
+            lastOperationSucceeded = false
+        }
+    }
+
+    func clearCompatibilitySuggestions() {
+        compatibilitySuggestions = []
+        analyzedLogURL = nil
+        statusMessage = "Cleared the current runtime-learning session."
+        lastOperationSucceeded = true
     }
 
     func addShim() {
@@ -144,6 +191,14 @@ final class StudioStore: ObservableObject {
                 self.selectedShimID = updated.id
             }
         )
+    }
+
+    private func canonicalProjectData(_ data: Data) throws -> Data {
+        var bridgeError: NSError?
+        guard let canonical = MosaicCanonicalSupportProjectJSON(data as NSData, &bridgeError) else {
+            throw bridgeError ?? CocoaError(.fileReadCorruptFile)
+        }
+        return canonical as Data
     }
 
     private func loadBuiltInShims() {

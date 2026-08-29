@@ -4,9 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Module: authenticated loopback-only bridge for external development tools.
- * The bridge is intentionally JSON and length-prefixed for language-neutral
- * clients while Device Lab's mobile protocol remains binary and encrypted.
+ * JSON + length-prefixed framing keeps clients language-neutral.
  * Changelog:
+ * - 2026-08-30: harden capability advertisement, bounds and concurrent sessions.
  * - 2026-08-30: initial bounded local bridge with CSPRNG token discovery file.
  */
 import Foundation
@@ -33,14 +33,26 @@ final class LabBridgeServer: ObservableObject {
 
     static let maximumRequestBytes = 1024 * 1024
     static let maximumConnections = 8
+    static let maximumMethodBytes = 128
+    static let maximumTokenBytes = 128
 
     private let queue = DispatchQueue(label: "dev.mosaic.compatibility-studio.lab-bridge", qos: .utility)
     private var listener: NWListener?
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private let token: String
+    private let capabilities: [MosaicLabBridgeCapability]
     private let handler: Handler
 
-    init(handler: @escaping Handler) {
+    init(
+        capabilities: [MosaicLabBridgeCapability] = [
+            .readLabStatus,
+            .readDeviceSnapshot,
+            .readPluginCatalog,
+            .readToolCatalog,
+        ],
+        handler: @escaping Handler
+    ) {
+        self.capabilities = Array(Set(capabilities)).sorted { $0.rawValue < $1.rawValue }
         self.handler = handler
         token = Self.makeToken()
     }
@@ -57,7 +69,6 @@ final class LabBridgeServer: ObservableObject {
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
             parameters.allowLocalEndpointReuse = false
             let listener = try NWListener(using: parameters)
-            listener.newConnectionLimit = Self.maximumConnections
             listener.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor in self?.handleListenerState(state) }
             }
@@ -114,10 +125,11 @@ final class LabBridgeServer: ObservableObject {
         connectedClients = connections.count
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             guard let connection else { return }
-            if case .failed = state {
+            switch state {
+            case .failed, .cancelled:
                 Task { @MainActor in self?.remove(connection) }
-            } else if case .cancelled = state {
-                Task { @MainActor in self?.remove(connection) }
+            default:
+                break
             }
         }
         connection.start(queue: queue)
@@ -166,9 +178,7 @@ final class LabBridgeServer: ObservableObject {
                 connection.cancel()
                 return
             }
-            Task { @MainActor in
-                await self.process(data, on: connection)
-            }
+            Task { @MainActor in await self.process(data, on: connection) }
         }
     }
 
@@ -177,42 +187,66 @@ final class LabBridgeServer: ObservableObject {
         do {
             let request = try JSONDecoder().decode(MosaicLabBridgeRequest.self, from: data)
             guard request.protocolVersion == 1 else {
-                response = .init(requestID: request.requestID, succeeded: false,
-                                 errorCode: "unsupported-version",
-                                 message: "Unsupported Mosaic Lab Bridge protocol version.")
-                send(response, on: connection, closeAfterSend: true)
+                send(.init(
+                    requestID: request.requestID,
+                    succeeded: false,
+                    errorCode: "unsupported-version",
+                    message: "Unsupported Mosaic Lab Bridge protocol version."
+                ), on: connection, closeAfterSend: true)
+                return
+            }
+            guard request.method.utf8.count <= Self.maximumMethodBytes,
+                  request.token.utf8.count <= Self.maximumTokenBytes else {
+                send(.init(
+                    requestID: request.requestID,
+                    succeeded: false,
+                    errorCode: "invalid-request",
+                    message: "Method or token exceeds the protocol limit."
+                ), on: connection, closeAfterSend: true)
                 return
             }
             guard Self.constantTimeEqual(request.token, token) else {
-                response = .init(requestID: request.requestID, succeeded: false,
-                                 errorCode: "unauthorized", message: "Invalid Lab Bridge token.")
-                send(response, on: connection, closeAfterSend: true)
+                send(.init(
+                    requestID: request.requestID,
+                    succeeded: false,
+                    errorCode: "unauthorized",
+                    message: "Invalid Lab Bridge token."
+                ), on: connection, closeAfterSend: true)
                 return
             }
             guard request.payload.count <= Self.maximumRequestBytes else {
-                response = .init(requestID: request.requestID, succeeded: false,
-                                 errorCode: "payload-too-large", message: "Request payload is too large.")
-                send(response, on: connection, closeAfterSend: true)
+                send(.init(
+                    requestID: request.requestID,
+                    succeeded: false,
+                    errorCode: "payload-too-large",
+                    message: "Request payload is too large."
+                ), on: connection, closeAfterSend: true)
                 return
             }
             response = await handler(request)
         } catch {
-            response = .init(requestID: UUID(), succeeded: false,
-                             errorCode: "malformed-request", message: error.localizedDescription)
+            response = .init(
+                requestID: UUID(),
+                succeeded: false,
+                errorCode: "malformed-request",
+                message: error.localizedDescription
+            )
         }
         send(response, on: connection, closeAfterSend: false)
     }
 
-    private nonisolated func send(_ response: MosaicLabBridgeResponse,
-                                  on connection: NWConnection,
-                                  closeAfterSend: Bool) {
+    private nonisolated func send(
+        _ response: MosaicLabBridgeResponse,
+        on connection: NWConnection,
+        closeAfterSend: Bool
+    ) {
         guard let payload = try? JSONEncoder().encode(response),
               payload.count <= Self.maximumRequestBytes else {
             connection.cancel()
             return
         }
         var length = UInt32(payload.count).bigEndian
-        var frame = Data()
+        var frame = Data(capacity: payload.count + 4)
         withUnsafeBytes(of: &length) { frame.append(contentsOf: $0) }
         frame.append(payload)
         connection.send(content: frame, completion: .contentProcessed { [weak self] error in
@@ -231,11 +265,12 @@ final class LabBridgeServer: ObservableObject {
             port: port,
             token: token,
             processIdentifier: ProcessInfo.processInfo.processIdentifier,
-            capabilities: MosaicLabBridgeCapability.allCases
+            capabilities: capabilities
         )
         do {
             let directory = Self.discoveryURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
             let data = try JSONEncoder().encode(document)
             try data.write(to: Self.discoveryURL, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.discoveryURL.path)
@@ -247,8 +282,7 @@ final class LabBridgeServer: ObservableObject {
     }
 
     static var discoveryURL: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Mosaic", isDirectory: true)
             .appendingPathComponent("CompatibilityStudio", isDirectory: true)
             .appendingPathComponent("lab-bridge.json")
@@ -256,7 +290,10 @@ final class LabBridgeServer: ObservableObject {
 
     private static func makeToken() -> String {
         var bytes = [UInt8](repeating: 0, count: 32)
-        precondition(SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess)
+        let status = bytes.withUnsafeMutableBytes { raw in
+            SecRandomCopyBytes(kSecRandomDefault, raw.count, raw.baseAddress!)
+        }
+        precondition(status == errSecSuccess)
         return Data(bytes).base64EncodedString()
     }
 

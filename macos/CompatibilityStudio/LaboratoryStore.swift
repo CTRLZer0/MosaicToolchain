@@ -6,6 +6,7 @@
  * Module: thin orchestration layer for Device Lab, optional external tools,
  * plugins and the local Lab Bridge. Each subsystem owns its own policy/state.
  * Changelog:
+ * - 2026-08-30: provide plugins only supported, approved Device Lab context.
  * - 2026-08-30: initial laboratory coordinator.
  */
 import AppKit
@@ -21,6 +22,14 @@ final class LaboratoryStore: ObservableObject {
     let browser = DeviceLabBrowser()
     let tools = ExternalToolCatalog()
     let plugins = PluginCatalog()
+
+    /// Capabilities implemented by the current plugin host. A manifest may
+    /// request future capabilities, but they are not granted until this set and
+    /// the corresponding host adapter are deliberately extended.
+    private let supportedPluginCapabilities: Set<MosaicPluginCapability> = [
+        .readDeviceSnapshot,
+        .readAOTInventory,
+    ]
 
     lazy var bridge: LabBridgeServer = LabBridgeServer { [weak self] request in
         guard let self else {
@@ -85,7 +94,9 @@ final class LaboratoryStore: ObservableObject {
 
     func setPluginEnabled(_ enabled: Bool, plugin: MosaicInstalledPlugin) {
         plugins.setEnabled(enabled, pluginID: plugin.id)
-        statusMessage = enabled ? "Enabled \(plugin.manifest.name)." : "Disabled \(plugin.manifest.name)."
+        statusMessage = enabled
+            ? "Approved and enabled \(plugin.manifest.name) for this exact package fingerprint."
+            : "Disabled \(plugin.manifest.name)."
     }
 
     func runPluginCommand(_ plugin: MosaicInstalledPlugin, command: MosaicPluginCommand) {
@@ -96,9 +107,10 @@ final class LaboratoryStore: ObservableObject {
             duration: nil
         )
         let runner = PluginRunner(pythonExecutable: plugins.pythonExecutable)
+        let invocation = pluginInvocation(plugin: plugin, command: command)
         Task {
             do {
-                let payload = try JSONEncoder().encode(["command": command.id])
+                let payload = try JSONEncoder().encode(invocation)
                 let result = try await runner.invoke(
                     plugin,
                     method: "command.execute",
@@ -131,6 +143,22 @@ final class LaboratoryStore: ObservableObject {
             bridge.start()
             statusMessage = "Starting loopback-only Lab Bridge…"
         }
+    }
+
+    private func pluginInvocation(
+        plugin: MosaicInstalledPlugin,
+        command: MosaicPluginCommand
+    ) -> MosaicPluginCommandInvocation {
+        let grants = plugin.manifest.capabilities
+            .filter { supportedPluginCapabilities.contains($0) }
+            .sorted { $0.rawValue < $1.rawValue }
+        let snapshot = activeSession?.snapshot
+        return MosaicPluginCommandInvocation(
+            commandID: command.id,
+            grantedCapabilities: grants,
+            deviceSnapshot: grants.contains(.readDeviceSnapshot) ? snapshot : nil,
+            aotInventory: grants.contains(.readAOTInventory) ? snapshot?.aotImages : nil
+        )
     }
 
     private func handleBridgeRequest(_ request: MosaicLabBridgeRequest) async -> MosaicLabBridgeResponse {

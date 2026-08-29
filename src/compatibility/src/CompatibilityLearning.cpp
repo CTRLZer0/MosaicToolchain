@@ -5,15 +5,20 @@
  *
  * Module: generic runtime-log evidence aggregation and candidate generation.
  * Changelog:
+ * - 2026-08-30: bound persistence, preserve 64-bit evidence and sanitize runtime text.
  * - 2026-08-30: initial implementation.
  */
 #include <mosaic/compatibility/CompatibilityLearning.h>
+
+#include "AtomicFile.h"
+#include "TextValidation.h"
 
 #include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <fstream>
 #include <limits>
+#include <span>
 
 namespace mosaic::compatibility {
 namespace {
@@ -39,15 +44,53 @@ size_t findInsensitive(std::string_view haystack, std::string_view needle) {
     return std::string_view::npos;
 }
 
+size_t utf8SequenceLength(unsigned char lead) {
+    if (lead <= 0x7f) return 1;
+    if ((lead & 0xe0) == 0xc0) return 2;
+    if ((lead & 0xf0) == 0xe0) return 3;
+    if ((lead & 0xf8) == 0xf0) return 4;
+    return 0;
+}
+
+std::string sanitizeUtf8(std::string_view value, size_t maxLength) {
+    std::string out;
+    out.reserve(std::min(value.size(), maxLength));
+    size_t offset = 0;
+    while (offset < value.size() && out.size() < maxLength) {
+        const unsigned char lead = static_cast<unsigned char>(value[offset]);
+        if (lead == 0) {
+            out.push_back('?');
+            ++offset;
+            continue;
+        }
+        const size_t length = utf8SequenceLength(lead);
+        if (length == 0 || length > value.size() - offset || length > maxLength - out.size()) {
+            out.push_back('?');
+            ++offset;
+            continue;
+        }
+        const std::string_view sequence = value.substr(offset, length);
+        if (!detail::isValidUtf8(sequence)) {
+            out.push_back('?');
+            ++offset;
+            continue;
+        }
+        out.append(sequence);
+        offset += length;
+    }
+    return out;
+}
+
 std::string trimCopy(std::string_view value, size_t maxLength = kMaxCapturedField) {
-    while (!value.empty() && (value.front() == ' ' || value.front() == '\t' || value.front() == '\r' || value.front() == '\n')) {
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t' ||
+                              value.front() == '\r' || value.front() == '\n')) {
         value.remove_prefix(1);
     }
-    while (!value.empty() && (value.back() == ' ' || value.back() == '\t' || value.back() == '\r' || value.back() == '\n')) {
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t' ||
+                              value.back() == '\r' || value.back() == '\n')) {
         value.remove_suffix(1);
     }
-    if (value.size() > maxLength) value = value.substr(0, maxLength);
-    return std::string(value);
+    return sanitizeUtf8(value, maxLength);
 }
 
 std::string componentFromInstallName(std::string_view installName) {
@@ -55,13 +98,13 @@ std::string componentFromInstallName(std::string_view installName) {
     if (framework != std::string_view::npos) {
         const auto slash = installName.rfind('/', framework);
         const auto begin = slash == std::string_view::npos ? 0 : slash + 1;
-        return std::string(installName.substr(begin, framework - begin));
+        return trimCopy(installName.substr(begin, framework - begin));
     }
     const auto slash = installName.rfind('/');
     auto component = slash == std::string_view::npos ? installName : installName.substr(slash + 1);
     constexpr std::string_view dylib = ".dylib";
     if (component.size() > dylib.size() && component.ends_with(dylib)) component.remove_suffix(dylib.size());
-    return std::string(component);
+    return trimCopy(component);
 }
 
 bool parseObjCSignature(std::string_view line, std::string& component, std::string& selector) {
@@ -144,6 +187,10 @@ bool parseObservationKind(std::string_view value, RuntimeObservationKind& out) {
     return false;
 }
 
+bool validStoredField(std::string_view value) {
+    return detail::isValidTextField(value, kMaxCapturedField, true);
+}
+
 }  // namespace
 
 void CompatibilityKnowledgeBase::clear() {
@@ -166,9 +213,9 @@ std::string CompatibilityKnowledgeBase::makeKey(RuntimeObservationKind kind,
 
 void CompatibilityKnowledgeBase::observe(RuntimeObservation observation) {
     if (observation.weight == 0) return;
-    if (observation.component.size() > kMaxCapturedField) observation.component.resize(kMaxCapturedField);
-    if (observation.subject.size() > kMaxCapturedField) observation.subject.resize(kMaxCapturedField);
-    if (observation.detail.size() > kMaxCapturedField) observation.detail.resize(kMaxCapturedField);
+    observation.component = sanitizeUtf8(observation.component, kMaxCapturedField);
+    observation.subject = sanitizeUtf8(observation.subject, kMaxCapturedField);
+    observation.detail = sanitizeUtf8(observation.detail, kMaxCapturedField);
     if (observation.component.empty()) observation.component = "unknown";
 
     const std::string key = makeKey(observation.kind, observation.component, observation.subject);
@@ -202,7 +249,9 @@ bool CompatibilityKnowledgeBase::ingestLogLine(std::string_view originalLine) {
         std::string selector;
         if (!parseObjCSignature(originalLine, component, selector)) {
             component = "objc";
-            selector = trimCopy(originalLine);
+            selector = tailAfter(originalLine, selectorMarker,
+                                 std::string_view("unrecognized selector").size());
+            if (selector.empty()) selector = trimCopy(originalLine);
         }
         observe({RuntimeObservationKind::MissingSelector, std::move(component),
                  std::move(selector), trimCopy(originalLine), 1});
@@ -243,7 +292,8 @@ bool CompatibilityKnowledgeBase::ingestLogLine(std::string_view originalLine) {
     }
     if (findInsensitive(originalLine, "segmentation fault") != std::string_view::npos ||
         findInsensitive(originalLine, "unhandled exception") != std::string_view::npos ||
-        findInsensitive(originalLine, "fatal signal") != std::string_view::npos) {
+        findInsensitive(originalLine, "fatal signal") != std::string_view::npos ||
+        findInsensitive(originalLine, "abort trap") != std::string_view::npos) {
         observe({RuntimeObservationKind::Crash, "unknown", {}, trimCopy(originalLine), 1});
         return true;
     }
@@ -316,22 +366,36 @@ std::vector<CompatibilitySuggestion> CompatibilityKnowledgeBase::suggestions(
     }
     std::sort(out.begin(), out.end(), [](const auto& lhs, const auto& rhs) {
         if (lhs.confidence != rhs.confidence) return lhs.confidence > rhs.confidence;
-        return lhs.evidenceCount > rhs.evidenceCount;
+        if (lhs.evidenceCount != rhs.evidenceCount) return lhs.evidenceCount > rhs.evidenceCount;
+        if (lhs.component != rhs.component) return lhs.component < rhs.component;
+        return lhs.subject < rhs.subject;
     });
     return out;
 }
 
 bool CompatibilityKnowledgeBase::load(const std::filesystem::path& path) {
-    std::ifstream stream(path, std::ios::binary);
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
     if (!stream) return false;
+    const std::streampos endPosition = stream.tellg();
+    if (endPosition < 0 || static_cast<uint64_t>(endPosition) > kCompatibilityKnowledgeMaxBytes) {
+        return false;
+    }
+    stream.seekg(0, std::ios::beg);
+
     std::string line;
-    if (!std::getline(stream, line) || line != kKnowledgeHeader) return false;
+    if (!std::getline(stream, line)) return false;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line != kKnowledgeHeader) return false;
 
     CompatibilityKnowledgeBase loaded;
     std::vector<std::string> fields;
     while (std::getline(stream, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
-        if (!splitEscaped(line, fields) || fields.size() != 5) return false;
+        if (line.size() > kCompatibilityKnowledgeMaxLineBytes ||
+            !splitEscaped(line, fields) || fields.size() != 5) {
+            return false;
+        }
         RuntimeObservationKind kind;
         if (!parseObservationKind(fields[0], kind)) return false;
         uint64_t hits = 0;
@@ -339,28 +403,59 @@ bool CompatibilityKnowledgeBase::load(const std::filesystem::path& path) {
         const auto* end = begin + fields[1].size();
         const auto parsed = std::from_chars(begin, end, hits);
         if (parsed.ec != std::errc{} || parsed.ptr != end || hits == 0 ||
-            hits > std::numeric_limits<uint32_t>::max()) {
+            !validStoredField(fields[2]) || !validStoredField(fields[3]) ||
+            !validStoredField(fields[4])) {
+            return false;
+        }
+
+        const std::string key = makeKey(kind, fields[2].empty() ? "unknown" : fields[2], fields[3]);
+        if (loaded.entries_.size() >= kCompatibilityKnowledgeMaxEntries &&
+            loaded.index_.find(key) == loaded.index_.end()) {
             return false;
         }
         loaded.observe({kind, std::move(fields[2]), std::move(fields[3]),
-                        std::move(fields[4]), static_cast<uint32_t>(hits)});
-        if (loaded.entries_.size() >= kCompatibilityKnowledgeMaxEntries) break;
+                        std::move(fields[4]), hits});
     }
+    if (!stream.eof()) return false;
     *this = std::move(loaded);
     return true;
 }
 
 bool CompatibilityKnowledgeBase::save(const std::filesystem::path& path) const {
-    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-    if (!stream) return false;
-    stream << kKnowledgeHeader << '\n';
-    for (const auto& entry : entries_) {
-        stream << runtimeObservationKindName(entry.kind) << '\t' << entry.hits << '\t'
-               << escapeField(entry.component) << '\t' << escapeField(entry.subject) << '\t'
-               << escapeField(entry.detail) << '\n';
-        if (!stream) return false;
+    std::vector<const CompatibilityKnowledgeEntry*> ordered;
+    ordered.reserve(entries_.size());
+    for (const auto& entry : entries_) ordered.push_back(&entry);
+    std::sort(ordered.begin(), ordered.end(), [](const auto* lhs, const auto* rhs) {
+        if (lhs->kind != rhs->kind) return lhs->kind < rhs->kind;
+        if (lhs->component != rhs->component) return lhs->component < rhs->component;
+        return lhs->subject < rhs->subject;
+    });
+
+    std::string encoded;
+    encoded.reserve(std::min<size_t>(kCompatibilityKnowledgeMaxBytes,
+                                     32 + entries_.size() * 96));
+    encoded.append(kKnowledgeHeader);
+    encoded.push_back('\n');
+    for (const auto* entry : ordered) {
+        if (entry->hits == 0 || !validStoredField(entry->component) ||
+            !validStoredField(entry->subject) || !validStoredField(entry->detail)) {
+            return false;
+        }
+        encoded += runtimeObservationKindName(entry->kind);
+        encoded.push_back('\t');
+        encoded += std::to_string(entry->hits);
+        encoded.push_back('\t');
+        encoded += escapeField(entry->component);
+        encoded.push_back('\t');
+        encoded += escapeField(entry->subject);
+        encoded.push_back('\t');
+        encoded += escapeField(entry->detail);
+        encoded.push_back('\n');
+        if (encoded.size() > kCompatibilityKnowledgeMaxBytes) return false;
     }
-    return true;
+
+    return detail::writeFileAtomically(
+        path, std::span<const char>(encoded.data(), encoded.size()));
 }
 
 const char* runtimeObservationKindName(RuntimeObservationKind kind) noexcept {

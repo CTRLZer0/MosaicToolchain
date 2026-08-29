@@ -6,6 +6,7 @@
  * Module: aggregates runtime evidence and produces reviewable compatibility
  * suggestions without downloading or generating native executable code.
  * Changelog:
+ * - 2026-08-30: support 64-bit evidence weights and bounded crash-safe persistence.
  * - 2026-08-30: initial log learning, persistence and confidence scoring.
  */
 #pragma once
@@ -23,6 +24,8 @@
 namespace mosaic::compatibility {
 
 inline constexpr size_t kCompatibilityKnowledgeMaxEntries = 100000;
+inline constexpr size_t kCompatibilityKnowledgeMaxBytes = 64 * 1024 * 1024;
+inline constexpr size_t kCompatibilityKnowledgeMaxLineBytes = 8192;
 
 enum class RuntimeObservationKind : uint8_t {
     MissingDependency,
@@ -39,7 +42,7 @@ struct RuntimeObservation {
     std::string component;
     std::string subject;
     std::string detail;
-    uint32_t weight = 1;
+    uint64_t weight = 1;
 };
 
 struct CompatibilityKnowledgeEntry {

@@ -122,7 +122,7 @@ private struct SuggestionCard: View {
                     Spacer()
                     MosaicStatusBadge(
                         suggestion.automatic ? "Automatic" : "Review required",
-                        status: suggestion.automatic ? .ready : .neutral
+                        status: suggestion.automatic ? .ready : .inactive
                     )
                 }
             }

@@ -12,10 +12,15 @@ extension UTType {
 final class StudioStore: ObservableObject {
     @Published var project: SupportProject = .starter
     @Published var selectedShimID: String? = SupportProject.starter.shims.first?.id
+    @Published var builtInShims: [SupportShim] = []
     @Published var projectURL: URL?
     @Published var lastBuildURL: URL?
     @Published var statusMessage = "Ready to author a hot-loadable compatibility update."
     @Published var lastOperationSucceeded = true
+
+    init() {
+        loadBuiltInShims()
+    }
 
     func newProject() {
         project = .starter
@@ -109,6 +114,19 @@ final class StudioStore: ObservableObject {
         selectedShimID = shim.id
     }
 
+    func importBuiltInShim(_ shim: SupportShim) {
+        if project.shims.contains(where: { $0.component == shim.component }) {
+            selectedShimID = shim.component
+            statusMessage = "\(shim.component) is already overridden by this project."
+            lastOperationSucceeded = true
+            return
+        }
+        project.shims.append(shim)
+        selectedShimID = shim.id
+        statusMessage = "Imported \(shim.component) from Mosaic's compiled shim baseline."
+        lastOperationSucceeded = true
+    }
+
     func removeSelectedShim() {
         guard let selectedShimID,
               let index = project.shims.firstIndex(where: { $0.id == selectedShimID }) else { return }
@@ -126,6 +144,21 @@ final class StudioStore: ObservableObject {
                 self.selectedShimID = updated.id
             }
         )
+    }
+
+    private func loadBuiltInShims() {
+        var bridgeError: NSError?
+        guard let data = MosaicBuiltInShimDescriptorsJSON(&bridgeError) else {
+            statusMessage = "Could not read Mosaic's shim baseline: \(bridgeError?.localizedDescription ?? "unknown error")"
+            lastOperationSucceeded = false
+            return
+        }
+        do {
+            builtInShims = try JSONDecoder().decode([SupportShim].self, from: data as Data)
+        } catch {
+            statusMessage = "Could not decode Mosaic's shim baseline: \(error.localizedDescription)"
+            lastOperationSucceeded = false
+        }
     }
 
     private func sanitizedFilename(_ value: String) -> String {

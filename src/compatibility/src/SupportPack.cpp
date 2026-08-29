@@ -5,11 +5,14 @@
  *
  * Module: binary .mosaicpack encoder/decoder and legacy ShimRegistry adapter.
  * Changelog:
+ * - 2026-08-30: bound allocations, validate text/flags and reject overlapping sections.
  * - 2026-08-29: make v1 section-directory based for recipes/symbols/signatures expansion.
  * - 2026-08-29: add deterministic directory loading for on-the-fly support updates.
  * - 2026-08-29: initial versioned codec with FNV-1a integrity.
  */
 #include <mosaic/compatibility/SupportPack.h>
+
+#include "TextValidation.h"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +20,7 @@
 #include <fstream>
 #include <limits>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace mosaic::compatibility {
 namespace {
@@ -86,6 +90,11 @@ bool rangeFits(uint64_t offset, uint64_t size, uint64_t total) {
     return offset <= total && size <= total - offset;
 }
 
+bool rangesOverlap(uint64_t aOffset, uint64_t aSize, uint64_t bOffset, uint64_t bSize) {
+    if (aSize == 0 || bSize == 0) return false;
+    return aOffset < bOffset + bSize && bOffset < aOffset + aSize;
+}
+
 uint64_t hashBytes(std::span<const std::byte> bytes) {
     uint64_t hash = kFnvOffsetBasis;
     const size_t hashOffset = offsetof(DiskHeader, contentHash);
@@ -111,14 +120,25 @@ bool validMaturity(uint8_t value) {
     return value <= static_cast<uint8_t>(ShimMaturity::StubOnly);
 }
 
+bool validDescriptorText(const ShimDescriptor& descriptor) {
+    using detail::isValidTextField;
+    return isValidTextField(descriptor.sdk, kSupportPackMaxStringBytes, false) &&
+           isValidTextField(descriptor.category, kSupportPackMaxStringBytes, false) &&
+           isValidTextField(descriptor.component, kSupportPackMaxStringBytes, false) &&
+           isValidTextField(descriptor.runtimeInstallName, kSupportPackMaxStringBytes, true) &&
+           isValidTextField(descriptor.notes, kSupportPackMaxStringBytes, true);
+}
+
 bool readString(std::span<const std::byte> pool, uint32_t offset, std::string& out) {
     if (offset >= pool.size()) return false;
     const char* begin = reinterpret_cast<const char*>(pool.data() + offset);
     const size_t remaining = pool.size() - offset;
     const void* end = std::memchr(begin, '\0', remaining);
     if (end == nullptr) return false;
-    out.assign(begin, static_cast<const char*>(end));
-    return true;
+    const size_t length = static_cast<const char*>(end) - begin;
+    if (length > kSupportPackMaxStringBytes) return false;
+    out.assign(begin, length);
+    return detail::isValidUtf8(out);
 }
 
 const DiskSection* findSection(std::span<const DiskSection> sections, SectionType type) {
@@ -134,7 +154,15 @@ const DiskSection* findSection(std::span<const DiskSection> sections, SectionTyp
 }  // namespace
 
 std::vector<std::byte> SupportPack::encode(std::span<const ShimDescriptor> descriptors) {
-    if (descriptors.size() > std::numeric_limits<uint32_t>::max()) return {};
+    if (descriptors.size() > kSupportPackMaxDescriptors) return {};
+
+    std::unordered_set<std::string_view> components;
+    components.reserve(descriptors.size());
+    for (const auto& descriptor : descriptors) {
+        if (!validDescriptorText(descriptor) || !components.emplace(descriptor.component).second) {
+            return {};
+        }
+    }
 
     std::vector<std::byte> strings(1, std::byte{0});
     std::unordered_map<std::string, uint32_t> interned;
@@ -187,7 +215,7 @@ std::vector<std::byte> SupportPack::encode(std::span<const ShimDescriptor> descr
         return {};
     }
     const uint64_t fileSize = stringsOffset + strings.size();
-    if (fileSize > std::numeric_limits<size_t>::max()) return {};
+    if (fileSize > kSupportPackMaxBytes || fileSize > std::numeric_limits<size_t>::max()) return {};
 
     DiskHeader header{};
     std::memcpy(header.magic, kMagic.data(), kMagic.size());
@@ -226,6 +254,10 @@ bool SupportPack::decode(std::span<const std::byte> bytes, SupportPack& out,
         setError(error, SupportPackError::TooSmall);
         return false;
     }
+    if (bytes.size() > kSupportPackMaxBytes) {
+        setError(error, SupportPackError::TooLarge);
+        return false;
+    }
 
     DiskHeader header{};
     std::memcpy(&header, bytes.data(), sizeof(header));
@@ -237,12 +269,13 @@ bool SupportPack::decode(std::span<const std::byte> bytes, SupportPack& out,
         setError(error, SupportPackError::UnsupportedVersion);
         return false;
     }
-    if (header.headerSize != sizeof(DiskHeader) || header.fileSize != bytes.size() ||
-        header.sectionDirectoryOffset % kAlignment != 0 || header.sectionCount == 0) {
-        setError(error, SupportPackError::MalformedLayout);
+    if (header.flags != 0 || header.reserved[0] != 0 || header.reserved[1] != 0) {
+        setError(error, SupportPackError::UnsupportedFlags);
         return false;
     }
-    if (header.sectionCount > std::numeric_limits<uint64_t>::max() / sizeof(DiskSection)) {
+    if (header.headerSize != sizeof(DiskHeader) || header.fileSize != bytes.size() ||
+        header.sectionDirectoryOffset % kAlignment != 0 || header.sectionCount == 0 ||
+        header.sectionCount > kSupportPackMaxSections) {
         setError(error, SupportPackError::MalformedLayout);
         return false;
     }
@@ -262,12 +295,23 @@ bool SupportPack::decode(std::span<const std::byte> bytes, SupportPack& out,
                 bytes.data() + static_cast<size_t>(header.sectionDirectoryOffset),
                 static_cast<size_t>(directorySize));
     const std::span<const DiskSection> sections(sectionStorage);
-    for (const auto& section : sections) {
-        if (section.offset % kAlignment != 0 ||
+    const uint64_t payloadFloor = header.sectionDirectoryOffset + directorySize;
+    for (size_t i = 0; i < sections.size(); ++i) {
+        const auto& section = sections[i];
+        if (section.flags != 0 || section.offset % kAlignment != 0 ||
             !rangeFits(section.offset, section.size, header.fileSize) ||
-            section.offset < header.sectionDirectoryOffset + directorySize) {
-            setError(error, SupportPackError::MalformedLayout);
+            section.offset < payloadFloor) {
+            setError(error, section.flags != 0
+                                ? SupportPackError::UnsupportedFlags
+                                : SupportPackError::MalformedLayout);
             return false;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (rangesOverlap(section.offset, section.size,
+                              sections[j].offset, sections[j].size)) {
+                setError(error, SupportPackError::OverlappingSections);
+                return false;
+            }
         }
     }
 
@@ -275,7 +319,7 @@ bool SupportPack::decode(std::span<const std::byte> bytes, SupportPack& out,
     const DiskSection* stringSection = findSection(sections, SectionType::StringPool);
     if (descriptorSection == nullptr || stringSection == nullptr ||
         descriptorSection->stride != sizeof(DiskDescriptor) ||
-        descriptorSection->count > std::numeric_limits<uint64_t>::max() / sizeof(DiskDescriptor) ||
+        descriptorSection->count > kSupportPackMaxDescriptors ||
         descriptorSection->size !=
             static_cast<uint64_t>(descriptorSection->count) * sizeof(DiskDescriptor) ||
         stringSection->stride != 1 || stringSection->size == 0) {
@@ -292,13 +336,19 @@ bool SupportPack::decode(std::span<const std::byte> bytes, SupportPack& out,
 
     std::vector<ShimDescriptor> decoded;
     decoded.reserve(descriptorSection->count);
+    std::unordered_set<std::string> components;
+    components.reserve(descriptorSection->count);
     for (uint32_t i = 0; i < descriptorSection->count; ++i) {
         DiskDescriptor disk{};
         const uint64_t offset = descriptorSection->offset +
                                 static_cast<uint64_t>(i) * sizeof(DiskDescriptor);
         std::memcpy(&disk, bytes.data() + static_cast<size_t>(offset), sizeof(disk));
-        if (!validImplementation(disk.implementation) || !validMaturity(disk.maturity)) {
-            setError(error, SupportPackError::InvalidDescriptor);
+        if (!validImplementation(disk.implementation) || !validMaturity(disk.maturity) ||
+            disk.flags != 0 || std::any_of(std::begin(disk.reserved), std::end(disk.reserved),
+                                          [](uint32_t value) { return value != 0; })) {
+            setError(error, disk.flags != 0
+                                ? SupportPackError::UnsupportedFlags
+                                : SupportPackError::InvalidDescriptor);
             return false;
         }
 
@@ -311,8 +361,12 @@ bool SupportPack::decode(std::span<const std::byte> bytes, SupportPack& out,
             setError(error, SupportPackError::InvalidStringOffset);
             return false;
         }
-        if (descriptor.component.empty()) {
+        if (!validDescriptorText(descriptor)) {
             setError(error, SupportPackError::InvalidDescriptor);
+            return false;
+        }
+        if (!components.emplace(descriptor.component).second) {
+            setError(error, SupportPackError::DuplicateComponent);
             return false;
         }
         descriptor.implementation = static_cast<ShimImplementation>(disk.implementation);
@@ -332,12 +386,21 @@ bool SupportPack::load(const std::filesystem::path& path, SupportPack& out,
         return false;
     }
     const std::streampos end = stream.tellg();
-    if (end < 0 || static_cast<uint64_t>(end) > std::numeric_limits<size_t>::max() ||
-        static_cast<uint64_t>(end) > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+    if (end < 0) {
         setError(error, SupportPackError::Io);
         return false;
     }
-    const size_t size = static_cast<size_t>(end);
+    const uint64_t fileSize = static_cast<uint64_t>(end);
+    if (fileSize > kSupportPackMaxBytes) {
+        setError(error, SupportPackError::TooLarge);
+        return false;
+    }
+    if (fileSize > std::numeric_limits<size_t>::max() ||
+        fileSize > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+        setError(error, SupportPackError::TooLarge);
+        return false;
+    }
+    const size_t size = static_cast<size_t>(fileSize);
     std::vector<std::byte> bytes(size);
     stream.seekg(0, std::ios::beg);
     if (!bytes.empty() &&
@@ -357,7 +420,9 @@ SupportPackDirectoryResult SupportPack::applyDirectory(const std::filesystem::pa
     std::vector<std::filesystem::path> candidates;
     for (std::filesystem::directory_iterator it(directory, ec), end; !ec && it != end;
          it.increment(ec)) {
-        if (!it->is_regular_file(ec) || ec) continue;
+        const auto status = it->symlink_status(ec);
+        if (ec) break;
+        if (!std::filesystem::is_regular_file(status)) continue;
         const auto& path = it->path();
         if (path.extension() == kSupportPackExtension) candidates.push_back(path);
     }
@@ -388,11 +453,15 @@ const char* supportPackErrorName(SupportPackError error) noexcept {
         case SupportPackError::None: return "none";
         case SupportPackError::Io: return "io";
         case SupportPackError::TooSmall: return "too-small";
+        case SupportPackError::TooLarge: return "too-large";
         case SupportPackError::BadMagic: return "bad-magic";
         case SupportPackError::UnsupportedVersion: return "unsupported-version";
+        case SupportPackError::UnsupportedFlags: return "unsupported-flags";
         case SupportPackError::MalformedLayout: return "malformed-layout";
+        case SupportPackError::OverlappingSections: return "overlapping-sections";
         case SupportPackError::InvalidStringOffset: return "invalid-string-offset";
         case SupportPackError::InvalidDescriptor: return "invalid-descriptor";
+        case SupportPackError::DuplicateComponent: return "duplicate-component";
         case SupportPackError::IntegrityMismatch: return "integrity-mismatch";
     }
     return "unknown";

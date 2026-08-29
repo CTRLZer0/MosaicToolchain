@@ -6,6 +6,7 @@
  * Module: declarative mapping between simulated SDK components and their
  * native, augmented, Mosaic-owned or fallback implementation.
  * Changelog:
+ * - 2026-08-29: expose the built-in registry independently from hot-load overlays.
  * - 2026-08-28: return zero-copy install-name views while preserving optional-like API.
  * - 2026-08-28: add allocation-free hashed component/install-name lookup.
  * - 2026-08-28: split routing strategy from maturity and add install-name lookup.
@@ -91,6 +92,12 @@ class ShimRegistry {
 public:
     ShimRegistry() = default;
 
+    /// Compiled baseline only. Authoring tools use this to inspect the exact
+    /// legacy shim surface without accidentally folding installed overrides
+    /// back into a new support pack.
+    static ShimRegistry makeBuiltIn();
+
+    /// Runtime view: compiled baseline plus validated hot-load overlays.
     static ShimRegistry makeDefault();
 
     void registerShim(ShimDescriptor descriptor);

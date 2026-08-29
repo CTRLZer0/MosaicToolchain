@@ -6,12 +6,13 @@
  * Module: language-neutral plugin metadata shared by native macOS bundles,
  * Python packages and Compatibility Studio. Execution policy stays platform-local.
  * Changelog:
+ * - 2026-08-30: make manifest enums explicitly Hashable for duplicate validation.
  * - 2026-08-30: bind local enable grants to immutable package fingerprints.
  * - 2026-08-30: initial native/Python plugin schema and capability model.
  */
 import Foundation
 
-public enum MosaicPluginRuntime: String, Codable, CaseIterable, Sendable {
+public enum MosaicPluginRuntime: String, Codable, CaseIterable, Hashable, Sendable {
     case nativeExecutable
     case python3
 
@@ -23,7 +24,7 @@ public enum MosaicPluginRuntime: String, Codable, CaseIterable, Sendable {
     }
 }
 
-public enum MosaicPluginCapability: String, Codable, CaseIterable, Sendable {
+public enum MosaicPluginCapability: String, Codable, CaseIterable, Hashable, Sendable {
     case readWorkspace
     case readCompatibilityProject
     case readDeviceSnapshot
@@ -36,7 +37,7 @@ public enum MosaicPluginCapability: String, Codable, CaseIterable, Sendable {
     case invokeExternalTool
 }
 
-public enum MosaicPluginContributionPoint: String, Codable, CaseIterable, Sendable {
+public enum MosaicPluginContributionPoint: String, Codable, CaseIterable, Hashable, Sendable {
     case command
     case analyzer
     case diagnosticsCollector

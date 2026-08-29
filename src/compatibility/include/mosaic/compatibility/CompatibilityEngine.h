@@ -6,6 +6,7 @@
  * Module: frontend-independent analysis, caching, support-pack layering and
  * evidence-driven suggestions shared by CLI, desktop and future mobile hosts.
  * Changelog:
+ * - 2026-08-30: expose immutable knowledge queries for thread-safe frontends.
  * - 2026-08-30: initial engine-first compatibility coordinator.
  */
 #pragma once
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -71,6 +73,8 @@ public:
     CompatibilityEngineStats stats() const;
     ShimRegistry registrySnapshot() const;
     std::vector<CompatibilityKnowledgeEntry> knowledgeSnapshot() const;
+    std::vector<CompatibilitySuggestion> knowledgeSuggestions() const;
+    uint64_t totalEvidence() const;
 
 private:
     struct CacheEntry {

@@ -5,6 +5,7 @@
  *
  * Module: dependency-free .mosaicproj schema used by desktop, CLI and mobile.
  * Changelog:
+ * - 2026-08-30: add explicit per-field bounds and text validation contracts.
  * - 2026-08-30: initial portable JSON codec and validation.
  */
 #pragma once
@@ -23,6 +24,14 @@ namespace mosaic::compatibility {
 inline constexpr uint32_t kSupportProjectFormatVersion = 1;
 inline constexpr size_t kSupportProjectMaxBytes = 16 * 1024 * 1024;
 inline constexpr size_t kSupportProjectMaxShims = 65536;
+inline constexpr size_t kSupportProjectMaxNameBytes = 512;
+inline constexpr size_t kSupportProjectMaxIdentifierBytes = 512;
+inline constexpr size_t kSupportProjectMaxVersionBytes = 128;
+inline constexpr size_t kSupportProjectMaxSdkBytes = 256;
+inline constexpr size_t kSupportProjectMaxCategoryBytes = 256;
+inline constexpr size_t kSupportProjectMaxComponentBytes = 512;
+inline constexpr size_t kSupportProjectMaxInstallNameBytes = 4096;
+inline constexpr size_t kSupportProjectMaxNotesBytes = 64 * 1024;
 
 enum class SupportProjectError {
     None,

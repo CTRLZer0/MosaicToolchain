@@ -5,6 +5,8 @@
  *
  * Shared by iOS/iPadOS and Compatibility Studio. Transport and platform
  * collectors stay separate from this stable semantic model.
+ * Changelog:
+ * - 2026-08-30: include a bounded application inventory for remote experiments.
  */
 import Foundation
 
@@ -152,6 +154,32 @@ public struct DeviceLabAOTRecord: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+public struct DeviceLabApplicationRecord: Codable, Hashable, Identifiable, Sendable {
+    /// Library entry IDs are unique even when two imports share a bundle ID.
+    public var id: String
+    public var name: String
+    public var bundleIdentifier: String
+    public var version: String
+    public var launchCount: Int
+    public var totalExecutionTime: TimeInterval
+
+    public init(
+        id: String,
+        name: String,
+        bundleIdentifier: String = "",
+        version: String = "",
+        launchCount: Int = 0,
+        totalExecutionTime: TimeInterval = 0
+    ) {
+        self.id = String(id.prefix(512))
+        self.name = String(name.prefix(512))
+        self.bundleIdentifier = String(bundleIdentifier.prefix(512))
+        self.version = String(version.prefix(128))
+        self.launchCount = max(0, launchCount)
+        self.totalExecutionTime = max(0, totalExecutionTime)
+    }
+}
+
 public struct DeviceLabTechnicalInfo: Codable, Hashable, Sendable {
     public var deviceID: UUID
     public var deviceName: String
@@ -268,19 +296,22 @@ public struct DeviceLabSnapshot: Codable, Hashable, Sendable {
     public var health: DeviceLabRuntimeHealth
     public var aotImages: [DeviceLabAOTRecord]
     public var activeSupportPacks: [String]
+    public var applications: [DeviceLabApplicationRecord]
 
     public init(
         capturedAt: Date = Date(),
         technical: DeviceLabTechnicalInfo,
         health: DeviceLabRuntimeHealth,
         aotImages: [DeviceLabAOTRecord] = [],
-        activeSupportPacks: [String] = []
+        activeSupportPacks: [String] = [],
+        applications: [DeviceLabApplicationRecord] = []
     ) {
         self.capturedAt = capturedAt
         self.technical = technical
         self.health = health
         self.aotImages = aotImages
         self.activeSupportPacks = activeSupportPacks
+        self.applications = Array(applications.prefix(4096))
     }
 }
 

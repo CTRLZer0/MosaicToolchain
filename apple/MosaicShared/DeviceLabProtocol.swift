@@ -6,6 +6,7 @@
  * Module: bounded framing and authenticated session primitives shared by the
  * desktop laboratory and mobile host. Keep transport/UI out of this file.
  * Changelog:
+ * - 2026-08-30: use explicit mutable byte buffers for CSPRNG output.
  * - 2026-08-30: import Security for platform CSPRNG.
  * - 2026-08-30: initial versioned framing, pairing and secure envelopes.
  */
@@ -268,7 +269,10 @@ public final class DeviceLabSecureSession: @unchecked Sendable {
         self.role = role
         self.instanceID = instanceID
         var bytes = [UInt8](repeating: 0, count: 32)
-        precondition(SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess)
+        let status = bytes.withUnsafeMutableBytes { raw in
+            SecRandomCopyBytes(kSecRandomDefault, raw.count, raw.baseAddress!)
+        }
+        precondition(status == errSecSuccess)
         nonce = Data(bytes)
     }
 

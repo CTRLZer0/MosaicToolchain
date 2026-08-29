@@ -6,6 +6,7 @@
  * Module: versioned, memory-map-friendly .mosaicpack codec shared by the
  * runtime and Compatibility Studio.
  * Changelog:
+ * - 2026-08-30: add explicit resource limits and structural hardening errors.
  * - 2026-08-29: add deterministic directory loading for runtime hot updates.
  * - 2026-08-29: initial binary format, integrity validation and registry bridge.
  */
@@ -25,16 +26,24 @@ namespace mosaic::compatibility {
 inline constexpr char kSupportPackExtension[] = ".mosaicpack";
 inline constexpr uint16_t kSupportPackFormatMajor = 1;
 inline constexpr uint16_t kSupportPackFormatMinor = 0;
+inline constexpr size_t kSupportPackMaxBytes = 64 * 1024 * 1024;
+inline constexpr uint32_t kSupportPackMaxSections = 64;
+inline constexpr uint32_t kSupportPackMaxDescriptors = 65536;
+inline constexpr size_t kSupportPackMaxStringBytes = 64 * 1024;
 
 enum class SupportPackError {
     None,
     Io,
     TooSmall,
+    TooLarge,
     BadMagic,
     UnsupportedVersion,
+    UnsupportedFlags,
     MalformedLayout,
+    OverlappingSections,
     InvalidStringOffset,
     InvalidDescriptor,
+    DuplicateComponent,
     IntegrityMismatch,
 };
 

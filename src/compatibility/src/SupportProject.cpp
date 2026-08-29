@@ -5,6 +5,7 @@
  *
  * Module: project validation, filesystem I/O and enum conversion.
  * Changelog:
+ * - 2026-08-30: preserve precise validation errors on save.
  * - 2026-08-30: initial portable codec shared by GUI, CLI and mobile engine.
  */
 #include <mosaic/compatibility/SupportProject.h>
@@ -73,6 +74,7 @@ bool SupportProjectCodec::save(const std::filesystem::path& path,
                                const SupportProjectDocument& project,
                                SupportProjectError* error) {
     setError(error, SupportProjectError::None);
+    if (!validate(project, error)) return false;
     const std::string json = encode(project);
     if (json.empty()) {
         setError(error, SupportProjectError::InvalidField);

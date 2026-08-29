@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Converts the contributor-friendly .mosaicproj JSON document into the single
- * C++ .mosaicpack encoder used by the runtime. No binary-format logic lives in
- * Swift, preventing desktop/mobile format drift.
+ * C++ .mosaicpack encoder used by the runtime and exposes the exact compiled
+ * shim baseline to the native editor. No binary-format or framework registry
+ * logic lives in Swift.
  */
 #import "MosaicSupportPackBridge.h"
 
@@ -19,6 +20,7 @@ enum MosaicStudioErrorCode : NSInteger {
     MosaicStudioErrorInvalidProject = 1,
     MosaicStudioErrorUnsupportedProject = 2,
     MosaicStudioErrorEncodingFailed = 3,
+    MosaicStudioErrorBaselineEncodingFailed = 4,
 };
 
 void SetError(NSError **error, MosaicStudioErrorCode code, NSString *message) {
@@ -31,6 +33,11 @@ void SetError(NSError **error, MosaicStudioErrorCode code, NSString *message) {
 std::string StringValue(id value) {
     if (![value isKindOfClass:NSString.class]) return {};
     return std::string([(NSString *)value UTF8String]);
+}
+
+NSString *FoundationString(const std::string& value) {
+    NSString *result = [NSString stringWithUTF8String:value.c_str()];
+    return result ?: @"";
 }
 
 bool ParseImplementation(NSString *value, mosaic::compatibility::ShimImplementation& out) {
@@ -65,7 +72,57 @@ bool ParseMaturity(NSString *value, mosaic::compatibility::ShimMaturity& out) {
     return true;
 }
 
+NSString *ImplementationValue(mosaic::compatibility::ShimImplementation value) {
+    using mosaic::compatibility::ShimImplementation;
+    switch (value) {
+        case ShimImplementation::NativeForwarded: return @"nativeForwarded";
+        case ShimImplementation::NativeAugmented: return @"nativeAugmented";
+        case ShimImplementation::MosaicReimplementation: return @"mosaicReimplementation";
+        case ShimImplementation::CompatibilityFallback: return @"compatibilityFallback";
+    }
+    return @"compatibilityFallback";
+}
+
+NSString *MaturityValue(mosaic::compatibility::ShimMaturity value) {
+    using mosaic::compatibility::ShimMaturity;
+    switch (value) {
+        case ShimMaturity::Implemented: return @"implemented";
+        case ShimMaturity::FunctionalSubset: return @"functionalSubset";
+        case ShimMaturity::Fallback: return @"fallback";
+        case ShimMaturity::StubOnly: return @"stubOnly";
+    }
+    return @"fallback";
+}
+
 }  // namespace
+
+NSData *MosaicBuiltInShimDescriptorsJSON(NSError **error) {
+    const auto registry = mosaic::compatibility::ShimRegistry::makeBuiltIn();
+    NSMutableArray<NSDictionary*> *items =
+        [NSMutableArray arrayWithCapacity:registry.descriptors().size()];
+    for (const auto& descriptor : registry.descriptors()) {
+        [items addObject:@{
+            @"sdk" : FoundationString(descriptor.sdk),
+            @"category" : FoundationString(descriptor.category),
+            @"component" : FoundationString(descriptor.component),
+            @"runtimeInstallName" : FoundationString(descriptor.runtimeInstallName),
+            @"implementation" : ImplementationValue(descriptor.implementation),
+            @"maturity" : MaturityValue(descriptor.maturity),
+            @"notes" : FoundationString(descriptor.notes),
+        }];
+    }
+    NSError *jsonError = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:items
+                                                   options:NSJSONWritingSortedKeys
+                                                     error:&jsonError];
+    if (data == nil && error != nullptr) {
+        *error = jsonError ?: [NSError errorWithDomain:MosaicStudioErrorDomain
+                                                   code:MosaicStudioErrorBaselineEncodingFailed
+                                               userInfo:@{NSLocalizedDescriptionKey:
+                                                   @"The built-in shim registry could not be encoded."}];
+    }
+    return data;
+}
 
 BOOL MosaicCompileSupportProjectData(NSData *projectData, NSURL *outputURL, NSError **error) {
     NSError *jsonError = nil;

@@ -6,6 +6,7 @@
  * Module: default SDK/category mappings used by dependency inspection and
  * guest install-name routing.
  * Changelog:
+ * - 2026-08-29: split the compiled baseline from the runtime overlay view for tooling reuse.
  * - 2026-08-29: layer validated .mosaicpack overrides from MOSAIC_SUPPORT_PACK_DIR.
  * - 2026-08-29: classify Network, SystemConfiguration and DNS-SD as native network providers.
  * - 2026-08-28: avoid provider install-name copies on successful routing lookups.
@@ -42,7 +43,7 @@ std::string_view componentFromInstallName(std::string_view installName) {
 
 }  // namespace
 
-ShimRegistry ShimRegistry::makeDefault() {
+ShimRegistry ShimRegistry::makeBuiltIn() {
     ShimRegistry registry;
     const auto add = [&registry](std::string category, std::string component,
                                  std::string runtimeInstallName,
@@ -162,6 +163,12 @@ ShimRegistry ShimRegistry::makeDefault() {
         ShimImplementation::CompatibilityFallback, ShimMaturity::FunctionalSubset,
         "Implements the TIS/CFBundle surface required by supported desktop input clients.");
 
+    return registry;
+}
+
+ShimRegistry ShimRegistry::makeDefault() {
+    ShimRegistry registry = makeBuiltIn();
+
     // The mobile launcher and host tools already consume makeDefault(). This
     // hook therefore layers support updates into the existing registry without
     // app-specific routing branches or a second shim subsystem. The launcher
@@ -170,7 +177,6 @@ ShimRegistry ShimRegistry::makeDefault() {
         directory != nullptr && directory[0] != '\0') {
         SupportPack::applyDirectory(directory, registry);
     }
-
     return registry;
 }
 

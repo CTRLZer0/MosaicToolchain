@@ -6,6 +6,7 @@
  * Module: converts framed transport events into semantic pairing, snapshot and
  * experiment operations. UI never handles cryptographic/session details.
  * Changelog:
+ * - 2026-08-30: handle verification confirmation from either pending state.
  * - 2026-08-30: initial verified session state machine.
  */
 import Foundation
@@ -71,8 +72,14 @@ public final class DeviceLabSession: ObservableObject, Identifiable {
     }
 
     public func confirmVerification(_ accepted: Bool) {
-        guard case .verificationRequired(let code) = state
-                ?? verificationStateFallback() else { return }
+        let code: String
+        switch state {
+        case .verificationRequired(let value), .waitingForPeerVerification(let value):
+            code = value
+        default:
+            return
+        }
+
         do {
             localVerificationAccepted = accepted
             let decision = DeviceLabVerificationDecision(accepted: accepted)
@@ -118,13 +125,6 @@ public final class DeviceLabSession: ObservableObject, Identifiable {
         try? transport.send(DeviceLabFrame(type: .close))
         transport.close()
         state = .closed
-    }
-
-    private func verificationStateFallback() -> DeviceLabConnectionState? {
-        if case .waitingForPeerVerification(let code) = state {
-            return .verificationRequired(code: code)
-        }
-        return nil
     }
 
     private func handle(_ frame: DeviceLabFrame) async {
@@ -218,8 +218,6 @@ public final class DeviceLabSession: ObservableObject, Identifiable {
              .supportPackOffer,
              .supportPackResult:
             try requireVerified()
-            // These message types are reserved in v1. Their semantics are kept
-            // out of this coordinator and will be handled by dedicated services.
         }
     }
 

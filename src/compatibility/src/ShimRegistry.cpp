@@ -6,6 +6,7 @@
  * Module: default SDK/category mappings used by dependency inspection and
  * guest install-name routing.
  * Changelog:
+ * - 2026-08-29: layer validated .mosaicpack overrides from MOSAIC_SUPPORT_PACK_DIR.
  * - 2026-08-29: classify Network, SystemConfiguration and DNS-SD as native network providers.
  * - 2026-08-28: avoid provider install-name copies on successful routing lookups.
  * - 2026-08-28: index components for allocation-free O(1)-average hot-path lookup.
@@ -13,6 +14,9 @@
  * - 2026-08-27: initial category-aware registry.
  */
 #include <mosaic/compatibility/ShimRegistry.h>
+#include <mosaic/compatibility/SupportPack.h>
+
+#include <cstdlib>
 
 namespace mosaic::compatibility {
 
@@ -157,6 +161,15 @@ ShimRegistry ShimRegistry::makeDefault() {
     add("input", "HIToolbox", "@rpath/MHIT.framework/MHIT",
         ShimImplementation::CompatibilityFallback, ShimMaturity::FunctionalSubset,
         "Implements the TIS/CFBundle surface required by supported desktop input clients.");
+
+    // The mobile launcher and host tools already consume makeDefault(). This
+    // hook therefore layers support updates into the existing registry without
+    // app-specific routing branches or a second shim subsystem. The launcher
+    // owns installation/source policy and exposes only its validated directory.
+    if (const char* directory = std::getenv("MOSAIC_SUPPORT_PACK_DIR");
+        directory != nullptr && directory[0] != '\0') {
+        SupportPack::applyDirectory(directory, registry);
+    }
 
     return registry;
 }

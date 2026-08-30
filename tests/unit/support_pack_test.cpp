@@ -30,7 +30,19 @@ int main() {
          "Promotes the OpenGL provider maturity independently from the app release."},
     };
 
-    const auto bytes = SupportPack::encode(descriptors);
+    SemanticContract swiftUI;
+    swiftUI.key.kind = SemanticTargetKind::SwiftUISymbol;
+    swiftUI.key.framework = "SwiftUI";
+    swiftUI.key.member = "_$s7SwiftUI4TextV";
+    swiftUI.strategy = SemanticStrategy::NativeExact;
+    swiftUI.trust = SemanticTrust::HostExact;
+    swiftUI.origin = SemanticOrigin::HostIntrospection;
+    swiftUI.hostFramework = "SwiftUI";
+    swiftUI.precedence = 42;
+    swiftUI.evidenceCount = 3;
+    const std::vector<SemanticContract> semantics = {swiftUI};
+
+    const auto bytes = SupportPack::encode(descriptors, semantics);
     if (bytes.size() <= 64) return fail("encoder returned an empty or header-only pack");
 
     SupportPack decoded;
@@ -40,13 +52,35 @@ int main() {
     if (decoded.descriptors()[0].runtimeInstallName != descriptors[0].runtimeInstallName) {
         return fail("string table round-trip failed");
     }
+    if (decoded.semanticContracts().size() != 1 ||
+        decoded.semanticContracts()[0].key.member != swiftUI.key.member ||
+        decoded.semanticContracts()[0].hostFramework != "SwiftUI" ||
+        decoded.semanticContracts()[0].trust != SemanticTrust::HostExact) {
+        return fail("semantic SymbolTable round-trip failed");
+    }
 
     auto registry = ShimRegistry::makeDefault();
-    decoded.applyTo(registry);
+    SemanticContractRegistry semanticRegistry;
+    std::string semanticError;
+    if (!decoded.applyTo(registry, &semanticRegistry, &semanticError)) {
+        return fail("pack semantic transaction was rejected");
+    }
     const auto replacement = registry.replacementForInstallName(
         "/System/Library/Frameworks/AppKit.framework/AppKit");
     if (!replacement || *replacement != descriptors[0].runtimeInstallName) {
         return fail("pack did not override the legacy registry");
+    }
+    const auto* routedSwiftUI = semanticRegistry.find(swiftUI.key);
+    if (routedSwiftUI == nullptr || !routedSwiftUI->executable()) {
+        return fail("pack did not feed the shared semantic contract registry");
+    }
+
+    // Legacy packs that contain only PR #19 shim descriptors remain valid.
+    const auto legacyBytes = SupportPack::encode(descriptors);
+    SupportPack legacyDecoded;
+    if (!SupportPack::decode(legacyBytes, legacyDecoded, &error) ||
+        !legacyDecoded.semanticContracts().empty()) {
+        return fail("descriptor-only support packs lost backward compatibility");
     }
 
     auto corrupted = bytes;

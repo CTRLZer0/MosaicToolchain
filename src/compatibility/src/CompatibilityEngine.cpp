@@ -7,6 +7,7 @@
  * Module: incremental analysis cache, semantic contract state, support-pack
  * layering and evidence-driven suggestion orchestration shared by frontends.
  * Changelog:
+ * - 2026-08-30: load semantic contracts from the same hot support-pack pass as shim routing.
  * - 2026-08-30: coordinate trust-gated semantic contracts alongside runtime evidence.
  * - 2026-08-30: initial engine-first implementation.
  */
@@ -132,14 +133,17 @@ core::Status CompatibilityEngine::initialize() {
     }
 
     ShimRegistry registry = ShimRegistry::makeDefault();
+    SemanticContractRegistry semanticRegistry;
     SupportPackDirectoryResult packResult;
     if (!options_.supportPackDirectory.empty()) {
-        packResult = SupportPack::applyDirectory(options_.supportPackDirectory, registry);
+        packResult = SupportPack::applyDirectory(options_.supportPackDirectory, registry,
+                                                 &semanticRegistry);
     }
 
     std::lock_guard lock(mutex_);
     database_ = std::move(database);
     registry_ = std::move(registry);
+    semanticRegistry_ = std::move(semanticRegistry);
     cache_.clear();
     stamp_ = 0;
     stats_.cacheEntries = 0;
@@ -152,13 +156,16 @@ core::Status CompatibilityEngine::initialize() {
 
 core::Status CompatibilityEngine::reloadSupportPacks() {
     ShimRegistry registry = ShimRegistry::makeDefault();
+    SemanticContractRegistry semanticRegistry;
     SupportPackDirectoryResult packResult;
     if (!options_.supportPackDirectory.empty()) {
-        packResult = SupportPack::applyDirectory(options_.supportPackDirectory, registry);
+        packResult = SupportPack::applyDirectory(options_.supportPackDirectory, registry,
+                                                 &semanticRegistry);
     }
 
     std::lock_guard lock(mutex_);
     registry_ = std::move(registry);
+    semanticRegistry_ = std::move(semanticRegistry);
     cache_.clear();
     stamp_ = 0;
     stats_.cacheEntries = 0;

@@ -6,6 +6,7 @@
  * Module: default SDK/category mappings used by dependency inspection and
  * guest install-name routing.
  * Changelog:
+ * - 2026-08-30: register the generated WebGPU facade identity for packaging-gated routing.
  * - 2026-08-30: route common Vulkan loader identities through the MoltenVK-backed shim.
  * - 2026-08-29: split the compiled baseline from the runtime overlay view for tooling reuse.
  * - 2026-08-29: layer validated .mosaicpack overrides from MOSAIC_SUPPORT_PACK_DIR.
@@ -134,6 +135,9 @@ ShimRegistry ShimRegistry::makeBuiltIn() {
             ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
             "Vulkan loader ABI routed to an optional MoltenVK-to-Metal backend; unsupported entry points remain explicit.");
     }
+    add("graphics", "WebGPU", "@rpath/MWG.framework/MWG",
+        ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
+        "Standard WebGPU C ABI routed through the generated MWG facade to an optional Dawn-to-Metal provider; mobile packaging gates this route on a verified generated export set.");
 
     // Desktop frameworks that currently exist primarily to keep the loader and
     // application bootstrap moving. These must remain visibly classified as

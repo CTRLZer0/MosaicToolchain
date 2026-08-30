@@ -1,7 +1,10 @@
 /*
  * Mosaic — compatibility engine contracts.
  * Copyright (C) 2026 Mosaic contributors.
+ * License: GNU Affero General Public License v3.0
  * SPDX-License-Identifier: AGPL-3.0-only
+ * Changelog:
+ * - 2026-08-30 — cover trust-gated semantic contract ownership.
  */
 #include <mosaic/compatibility/CompatibilityEngine.h>
 
@@ -51,11 +54,47 @@ int main(int argc, char** argv) {
     }
 
     if (!engine.ingestLogLine(
-            "*** -[NSOpenGLPixelFormat getValues:forParameter:]: unrecognized selector sent to instance")) {
-        return fail("engine did not ingest runtime evidence");
+            "[MosaicSemantic] missing semantic contract -[NSOpenGLPixelFormat getValues:forParameter:] unrecognized selector abi=ret=v args=@,:,^i,q")) {
+        return fail("engine did not ingest structured semantic runtime evidence");
     }
     if (engine.totalEvidence() != 1 || engine.knowledgeSuggestions().empty()) {
         return fail("engine did not expose learned compatibility suggestions");
+    }
+
+    SemanticContract observed;
+    observed.key.kind = SemanticTargetKind::ObjectiveCInstanceMethod;
+    observed.key.framework = "AppKit";
+    observed.key.className = "NSOpenGLPixelFormat";
+    observed.key.member = "getValues:forParameter:";
+    observed.abiEncoding = "v@:^iq";
+    observed.strategy = SemanticStrategy::NativeExact;
+    observed.trust = SemanticTrust::Observed;
+    observed.origin = SemanticOrigin::RuntimeTrace;
+    std::string semanticError;
+    if (!engine.installSemanticContract(observed, &semanticError)) {
+        return fail("engine rejected valid observed semantic evidence");
+    }
+    auto semanticSnapshot = engine.semanticRegistrySnapshot();
+    if (semanticSnapshot.size() != 1 || semanticSnapshot.executable(observed.key)) {
+        return fail("observed semantic evidence was missing or incorrectly executable");
+    }
+
+    SemanticContract verified = observed;
+    verified.strategy = SemanticStrategy::CustomBridge;
+    verified.trust = SemanticTrust::DifferentiallyVerified;
+    verified.origin = SemanticOrigin::MacOracle;
+    verified.implementationId = "appkit.opengl.pixel-format.get-values.v1";
+    if (!engine.installSemanticContract(verified, &semanticError)) {
+        return fail("engine did not promote a stronger verified semantic contract");
+    }
+    semanticSnapshot = engine.semanticRegistrySnapshot();
+    if (!semanticSnapshot.executable(verified.key) || engine.stats().semanticContracts != 1) {
+        return fail("verified semantic contract did not become executable engine state");
+    }
+
+    engine.clearSemanticContracts();
+    if (engine.stats().semanticContracts != 0) {
+        return fail("semantic contract clear did not empty the registry");
     }
 
     engine.clearCache();

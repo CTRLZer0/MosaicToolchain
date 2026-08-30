@@ -6,6 +6,7 @@
  * Module: declares executable compatibility contracts separately from ABI
  * discovery so a known calling convention is never mistaken for semantics.
  * Changelog:
+ * - 2026-08-30 — extend the shared registry to Swift runtime/SwiftUI targets.
  * - 2026-08-30 — initial trust-gated semantic contract registry.
  */
 #pragma once
@@ -22,6 +23,9 @@ enum class SemanticTargetKind : uint8_t {
     ObjectiveCClassMethod,
     CFunction,
     Constant,
+    SwiftRuntimeSymbol,
+    SwiftUISymbol,
+    SwiftMetadata,
 };
 
 enum class SemanticStrategy : uint8_t {
@@ -78,7 +82,10 @@ struct SemanticContract {
     SemanticFailurePolicy failurePolicy = SemanticFailurePolicy::StructuredFault;
 
     /// Native forwarding target. For NativeExact these may be empty, meaning
-    /// use the guest class/member unchanged. NativeRenamed requires a member.
+    /// use the guest framework/class/member unchanged. NativeRenamed requires
+    /// a host member. hostFramework also lets non-Objective-C providers route
+    /// through the same registry without inventing a second alias database.
+    std::string hostFramework;
     std::string hostClassName;
     std::string hostMember;
 

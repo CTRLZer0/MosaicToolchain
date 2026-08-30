@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Module: validates and layers trust-gated compatibility contracts.
  * Changelog:
+ * - 2026-08-30 — share contracts with Swift/SwiftUI symbol routing.
  * - 2026-08-30 — reject conflicting equal-trust/equal-precedence semantics.
  * - 2026-08-30 — prevent lower-trust evidence from replacing verified contracts.
  * - 2026-08-30 — initial deterministic registry implementation.
@@ -26,8 +27,13 @@ bool classRequired(SemanticTargetKind kind) noexcept {
            kind == SemanticTargetKind::ObjectiveCClassMethod;
 }
 
-bool callable(SemanticTargetKind kind) noexcept {
-    return kind != SemanticTargetKind::Constant;
+bool abiEncodingRequired(SemanticTargetKind kind) noexcept {
+    // Swift's mangled symbol/metadata identity is itself part of the ABI
+    // contract. Requiring an Objective-C-style encoding here would duplicate
+    // information and encourage fabricated signatures.
+    return kind == SemanticTargetKind::ObjectiveCInstanceMethod ||
+           kind == SemanticTargetKind::ObjectiveCClassMethod ||
+           kind == SemanticTargetKind::CFunction;
 }
 
 uint8_t trustRank(SemanticTrust trust) noexcept {
@@ -48,6 +54,7 @@ bool sameDefinition(const SemanticContract& left,
            left.trust == right.trust &&
            left.origin == right.origin &&
            left.failurePolicy == right.failurePolicy &&
+           left.hostFramework == right.hostFramework &&
            left.hostClassName == right.hostClassName &&
            left.hostMember == right.hostMember &&
            left.implementationId == right.implementationId;
@@ -64,8 +71,8 @@ bool validateContract(const SemanticContract& contract, std::string* error) {
     if (classRequired(contract.key.kind) && contract.key.className.empty()) {
         return fail("Objective-C contracts require a class name");
     }
-    if (callable(contract.key.kind) && contract.abiEncoding.empty()) {
-        return fail("callable contracts require an ABI encoding");
+    if (abiEncodingRequired(contract.key.kind) && contract.abiEncoding.empty()) {
+        return fail("callable Objective-C/C contracts require an ABI encoding");
     }
 
     switch (contract.strategy) {

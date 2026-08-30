@@ -1,10 +1,12 @@
 /*
  * Mosaic — portable compatibility learning engine.
  * Copyright (C) 2026 Mosaic contributors.
+ * License: GNU Affero General Public License v3.0
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Module: generic runtime-log evidence aggregation and candidate generation.
  * Changelog:
+ * - 2026-08-30: classify semantic contract absence/execution failures as first-class evidence.
  * - 2026-08-30: bound persistence, preserve 64-bit evidence and sanitize runtime text.
  * - 2026-08-30: initial implementation.
  */
@@ -175,6 +177,8 @@ bool parseObservationKind(std::string_view value, RuntimeObservationKind& out) {
     for (const auto kind : {RuntimeObservationKind::MissingDependency,
                             RuntimeObservationKind::MissingSymbol,
                             RuntimeObservationKind::MissingSelector,
+                            RuntimeObservationKind::MissingSemanticContract,
+                            RuntimeObservationKind::SemanticExecutionFault,
                             RuntimeObservationKind::FallbackHit,
                             RuntimeObservationKind::LaunchSuccess,
                             RuntimeObservationKind::LaunchFailure,
@@ -243,6 +247,33 @@ void CompatibilityKnowledgeBase::observe(RuntimeObservation observation) {
 
 bool CompatibilityKnowledgeBase::ingestLogLine(std::string_view originalLine) {
     if (originalLine.size() > kMaxCapturedLine) originalLine = originalLine.substr(0, kMaxCapturedLine);
+
+    if (findInsensitive(originalLine, "[mosaicsemantic] missing semantic contract") !=
+        std::string_view::npos) {
+        std::string component;
+        std::string selector;
+        if (!parseObjCSignature(originalLine, component, selector)) {
+            component = "objc";
+            selector = trimCopy(originalLine);
+        }
+        observe({RuntimeObservationKind::MissingSemanticContract,
+                 std::move(component), std::move(selector), trimCopy(originalLine), 1});
+        return true;
+    }
+
+    if (findInsensitive(originalLine, "[mosaicsemantic] execution fault") !=
+        std::string_view::npos) {
+        std::string component;
+        std::string selector;
+        if (!parseObjCSignature(originalLine, component, selector)) {
+            component = "objc";
+            selector = trimCopy(originalLine);
+        }
+        observe({RuntimeObservationKind::SemanticExecutionFault,
+                 std::move(component), std::move(selector), trimCopy(originalLine), 1});
+        return true;
+    }
+
     const auto selectorMarker = findInsensitive(originalLine, "unrecognized selector");
     if (selectorMarker != std::string_view::npos) {
         std::string component;
@@ -335,19 +366,29 @@ std::vector<CompatibilitySuggestion> CompatibilityKnowledgeBase::suggestions(
                 break;
             case RuntimeObservationKind::MissingSelector:
                 suggestion.kind = CompatibilitySuggestionKind::SelectorSurface;
-                suggestion.confidence = confidenceFor(entry.hits, 0.62);
-                suggestion.rationale = "Objective-C dispatch reached an unimplemented selector. Extend the generic class/selector surface and validate the behavior against native macOS semantics.";
+                suggestion.confidence = confidenceFor(entry.hits, 0.50);
+                suggestion.rationale = "Objective-C dispatch reached a selector with no implementation. Determine its ABI and semantic contract before advertising the selector to the guest.";
+                break;
+            case RuntimeObservationKind::MissingSemanticContract:
+                suggestion.kind = CompatibilitySuggestionKind::SemanticContract;
+                suggestion.confidence = confidenceFor(entry.hits, 0.72);
+                suggestion.rationale = "The selector ABI is known or diagnosable, but Mosaic has no trusted behavioral contract. Capture native macOS behavior, infer a candidate adapter/state recipe, then promote it only after differential verification.";
+                break;
+            case RuntimeObservationKind::SemanticExecutionFault:
+                suggestion.kind = CompatibilitySuggestionKind::SemanticContract;
+                suggestion.confidence = confidenceFor(entry.hits, 0.84);
+                suggestion.rationale = "A trusted semantic contract was selected but could not execute. Treat this as a contract/backend defect, preserve the failing inputs and state provenance, and re-run differential verification before reuse.";
                 break;
             case RuntimeObservationKind::FallbackHit:
                 suggestion.kind = CompatibilitySuggestionKind::FallbackReplacement;
                 suggestion.confidence = confidenceFor(entry.hits, 0.46);
-                suggestion.rationale = "A fallback or stub surface was exercised at runtime. Replace the fallback with a typed implementation when the observed behavior is understood.";
+                suggestion.rationale = "A fallback or stub surface was exercised at runtime. Replace it with native forwarding, a verified semantic recipe, or a typed bridge; do not infer success from a non-crashing default return.";
                 break;
             case RuntimeObservationKind::LaunchFailure:
             case RuntimeObservationKind::Crash:
                 suggestion.kind = CompatibilitySuggestionKind::StabilityInvestigation;
                 suggestion.confidence = confidenceFor(entry.hits, 0.35);
-                suggestion.rationale = "Runtime stability evidence is accumulating. Correlate this signature with dependency, symbol and selector observations before producing a support-pack change.";
+                suggestion.rationale = "Runtime stability evidence is accumulating. Correlate the crash with compatibility-produced values and semantic faults before changing a provider.";
                 break;
             case RuntimeObservationKind::LaunchSuccess:
                 continue;
@@ -463,6 +504,8 @@ const char* runtimeObservationKindName(RuntimeObservationKind kind) noexcept {
         case RuntimeObservationKind::MissingDependency: return "missing-dependency";
         case RuntimeObservationKind::MissingSymbol: return "missing-symbol";
         case RuntimeObservationKind::MissingSelector: return "missing-selector";
+        case RuntimeObservationKind::MissingSemanticContract: return "missing-semantic-contract";
+        case RuntimeObservationKind::SemanticExecutionFault: return "semantic-execution-fault";
         case RuntimeObservationKind::FallbackHit: return "fallback-hit";
         case RuntimeObservationKind::LaunchSuccess: return "launch-success";
         case RuntimeObservationKind::LaunchFailure: return "launch-failure";
@@ -476,6 +519,7 @@ const char* compatibilitySuggestionKindName(CompatibilitySuggestionKind kind) no
         case CompatibilitySuggestionKind::DependencyProvider: return "dependency-provider";
         case CompatibilitySuggestionKind::SymbolSurface: return "symbol-surface";
         case CompatibilitySuggestionKind::SelectorSurface: return "selector-surface";
+        case CompatibilitySuggestionKind::SemanticContract: return "semantic-contract";
         case CompatibilitySuggestionKind::FallbackReplacement: return "fallback-replacement";
         case CompatibilitySuggestionKind::StabilityInvestigation: return "stability-investigation";
     }

@@ -6,6 +6,7 @@
  * Module: default SDK/category mappings used by dependency inspection and
  * guest install-name routing.
  * Changelog:
+ * - 2026-08-30: route common Vulkan loader identities through the MoltenVK-backed shim.
  * - 2026-08-29: split the compiled baseline from the runtime overlay view for tooling reuse.
  * - 2026-08-29: layer validated .mosaicpack overrides from MOSAIC_SUPPORT_PACK_DIR.
  * - 2026-08-29: classify Network, SystemConfiguration and DNS-SD as native network providers.
@@ -128,6 +129,11 @@ ShimRegistry ShimRegistry::makeBuiltIn() {
     add("graphics", "OpenGL", "@rpath/M8.framework/M8",
         ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
         "Legacy OpenGL surface routed through Mosaic's graphics compatibility backend.");
+    for (const auto component : {"Vulkan", "libvulkan", "libvulkan.1"}) {
+        add("graphics", component, "@rpath/MVK.framework/MVK",
+            ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
+            "Vulkan loader ABI routed to an optional MoltenVK-to-Metal backend; unsupported entry points remain explicit.");
+    }
 
     // Desktop frameworks that currently exist primarily to keep the loader and
     // application bootstrap moving. These must remain visibly classified as

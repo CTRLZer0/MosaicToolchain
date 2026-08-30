@@ -6,6 +6,7 @@
  * Module: default SDK/category mappings used by dependency inspection and
  * guest install-name routing.
  * Changelog:
+ * - 2026-08-30: route SwiftUI through a native augmentation facade for verified symbol bridging.
  * - 2026-08-30: fail closed WebGPU install-name routing until the verified facade is enabled.
  * - 2026-08-30: register the generated WebGPU facade identity for packaging-gated routing.
  * - 2026-08-30: route common Vulkan loader identities through the MoltenVK-backed shim.
@@ -94,6 +95,9 @@ ShimRegistry ShimRegistry::makeBuiltIn() {
     add("foundation", "Foundation", "@rpath/MY.framework/MY",
         ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
         "Re-exports Foundation and provides selected macOS-only classes and symbols.");
+    add("ui", "SwiftUI", "@rpath/MSUI.framework/MSUI",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports native iOS SwiftUI and provides a stable image for verified macOS-only Swift symbol bridges.");
     add("security", "Security", "@rpath/MU.framework/MU",
         ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
         "Re-exports Security and provides selected desktop authorization/keychain APIs.");

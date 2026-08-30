@@ -5,6 +5,7 @@
  *
  * Module: contracts for profiles, shim resolution, providers and concurrency.
  * Changelog:
+ * - 2026-08-30: enforce SwiftUI native augmentation through the shared shim registry.
  * - 2026-08-30: enforce fail-closed WebGPU routing until the generated facade is enabled.
  * - 2026-08-28: enforce AOT-only product execution planning.
  * - 2026-08-28: cover native augmentation, shim maturity and install-name routing.
@@ -141,6 +142,16 @@ int main() {
                 shim->implementation == compatibility::ShimImplementation::MosaicReimplementation &&
                 shim->maturity == compatibility::ShimMaturity::FunctionalSubset,
             "shim registry resolves simulated SDK components by category and maturity");
+    const auto swiftUI = registryPolicy.resolve("SwiftUI");
+    require(swiftUI != nullptr && swiftUI->category == "ui" &&
+                swiftUI->implementation == compatibility::ShimImplementation::NativeAugmented &&
+                swiftUI->maturity == compatibility::ShimMaturity::FunctionalSubset,
+            "SwiftUI uses the shared native-augmentation policy instead of a parallel router");
+    const auto swiftUIReplacement = registryPolicy.replacementForInstallName(
+        "/System/Library/Frameworks/SwiftUI.framework/SwiftUI");
+    require(swiftUIReplacement.has_value() &&
+                *swiftUIReplacement == "@rpath/MSUI.framework/MSUI",
+            "mobile Mach-O routing redirects SwiftUI through the reusable augmentation facade");
     const auto media = registryPolicy.resolve("CoreMediaIO");
     require(media != nullptr &&
                 media->implementation == compatibility::ShimImplementation::CompatibilityFallback &&

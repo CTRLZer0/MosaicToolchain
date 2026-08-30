@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Module: validates and layers trust-gated compatibility contracts.
  * Changelog:
+ * - 2026-08-30 — prevent lower-trust evidence from replacing verified contracts.
  * - 2026-08-30 — initial deterministic registry implementation.
  */
 #include <mosaic/compatibility/SemanticContract.h>
@@ -26,6 +27,17 @@ bool classRequired(SemanticTargetKind kind) noexcept {
 
 bool callable(SemanticTargetKind kind) noexcept {
     return kind != SemanticTargetKind::Constant;
+}
+
+uint8_t trustRank(SemanticTrust trust) noexcept {
+    switch (trust) {
+        case SemanticTrust::ABIOnly: return 0;
+        case SemanticTrust::Observed: return 1;
+        case SemanticTrust::HostExact: return 2;
+        case SemanticTrust::DifferentiallyVerified: return 3;
+        case SemanticTrust::BuiltIn: return 4;
+    }
+    return 0;
 }
 
 bool validateContract(const SemanticContract& contract, std::string* error) {
@@ -90,9 +102,22 @@ bool SemanticContractRegistry::install(SemanticContract contract, std::string* e
     if (!validateContract(contract, error)) return false;
 
     auto found = contracts_.find(contract.key);
-    if (found != contracts_.end() && found->second.precedence > contract.precedence) {
-        if (error != nullptr) *error = "lower-precedence contract cannot replace installed contract";
-        return false;
+    if (found != contracts_.end()) {
+        const uint8_t installedTrust = trustRank(found->second.trust);
+        const uint8_t candidateTrust = trustRank(contract.trust);
+        if (installedTrust > candidateTrust) {
+            if (error != nullptr) {
+                *error = "lower-trust contract cannot replace stronger installed semantics";
+            }
+            return false;
+        }
+        if (installedTrust == candidateTrust &&
+            found->second.precedence > contract.precedence) {
+            if (error != nullptr) {
+                *error = "lower-precedence contract cannot replace equal-trust installed contract";
+            }
+            return false;
+        }
     }
 
     contracts_.insert_or_assign(contract.key, std::move(contract));

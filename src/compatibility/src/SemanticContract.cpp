@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Module: validates and layers trust-gated compatibility contracts.
  * Changelog:
+ * - 2026-08-30 — reject conflicting equal-trust/equal-precedence semantics.
  * - 2026-08-30 — prevent lower-trust evidence from replacing verified contracts.
  * - 2026-08-30 — initial deterministic registry implementation.
  */
@@ -38,6 +39,18 @@ uint8_t trustRank(SemanticTrust trust) noexcept {
         case SemanticTrust::BuiltIn: return 4;
     }
     return 0;
+}
+
+bool sameDefinition(const SemanticContract& left,
+                    const SemanticContract& right) noexcept {
+    return left.abiEncoding == right.abiEncoding &&
+           left.strategy == right.strategy &&
+           left.trust == right.trust &&
+           left.origin == right.origin &&
+           left.failurePolicy == right.failurePolicy &&
+           left.hostClassName == right.hostClassName &&
+           left.hostMember == right.hostMember &&
+           left.implementationId == right.implementationId;
 }
 
 bool validateContract(const SemanticContract& contract, std::string* error) {
@@ -111,12 +124,20 @@ bool SemanticContractRegistry::install(SemanticContract contract, std::string* e
             }
             return false;
         }
-        if (installedTrust == candidateTrust &&
-            found->second.precedence > contract.precedence) {
-            if (error != nullptr) {
-                *error = "lower-precedence contract cannot replace equal-trust installed contract";
+        if (installedTrust == candidateTrust) {
+            if (found->second.precedence > contract.precedence) {
+                if (error != nullptr) {
+                    *error = "lower-precedence contract cannot replace equal-trust installed contract";
+                }
+                return false;
             }
-            return false;
+            if (found->second.precedence == contract.precedence &&
+                !sameDefinition(found->second, contract)) {
+                if (error != nullptr) {
+                    *error = "conflicting equal-trust/equal-precedence semantic contracts";
+                }
+                return false;
+            }
         }
     }
 

@@ -1,11 +1,13 @@
 /*
  * Mosaic — portable compatibility learning engine.
  * Copyright (C) 2026 Mosaic contributors.
+ * License: GNU Affero General Public License v3.0
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Module: aggregates runtime evidence and produces reviewable compatibility
  * suggestions without downloading or generating native executable code.
  * Changelog:
+ * - 2026-08-30: distinguish missing/execution semantic contracts from raw selectors.
  * - 2026-08-30: support 64-bit evidence weights and bounded crash-safe persistence.
  * - 2026-08-30: initial log learning, persistence and confidence scoring.
  */
@@ -31,6 +33,8 @@ enum class RuntimeObservationKind : uint8_t {
     MissingDependency,
     MissingSymbol,
     MissingSelector,
+    MissingSemanticContract,
+    SemanticExecutionFault,
     FallbackHit,
     LaunchSuccess,
     LaunchFailure,
@@ -57,6 +61,7 @@ enum class CompatibilitySuggestionKind : uint8_t {
     DependencyProvider,
     SymbolSurface,
     SelectorSurface,
+    SemanticContract,
     FallbackReplacement,
     StabilityInvestigation,
 };
@@ -76,8 +81,9 @@ public:
     void clear();
     void observe(RuntimeObservation observation);
 
-    /// Recognizes generic loader/runtime failure signatures. Returns true when
-    /// the line contributed evidence and false for unrelated output.
+    /// Recognizes generic loader/runtime failure signatures. Semantic contract
+    /// faults are intentionally distinct from raw unknown-selector evidence so
+    /// the engine recommends behavioral verification instead of another stub.
     bool ingestLogLine(std::string_view line);
 
     std::vector<CompatibilitySuggestion> suggestions(const ShimRegistry& registry) const;

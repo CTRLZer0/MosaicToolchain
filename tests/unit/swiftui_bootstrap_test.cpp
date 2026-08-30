@@ -3,6 +3,7 @@
  * Copyright (C) 2026 Mosaic contributors.
  * SPDX-License-Identifier: AGPL-3.0-only
  */
+#include <mosaic/runtime/ApplicationRuntime.h>
 #include <mosaic/runtime/SwiftUIBootstrap.h>
 
 #include <iostream>
@@ -42,6 +43,17 @@ int main() {
         nativePlan.input != runtime::SwiftUIInputBackend::SharedInputTransport ||
         nativePlan.lifecycle != runtime::SwiftUILifecycleBackend::ApplicationSessionManager) {
         return fail("SwiftUI guest did not reuse Mosaic's existing backend stack");
+    }
+
+    compatibility::CompatibilityReport report;
+    report.swiftRuntime = swiftUI;
+    runtime::ApplicationRuntime applicationRuntime;
+    const auto runtimePlan = applicationRuntime.planSwiftUIBootstrap(report, registry);
+    if (!runtimePlan.ready || runtimePlan.disposition != nativePlan.disposition ||
+        runtimePlan.presentation != nativePlan.presentation ||
+        runtimePlan.scenes != nativePlan.scenes || runtimePlan.input != nativePlan.input ||
+        runtimePlan.lifecycle != nativePlan.lifecycle) {
+        return fail("ApplicationRuntime SwiftUI planning drifted from the shared bootstrap planner");
     }
 
     const auto* swiftUIDescriptor = registry.resolve("SwiftUI");

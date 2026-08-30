@@ -5,6 +5,7 @@
  *
  * Module: frontend-independent bundle, dependency and preparation analysis.
  * Changelog:
+ * - 2026-08-30: include Swift/SwiftUI runtime requirements in analysis output.
  * - 2026-08-27: expose categorized SDK dependency data in reports.
  */
 #include <mosaic/compatibility/CompatibilityAnalyzer.h>
@@ -55,6 +56,7 @@ core::Status CompatibilityAnalyzer::analyze(const std::string& bundlePath,
     report.architecture = image.architecture;
     report.hasEntryPoint = image.entryPointOffset.has_value();
     report.hasCodeSignature = image.codeSignature.has_value();
+    report.swiftRuntime = swiftRuntimeInspector_.inspect(image);
     for (const auto& dependency : image.dependencies) {
         const auto name = frameworkName(dependency);
         if (std::find(report.dependencies.begin(), report.dependencies.end(), name) ==
@@ -76,6 +78,15 @@ core::Status CompatibilityAnalyzer::analyze(const std::string& bundlePath,
         report.state = CompatibilityState::Experimental;
         report.reason = "No declarative compatibility profile matched this application.";
         report.findings.push_back(report.reason);
+    }
+
+    if (report.swiftRuntime.usesSwiftUI) {
+        report.findings.push_back(
+            "SwiftUI dependency detected; native forwarding requires a verified version-gated semantic contract set.");
+    }
+    if (!report.swiftRuntime.privateFrameworkDependencies.empty()) {
+        report.findings.push_back(
+            "SwiftUI-related private framework dependencies require explicit compatibility contracts.");
     }
 
     if (image.architecture == loader::Architecture::X86_64) {
@@ -133,6 +144,23 @@ std::string CompatibilityReport::toMarkdown() const {
                    << "` |\n";
             if (!dependency.reason.empty()) report << "  - " << dependency.reason << "\n";
         }
+    }
+    report << "\n## Swift runtime\n\n";
+    report << "- Swift metadata/runtime detected: " << (swiftRuntime.usesSwift ? "yes" : "no") << "\n";
+    report << "- SwiftUI detected: " << (swiftRuntime.usesSwiftUI ? "yes" : "no") << "\n";
+    report << "- Swift concurrency detected: " << (swiftRuntime.usesConcurrency ? "yes" : "no") << "\n";
+    report << "- Observation detected: " << (swiftRuntime.usesObservation ? "yes" : "no") << "\n";
+    report << "- AppKit interop dependency: " << (swiftRuntime.usesAppKitInterop ? "yes" : "no") << "\n";
+    report << "- Strict host-version gate required: "
+           << (swiftRuntime.requiresStrictVersionGate ? "yes" : "no") << "\n";
+    for (const auto& library : swiftRuntime.runtimeLibraries) {
+        report << "  - runtime: `" << library << "`\n";
+    }
+    for (const auto& section : swiftRuntime.metadataSections) {
+        report << "  - metadata: `" << section << "`\n";
+    }
+    for (const auto& framework : swiftRuntime.privateFrameworkDependencies) {
+        report << "  - private dependency: `" << framework << "`\n";
     }
     report << "\n## Mach-O\n\n";
     report << "- LC_MAIN entry point: " << (hasEntryPoint ? "yes" : "no") << "\n";

@@ -119,6 +119,60 @@ int main() {
         return fail("private SwiftUI implementation dependency was treated as portable API");
     }
 
+    // Verified custom bridges must enter the same compatibilitySymbols_ table
+    // used by the normal Mach-O resolver. Observations and recipes without a
+    // callable trampoline must never fabricate raw addresses.
+    runtime::ApplicationRuntime semanticRuntime;
+    semanticRuntime.registerCompatibilitySymbol("bridge.swiftui.test", 0x1234u);
+    compatibility::SemanticContractRegistry semanticRegistry;
+
+    compatibility::SemanticContract verified;
+    verified.key.kind = compatibility::SemanticTargetKind::SwiftUISymbol;
+    verified.key.framework = "SwiftUI";
+    verified.key.member = "_$s6Mosaic13VerifiedTestyyF";
+    verified.strategy = compatibility::SemanticStrategy::CustomBridge;
+    verified.trust = compatibility::SemanticTrust::BuiltIn;
+    verified.origin = compatibility::SemanticOrigin::BuiltIn;
+    verified.implementationId = "bridge.swiftui.test";
+    if (!semanticRegistry.install(verified)) {
+        return fail("could not install verified SwiftUI custom bridge contract");
+    }
+
+    compatibility::SemanticContract observed = verified;
+    observed.key.member = "_$s6Mosaic12ObservedTestyyF";
+    observed.strategy = compatibility::SemanticStrategy::NativeExact;
+    observed.trust = compatibility::SemanticTrust::Observed;
+    observed.origin = compatibility::SemanticOrigin::RuntimeTrace;
+    observed.implementationId.clear();
+    if (!semanticRegistry.install(observed)) {
+        return fail("could not retain observed SwiftUI contract as evidence");
+    }
+
+    compatibility::SemanticContract recipe = verified;
+    recipe.key.member = "_$s6Mosaic10RecipeTestyyF";
+    recipe.strategy = compatibility::SemanticStrategy::Recipe;
+    recipe.implementationId = "recipe.swiftui.test";
+    if (!semanticRegistry.install(recipe)) {
+        return fail("could not install verified SwiftUI recipe contract");
+    }
+
+    runtime::SwiftUISemanticConfiguration semanticConfiguration;
+    const auto semanticStatus = semanticRuntime.configureSwiftUISemantics(
+        semanticRegistry, &semanticConfiguration);
+    if (!semanticStatus || semanticConfiguration.registeredSymbols != 1 ||
+        semanticConfiguration.skippedUnverified != 1 ||
+        semanticConfiguration.skippedUnsupported != 1) {
+        return fail("SwiftUI semantic contracts did not preserve trust/strategy gates");
+    }
+    const auto bridged = semanticRuntime.compatibilitySymbolAddressFor(verified.key.member);
+    if (!bridged.has_value() || *bridged != 0x1234u) {
+        return fail("verified SwiftUI custom bridge did not reuse compatibilitySymbols_");
+    }
+    if (semanticRuntime.compatibilitySymbolAddressFor(observed.key.member).has_value() ||
+        semanticRuntime.compatibilitySymbolAddressFor(recipe.key.member).has_value()) {
+        return fail("unverified/recipe SwiftUI contracts fabricated resolver addresses");
+    }
+
     std::cout << "swiftui bootstrap contracts: ok\n";
     return 0;
 }

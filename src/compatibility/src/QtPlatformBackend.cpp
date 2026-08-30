@@ -62,9 +62,13 @@ QtVersion decodeMachODylibVersion(uint32_t packed) noexcept {
 
 std::string qtQpaFamily(QtVersion version) {
     if (version.major != 6) return {};
-    // Keep this list explicit. QPA is private ABI and must never silently map a
-    // new Qt minor release to the closest facade.
+    // Qt 6.5 LTS onward uses the QPA contracts exercised by the shared Mosaic
+    // implementation. Keep every minor explicit: QPA is private ABI and a new
+    // Qt release must never silently inherit the nearest facade.
     switch (version.minor) {
+        case 5:
+        case 6:
+        case 7:
         case 8:
         case 9:
         case 10:

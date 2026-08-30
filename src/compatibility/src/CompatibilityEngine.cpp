@@ -1,11 +1,13 @@
 /*
  * Mosaic — portable compatibility intelligence engine.
  * Copyright (C) 2026 Mosaic contributors.
+ * License: GNU Affero General Public License v3.0
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Module: incremental analysis cache, support-pack layering and evidence-driven
- * suggestion orchestration shared by every frontend.
+ * Module: incremental analysis cache, semantic contract state, support-pack
+ * layering and evidence-driven suggestion orchestration shared by frontends.
  * Changelog:
+ * - 2026-08-30: coordinate trust-gated semantic contracts alongside runtime evidence.
  * - 2026-08-30: initial engine-first implementation.
  */
 #include <mosaic/compatibility/CompatibilityEngine.h>
@@ -144,6 +146,7 @@ core::Status CompatibilityEngine::initialize() {
     stats_.packsLoaded = packResult.loaded;
     stats_.packsRejected = packResult.rejected;
     stats_.knowledgeEntries = knowledge_.entries().size();
+    stats_.semanticContracts = semanticRegistry_.size();
     return core::Status::ok();
 }
 
@@ -161,6 +164,7 @@ core::Status CompatibilityEngine::reloadSupportPacks() {
     stats_.cacheEntries = 0;
     stats_.packsLoaded = packResult.loaded;
     stats_.packsRejected = packResult.rejected;
+    stats_.semanticContracts = semanticRegistry_.size();
     return core::Status::ok();
 }
 
@@ -219,6 +223,7 @@ core::Status CompatibilityEngine::analyze(const std::string& bundlePath,
         std::lock_guard lock(mutex_);
         mergeSuggestions(suggestions, knowledge_.suggestions(registry_));
         stats_.knowledgeEntries = knowledge_.entries().size();
+        stats_.semanticContracts = semanticRegistry_.size();
         stats_.cacheEntries = cache_.size();
     }
 
@@ -265,17 +270,37 @@ void CompatibilityEngine::clearCache() {
     stats_.cacheEntries = 0;
 }
 
+bool CompatibilityEngine::installSemanticContract(SemanticContract contract,
+                                                  std::string* error) {
+    std::lock_guard lock(mutex_);
+    const bool installed = semanticRegistry_.install(std::move(contract), error);
+    stats_.semanticContracts = semanticRegistry_.size();
+    return installed;
+}
+
+void CompatibilityEngine::clearSemanticContracts() {
+    std::lock_guard lock(mutex_);
+    semanticRegistry_.clear();
+    stats_.semanticContracts = 0;
+}
+
 CompatibilityEngineStats CompatibilityEngine::stats() const {
     std::lock_guard lock(mutex_);
     auto result = stats_;
     result.cacheEntries = cache_.size();
     result.knowledgeEntries = knowledge_.entries().size();
+    result.semanticContracts = semanticRegistry_.size();
     return result;
 }
 
 ShimRegistry CompatibilityEngine::registrySnapshot() const {
     std::lock_guard lock(mutex_);
     return registry_;
+}
+
+SemanticContractRegistry CompatibilityEngine::semanticRegistrySnapshot() const {
+    std::lock_guard lock(mutex_);
+    return semanticRegistry_;
 }
 
 std::vector<CompatibilityKnowledgeEntry> CompatibilityEngine::knowledgeSnapshot() const {

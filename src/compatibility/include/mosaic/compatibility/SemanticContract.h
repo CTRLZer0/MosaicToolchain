@@ -6,6 +6,7 @@
  * Module: declares executable compatibility contracts separately from ABI
  * discovery so a known calling convention is never mistaken for semantics.
  * Changelog:
+ * - 2026-08-30 — expose deterministic snapshots for runtime provider reuse.
  * - 2026-08-30 — extend the shared registry to Swift runtime/SwiftUI targets.
  * - 2026-08-30 — initial trust-gated semantic contract registry.
  */
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace mosaic::compatibility {
 
@@ -105,6 +107,12 @@ public:
     bool install(SemanticContract contract, std::string* error = nullptr);
     const SemanticContract* find(const SemanticContractKey& key) const noexcept;
     bool executable(const SemanticContractKey& key) const noexcept;
+
+    /// Cold-path immutable copy in stable key order. Runtime providers use this
+    /// rather than reaching into the registry's storage or inventing their own
+    /// contract database.
+    std::vector<SemanticContract> snapshot() const;
+
     void clear() noexcept;
     size_t size() const noexcept { return contracts_.size(); }
 

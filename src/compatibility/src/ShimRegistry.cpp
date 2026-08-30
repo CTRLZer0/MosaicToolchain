@@ -6,6 +6,11 @@
  * Module: default SDK/category mappings used by dependency inspection and
  * guest install-name routing.
  * Changelog:
+ * - 2026-08-30: fail closed WebGPU install-name routing until the verified facade is enabled.
+ * - 2026-08-30: register the generated WebGPU facade identity for packaging-gated routing.
+ * - 2026-08-30: route common Vulkan loader identities through the MoltenVK-backed shim.
+ * - 2026-08-29: split the compiled baseline from the runtime overlay view for tooling reuse.
+ * - 2026-08-29: layer validated .mosaicpack overrides from MOSAIC_SUPPORT_PACK_DIR.
  * - 2026-08-29: classify Network, SystemConfiguration and DNS-SD as native network providers.
  * - 2026-08-28: avoid provider install-name copies on successful routing lookups.
  * - 2026-08-28: index components for allocation-free O(1)-average hot-path lookup.
@@ -13,6 +18,9 @@
  * - 2026-08-27: initial category-aware registry.
  */
 #include <mosaic/compatibility/ShimRegistry.h>
+#include <mosaic/compatibility/SupportPack.h>
+
+#include <cstdlib>
 
 namespace mosaic::compatibility {
 
@@ -36,9 +44,16 @@ std::string_view componentFromInstallName(std::string_view installName) {
     return component;
 }
 
+bool environmentFlagEnabled(const char* name) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || value[0] == '\0') return false;
+    const std::string_view flag(value);
+    return flag == "1" || flag == "true" || flag == "yes" || flag == "on";
+}
+
 }  // namespace
 
-ShimRegistry ShimRegistry::makeDefault() {
+ShimRegistry ShimRegistry::makeBuiltIn() {
     ShimRegistry registry;
     const auto add = [&registry](std::string category, std::string component,
                                  std::string runtimeInstallName,
@@ -123,6 +138,14 @@ ShimRegistry ShimRegistry::makeDefault() {
     add("graphics", "OpenGL", "@rpath/M8.framework/M8",
         ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
         "Legacy OpenGL surface routed through Mosaic's graphics compatibility backend.");
+    for (const auto component : {"Vulkan", "libvulkan", "libvulkan.1"}) {
+        add("graphics", component, "@rpath/MVK.framework/MVK",
+            ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
+            "Vulkan loader ABI routed to an optional MoltenVK-to-Metal backend; unsupported entry points remain explicit.");
+    }
+    add("graphics", "WebGPU", "@rpath/MWG.framework/MWG",
+        ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
+        "Standard WebGPU C ABI routed through the generated MWG facade to an optional Dawn-to-Metal provider; mobile packaging gates this route on a verified generated export set.");
 
     // Desktop frameworks that currently exist primarily to keep the loader and
     // application bootstrap moving. These must remain visibly classified as
@@ -161,6 +184,20 @@ ShimRegistry ShimRegistry::makeDefault() {
     return registry;
 }
 
+ShimRegistry ShimRegistry::makeDefault() {
+    ShimRegistry registry = makeBuiltIn();
+
+    // The mobile launcher and host tools already consume makeDefault(). This
+    // hook therefore layers support updates into the existing registry without
+    // app-specific routing branches or a second shim subsystem. The launcher
+    // owns installation/source policy and exposes only its validated directory.
+    if (const char* directory = std::getenv("MOSAIC_SUPPORT_PACK_DIR");
+        directory != nullptr && directory[0] != '\0') {
+        SupportPack::applyDirectory(directory, registry);
+    }
+    return registry;
+}
+
 void ShimRegistry::registerShim(ShimDescriptor descriptor) {
     if (const auto found = componentIndex_.find(descriptor.component);
         found != componentIndex_.end()) {
@@ -186,7 +223,12 @@ const ShimDescriptor* ShimRegistry::resolveInstallName(std::string_view installN
 }
 
 ResolvedInstallName ShimRegistry::replacementForInstallName(std::string_view installName) const {
-    const auto* descriptor = resolveInstallName(installName);
+    const auto component = componentFromInstallName(installName);
+    if (component == "WebGPU" && !environmentFlagEnabled("MOSAIC_WEBGPU_FACADE_READY")) {
+        return {};
+    }
+
+    const auto* descriptor = resolve(component);
     if (descriptor == nullptr ||
         descriptor->implementation == ShimImplementation::NativeForwarded ||
         descriptor->runtimeInstallName.empty()) {

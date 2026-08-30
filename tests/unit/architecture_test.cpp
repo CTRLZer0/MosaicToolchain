@@ -5,6 +5,7 @@
  *
  * Module: contracts for profiles, shim resolution, providers and concurrency.
  * Changelog:
+ * - 2026-08-30: enforce fail-closed WebGPU routing until the generated facade is enabled.
  * - 2026-08-28: enforce AOT-only product execution planning.
  * - 2026-08-28: cover native augmentation, shim maturity and install-name routing.
  * - 2026-08-27: cover categorized shims and bounded worker execution.
@@ -14,6 +15,7 @@
 #include <iostream>
 #include <memory>
 #include <atomic>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -161,6 +163,17 @@ int main() {
     require(!registryPolicy.replacementForInstallName(
                 "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore").has_value(),
             "pure native forwarding remains a generic loader canonicalization concern");
+
+    unsetenv("MOSAIC_WEBGPU_FACADE_READY");
+    require(!registryPolicy.replacementForInstallName(
+                "/System/Library/Frameworks/WebGPU.framework/WebGPU").has_value(),
+            "WebGPU routing fails closed while the generated facade is unavailable");
+    setenv("MOSAIC_WEBGPU_FACADE_READY", "1", 1);
+    const auto webGPUReplacement = registryPolicy.replacementForInstallName(
+        "/System/Library/Frameworks/WebGPU.framework/WebGPU");
+    require(webGPUReplacement.has_value() && *webGPUReplacement == "@rpath/MWG.framework/MWG",
+            "verified WebGPU facade enables deterministic MWG routing");
+    unsetenv("MOSAIC_WEBGPU_FACADE_READY");
 
     std::atomic<size_t> completedJobs = 0;
     core::WorkGroup workers(3);

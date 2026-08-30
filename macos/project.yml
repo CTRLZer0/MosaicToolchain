@@ -1,0 +1,38 @@
+name: MosaicCompatibilityStudio
+options:
+  bundleIdPrefix: dev.mosaic
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    CLANG_CXX_LANGUAGE_STANDARD: c++20
+    CODE_SIGN_STYLE: Automatic
+targets:
+  CompatibilityStudio:
+    type: application
+    platform: macOS
+    sources:
+      - path: CompatibilityStudio
+      - path: ../apple/MosaicShared
+      - path: ../src/compatibility/src/AtomicFile.cpp
+      - path: ../src/compatibility/src/TextValidation.cpp
+      - path: ../src/compatibility/src/SupportPack.cpp
+      - path: ../src/compatibility/src/SupportProject.cpp
+      - path: ../src/compatibility/src/SupportProjectJson.cpp
+      - path: ../src/compatibility/src/CompatibilityLearning.cpp
+      - path: ../src/compatibility/src/ShimRegistry.cpp
+    settings:
+      base:
+        PRODUCT_NAME: "Mosaic Compatibility Studio"
+        PRODUCT_BUNDLE_IDENTIFIER: dev.mosaic.CompatibilityStudio
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/../src/compatibility/include"
+        SWIFT_OBJC_BRIDGING_HEADER: CompatibilityStudio/CompatibilityStudio-Bridging-Header.h
+    info:
+      path: CompatibilityStudio/Info.plist
+      properties:
+        CFBundleDisplayName: Mosaic Compatibility Studio
+        CFBundleName: Mosaic Compatibility Studio
+        LSApplicationCategoryType: public.app-category.developer-tools
+        NSHighResolutionCapable: true

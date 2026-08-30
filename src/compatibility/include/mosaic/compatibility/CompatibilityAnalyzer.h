@@ -5,12 +5,14 @@
  *
  * Module: frontend-independent bundle, dependency and preparation analysis.
  * Changelog:
+ * - 2026-08-30: allow portable engine callers to inject a registry snapshot.
  * - 2026-08-27: expose categorized SDK dependency data in reports.
  */
 #pragma once
 
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <mosaic/compatibility/CompatibilityProfile.h>
@@ -44,6 +46,9 @@ class CompatibilityAnalyzer {
 public:
     explicit CompatibilityAnalyzer(const CompatibilityDatabase* database = nullptr)
         : database_(database) {}
+
+    CompatibilityAnalyzer(const CompatibilityDatabase* database, ShimRegistry registry)
+        : database_(database), dependencyInspector_(std::move(registry)) {}
 
     core::Status analyze(const std::string& bundlePath, CompatibilityReport& out) const;
 

@@ -6,6 +6,7 @@
  * Module: default SDK/category mappings used by dependency inspection and
  * guest install-name routing.
  * Changelog:
+ * - 2026-08-30: fail closed WebGPU install-name routing until the verified facade is enabled.
  * - 2026-08-30: register the generated WebGPU facade identity for packaging-gated routing.
  * - 2026-08-30: route common Vulkan loader identities through the MoltenVK-backed shim.
  * - 2026-08-29: split the compiled baseline from the runtime overlay view for tooling reuse.
@@ -41,6 +42,13 @@ std::string_view componentFromInstallName(std::string_view installName) {
         component.remove_suffix(kDylibSuffix.size());
     }
     return component;
+}
+
+bool environmentFlagEnabled(const char* name) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || value[0] == '\0') return false;
+    const std::string_view flag(value);
+    return flag == "1" || flag == "true" || flag == "yes" || flag == "on";
 }
 
 }  // namespace
@@ -215,7 +223,12 @@ const ShimDescriptor* ShimRegistry::resolveInstallName(std::string_view installN
 }
 
 ResolvedInstallName ShimRegistry::replacementForInstallName(std::string_view installName) const {
-    const auto* descriptor = resolveInstallName(installName);
+    const auto component = componentFromInstallName(installName);
+    if (component == "WebGPU" && !environmentFlagEnabled("MOSAIC_WEBGPU_FACADE_READY")) {
+        return {};
+    }
+
+    const auto* descriptor = resolve(component);
     if (descriptor == nullptr ||
         descriptor->implementation == ShimImplementation::NativeForwarded ||
         descriptor->runtimeInstallName.empty()) {

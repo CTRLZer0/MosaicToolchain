@@ -87,7 +87,7 @@ final class StudioStore: ObservableObject {
         do {
             let projectData = try SupportProjectCodec.encode(project)
             var bridgeError: NSError?
-            guard MosaicCompileSupportProjectData(projectData as NSData, destination as NSURL, &bridgeError) else {
+            guard MosaicCompileSupportProjectData(projectData, destination, &bridgeError) else {
                 throw bridgeError ?? CocoaError(.fileWriteUnknown)
             }
             lastBuildURL = destination
@@ -113,7 +113,7 @@ final class StudioStore: ObservableObject {
         do {
             let logData = try Data(contentsOf: url, options: .mappedIfSafe)
             var bridgeError: NSError?
-            guard let suggestionData = MosaicCompatibilitySuggestionsForLogData(logData as NSData, &bridgeError) else {
+            guard let suggestionData = MosaicCompatibilitySuggestionsForLogData(logData, &bridgeError) else {
                 throw bridgeError ?? CocoaError(.fileReadCorruptFile)
             }
             compatibilitySuggestions = try JSONDecoder().decode(
@@ -195,7 +195,7 @@ final class StudioStore: ObservableObject {
 
     private func canonicalProjectData(_ data: Data) throws -> Data {
         var bridgeError: NSError?
-        guard let canonical = MosaicCanonicalSupportProjectJSON(data as NSData, &bridgeError) else {
+        guard let canonical = MosaicCanonicalSupportProjectJSON(data, &bridgeError) else {
             throw bridgeError ?? CocoaError(.fileReadCorruptFile)
         }
         return canonical as Data

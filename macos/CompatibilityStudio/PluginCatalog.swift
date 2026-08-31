@@ -21,12 +21,12 @@ final class PluginCatalog: ObservableObject {
     @Published private(set) var pythonExecutable: String?
     @Published private(set) var lastError: String?
 
-    static let maximumPlugins = 256
-    static let maximumManifestBytes = 256 * 1024
-    static let maximumPackageFiles = 4096
-    static let maximumPackageBytes: UInt64 = 512 * 1024 * 1024
+    nonisolated static let maximumPlugins = 256
+    nonisolated static let maximumManifestBytes = 256 * 1024
+    nonisolated static let maximumPackageFiles = 4096
+    nonisolated static let maximumPackageBytes: UInt64 = 512 * 1024 * 1024
 
-    private static let approvedPluginsKey = "MosaicApprovedPluginFingerprintsV1"
+    private nonisolated static let approvedPluginsKey = "MosaicApprovedPluginFingerprintsV1"
 
     init() {
         refresh()
@@ -64,7 +64,7 @@ final class PluginCatalog: ObservableObject {
         plugins[index].isEnabled = enabled
     }
 
-    static var pluginsDirectory: URL {
+    nonisolated static var pluginsDirectory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Mosaic", isDirectory: true)
             .appendingPathComponent("CompatibilityStudio", isDirectory: true)

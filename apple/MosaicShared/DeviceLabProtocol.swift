@@ -241,7 +241,12 @@ public enum DeviceLabWireCodec {
             }
             let frameLength = headerBytes + Int(payloadLength)
             guard buffer.count >= frameLength else { break }
-            let payload = Data(buffer[headerBytes..<frameLength])
+            // Data can retain a non-zero startIndex after removeFirst(). Use
+            // indices relative to the current buffer instead of assuming that
+            // its first byte is always addressed by zero.
+            let payloadStart = buffer.index(buffer.startIndex, offsetBy: headerBytes)
+            let payloadEnd = buffer.index(payloadStart, offsetBy: Int(payloadLength))
+            let payload = Data(buffer[payloadStart..<payloadEnd])
             frames.append(DeviceLabFrame(type: type, flags: flags,
                                          requestID: requestID, payload: payload))
             buffer.removeFirst(frameLength)

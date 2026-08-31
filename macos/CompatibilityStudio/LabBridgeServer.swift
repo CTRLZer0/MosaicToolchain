@@ -31,7 +31,7 @@ final class LabBridgeServer: ObservableObject {
     @Published private(set) var connectedClients = 0
     @Published private(set) var lastError: String?
 
-    static let maximumRequestBytes = 1024 * 1024
+    nonisolated static let maximumRequestBytes = 1024 * 1024
     static let maximumConnections = 8
     static let maximumMethodBytes = 128
     static let maximumTokenBytes = 128

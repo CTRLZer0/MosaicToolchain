@@ -456,7 +456,9 @@ private struct ShimEditorView: View {
                 .padding(8)
                 .background(.bar)
             }
-            .frame(minWidth: 220, idealWidth: 280)
+            // Keep the collection column compact so the inspector remains the
+            // primary surface when the window is resized.
+            .frame(minWidth: 220, idealWidth: 280, maxWidth: 340)
 
             Group {
                 if let shim = store.selectedShimBinding {
@@ -469,8 +471,9 @@ private struct ShimEditorView: View {
                     )
                 }
             }
-            .frame(minWidth: 460)
+            .frame(minWidth: 520, idealWidth: 680, maxWidth: .infinity)
         }
+        .frame(minWidth: 760)
         .navigationTitle("Shim Overrides")
     }
 }
@@ -486,7 +489,7 @@ private struct ShimInspector: View {
                     subtitle: "Runtime mapping applied on top of Mosaic's built-in legacy shim registry."
                 )
                 MosaicCard {
-                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 13) {
+                    VStack(alignment: .leading, spacing: 13) {
                         row("SDK") { TextField("SDK", text: $shim.sdk) }
                         row("Category") { TextField("Category", text: $shim.category) }
                         row("Component") { TextField("Component", text: $shim.component) }
@@ -511,6 +514,7 @@ private struct ShimInspector: View {
                             .labelsHidden()
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 MosaicCard {
                     VStack(alignment: .leading, spacing: 8) {
@@ -523,19 +527,22 @@ private struct ShimInspector: View {
                 }
             }
             .padding(28)
+            .frame(maxWidth: 760, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
     }
 
     @ViewBuilder
     private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        GridRow {
+        HStack(alignment: .center, spacing: 16) {
             Text(title)
                 .foregroundStyle(.secondary)
                 .frame(width: 120, alignment: .trailing)
             content()
                 .textFieldStyle(.roundedBorder)
-                .frame(minWidth: 320)
+                .frame(minWidth: 0, idealWidth: 320, maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

@@ -47,12 +47,6 @@ final class LaboratoryStore: ObservableObject {
         browser.start()
     }
 
-    deinit {
-        browser.stop()
-        activeSession?.close()
-        bridge.stop()
-    }
-
     func connect(to peer: DeviceLabPeer) {
         activeSession?.close()
         activeSession = nil

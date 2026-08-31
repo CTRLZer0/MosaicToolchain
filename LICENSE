@@ -1,13 +1,39 @@
-Mosaic is free software: you can redistribute it and/or modify it under the
-terms of the GNU Affero General Public License as published by the Free
-Software Foundation, version 3, without any later version.
+Mosaic Licensing Notice
+
+Community License
+-----------------
+Mosaic-owned source code in a Community distribution is licensed under the
+GNU Affero General Public License as published by the Free Software Foundation,
+version 3, without any later version.
 
 SPDX-License-Identifier: AGPL-3.0-only
 
-The complete license text is available at:
+The complete AGPLv3 license text is available at:
 https://www.gnu.org/licenses/agpl-3.0.txt
 
-Copyright (C) 2026 Mosaic contributors.
+Separate Licenses
+-----------------
+A copyright holder or other authorized Licensor may also offer Mosaic-owned
+code for which it controls the necessary rights under a separate commercial,
+enterprise, evaluation, or Private Preview license.
 
-This notice applies to Mosaic-owned source files. Third-party components keep
-their original licenses and provenance under `third_party/licenses/`.
+Receiving a commercial or Private Preview license does not revoke rights
+already validly received under the Community License. Likewise, this file by
+itself does not grant commercial or Private Preview rights; those rights require
+an applicable agreement or authorization from an authorized Licensor.
+
+See:
+- LICENSE-COMMERCIAL.md
+- LICENSE-PRIVATE-PREVIEW.md
+- docs/DUAL_LICENSING.md
+
+Third-Party Software
+--------------------
+Third-party components and adapted excerpts retain their original copyright,
+license, attribution, patent, NOTICE, and provenance requirements. They are not
+relicensed merely by inclusion in Mosaic and are outside any proprietary grant
+unless their own license independently permits the relevant use.
+
+See THIRD_PARTY_NOTICES.md, docs/LICENSING.md, and third_party/licenses/.
+
+Copyright (C) 2026 Mosaic contributors and applicable copyright holders.

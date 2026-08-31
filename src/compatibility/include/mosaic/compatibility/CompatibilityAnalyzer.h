@@ -5,6 +5,7 @@
  *
  * Module: frontend-independent bundle, dependency and preparation analysis.
  * Changelog:
+ * - 2026-08-30: surface Swift/SwiftUI requirements through the shared report.
  * - 2026-08-30: allow portable engine callers to inject a registry snapshot.
  * - 2026-08-27: expose categorized SDK dependency data in reports.
  */
@@ -17,6 +18,7 @@
 
 #include <mosaic/compatibility/CompatibilityProfile.h>
 #include <mosaic/compatibility/DependencyInspector.h>
+#include <mosaic/compatibility/SwiftRuntimeInspector.h>
 #include <mosaic/core/Status.h>
 #include <mosaic/loader/MachOLoader.h>
 #include <mosaic/process/ApplicationBundle.h>
@@ -33,6 +35,7 @@ struct CompatibilityReport {
     std::vector<std::string> findings;
     std::vector<std::string> dependencies;
     std::vector<DependencyRecord> dependencyRecords;
+    SwiftRuntimeProfile swiftRuntime;
     bool hasEntryPoint = false;
     bool hasCodeSignature = false;
 
@@ -57,6 +60,7 @@ private:
     process::ApplicationBundle bundleInspector_;
     loader::MachOLoader loader_;
     DependencyInspector dependencyInspector_;
+    SwiftRuntimeInspector swiftRuntimeInspector_;
 };
 
 }  // namespace mosaic::compatibility

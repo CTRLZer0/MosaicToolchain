@@ -214,7 +214,7 @@ int main() {
                 plan.requiresPreparation && !plan.usesJIT,
             "product planner selects AOT and reports required preparation");
 
-    plan = planner.plan(compatibility::CompatibilityState::Compatible,
+    plan = planner.plan(compatibility::CompatibilityState::Ready,
                         compatibility::ExecutionPreference::DebugJIT, snapshots);
     require(plan.provider == exec::ProviderKind::AOT && plan.requiresPreparation &&
                 !plan.usesJIT,
@@ -225,7 +225,7 @@ int main() {
         exec::ProviderKind::Interpreter, "Interpreter", true, true));
     noAOTRegistry.registerProvider(std::make_shared<TestProvider>(
         exec::ProviderKind::DebugJIT, "Debug JIT", true, true));
-    plan = planner.plan(compatibility::CompatibilityState::Compatible,
+    plan = planner.plan(compatibility::CompatibilityState::Ready,
                         compatibility::ExecutionPreference::Auto,
                         noAOTRegistry.snapshots());
     require(!plan.isReady() && plan.provider == exec::ProviderKind::Unknown,

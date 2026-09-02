@@ -13,6 +13,7 @@
 #include <mosaic/compatibility/SemanticRecipe.h>
 #include <mosaic/compatibility/SwiftRuntimeInspector.h>
 #include <mosaic/compatibility/SwiftUISymbolRouter.h>
+#include <mosaic/loader/MachOLoader.h>
 
 #include <array>
 #include <iostream>
@@ -130,14 +131,14 @@ int main() {
         return fail("verified update silently downgraded a built-in contract");
     }
 
-    loader::ImageInfo swiftImage;
+    mosaic::loader::ImageInfo swiftImage;
     swiftImage.dependencies = {
         "/usr/lib/swift/libswiftCore.dylib",
         "/usr/lib/swift/libswift_Concurrency.dylib",
         "/System/Library/Frameworks/SwiftUI.framework/SwiftUI",
         "/System/Library/Frameworks/AppKit.framework/AppKit",
     };
-    loader::SegmentInfo swiftSegment;
+    mosaic::loader::SegmentInfo swiftSegment;
     swiftSegment.sections.push_back({"__swift5_types", "__TEXT", 0, 0, 0, 0, 0});
     swiftImage.segments.push_back(std::move(swiftSegment));
     const auto swiftProfile = SwiftRuntimeInspector{}.inspect(swiftImage);

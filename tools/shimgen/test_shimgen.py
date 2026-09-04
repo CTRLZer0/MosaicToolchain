@@ -135,13 +135,13 @@ class ShimgenTests(unittest.TestCase):
                 "MOSAIC_GL_STUB(AlsoNotAClassOrData)\n",
                 encoding="utf-8",
             )
-            classes, data = shimgen.existing_symbols([existing])
+            classes, data, functions = shimgen.existing_symbols([existing])
 
         self.assertIn("CWWiFiClient", classes)
         self.assertIn("NSVisualEffectView", classes)
         self.assertIn("kDADiskDescriptionVolumePathKey", data)
-        self.assertNotIn("NotAClassOrData", classes | data)
-        self.assertNotIn("AlsoNotAClassOrData", classes | data)
+        self.assertIn("NotAClassOrData", functions)
+        self.assertIn("AlsoNotAClassOrData", functions)
 
     def test_existing_shim_declarations_are_not_repeated(self) -> None:
         report = {

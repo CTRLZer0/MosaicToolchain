@@ -71,6 +71,40 @@ exports:
             self.assertEqual(exports["SwiftUI"], {"_OwnView", "_ViewProtocol"})
             self.assertNotIn("_OtherView", exports["SwiftUI"])
 
+    def test_lazy_tapi_resolver_reads_only_requested_reexport_closure(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            frameworks = root / "System/Library/Frameworks"
+            swiftui = frameworks / "SwiftUI.framework/SwiftUI.tbd"
+            swiftcore = frameworks / "SwiftUICore.framework/SwiftUICore.tbd"
+            broken = frameworks / "Unrelated.framework/Unrelated.tbd"
+            for path in (swiftui, swiftcore, broken):
+                path.parent.mkdir(parents=True)
+            swiftui.write_text("""--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/SwiftUI.framework/SwiftUI'
+reexported-libraries:
+  - targets: [ arm64-ios ]
+    libraries: [ '/System/Library/Frameworks/SwiftUICore.framework/SwiftUICore' ]
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _OwnView ]
+""")
+            swiftcore.write_text("""--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/SwiftUICore.framework/SwiftUICore'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _ViewProtocol ]
+""")
+            broken.write_text('{"tapi_tbd_version": 5}')
+
+            exports = audit.sdk_tapi_exports(root, providers={"SwiftUI"})
+            self.assertEqual(exports["SwiftUI"], {"_OwnView", "_ViewProtocol"})
+            self.assertNotIn("Unrelated", exports)
+
     def test_tapi_previous_directive_exposes_migrated_logical_symbol(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

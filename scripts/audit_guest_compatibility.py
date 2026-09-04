@@ -261,12 +261,12 @@ def load_registry(path: pathlib.Path | None) -> dict[str, dict[str, object]]:
     return result
 
 
-def shim_exports(
+def scan_shim_images(
     root: pathlib.Path | None,
-    native_exports: dict[str, set[str]] | None = None,
-) -> dict[str, set[str]]:
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Scan Mosaic Mach-O exports/re-exports once for later native expansion."""
     if root is None or not root.exists():
-        return {}
+        return {}, {}
     collected: dict[str, set[str]] = collections.defaultdict(set)
     reexports: dict[str, set[str]] = collections.defaultdict(set)
     for path in root.rglob("*"):
@@ -280,19 +280,30 @@ def shim_exports(
         for name in names:
             collected[name].update(own_exports)
             reexports[name].update(linked)
+    return dict(collected), dict(reexports)
 
+
+def shim_exports(
+    root: pathlib.Path | None,
+    native_exports: dict[str, set[str]] | None = None,
+    scan: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None,
+) -> dict[str, set[str]]:
+    collected, reexports = scan if scan is not None else scan_shim_images(root)
+    collected = {name: set(symbols) for name, symbols in collected.items()}
+    reexports = {name: set(dependencies) for name, dependencies in reexports.items()}
     changed = True
     while changed:
         changed = False
         for provider, dependencies in reexports.items():
-            before = len(collected[provider])
+            provider_symbols = collected.setdefault(provider, set())
+            before = len(provider_symbols)
             for dependency in dependencies:
-                collected[provider].update(collected.get(dependency, set()))
+                provider_symbols.update(collected.get(dependency, set()))
                 if native_exports is not None:
-                    collected[provider].update(native_exports.get(dependency, set()))
-                    collected[provider].update(native_exports.get(dependency.removesuffix(".dylib"), set()))
-            changed = changed or len(collected[provider]) != before
-    return dict(collected)
+                    provider_symbols.update(native_exports.get(dependency, set()))
+                    provider_symbols.update(native_exports.get(dependency.removesuffix(".dylib"), set()))
+            changed = changed or len(provider_symbols) != before
+    return collected
 
 
 def guest_exports(binaries: Iterable[pathlib.Path]) -> set[str]:
@@ -338,16 +349,184 @@ def sdk_swift_exports(sdk_root: pathlib.Path) -> dict[str, set[str]]:
     return collected
 
 
+
+def _tapi_values(block: str, key: str) -> list[str]:
+    match = re.search(r"(?:^|\n)\s*(?:-\s*)?" + re.escape(key) + r":\s*\[(.*?)\]",
+                      block, re.DOTALL)
+    if not match:
+        return []
+    return [item.strip().strip("'\"") for item in match[1].split(",") if item.strip()]
+
+
+def _parse_tapi_stub(stub: pathlib.Path, target: str) -> dict[str, tuple[set[str], set[str]]]:
+    """Parse one TAPI v4 file into per-install-name exports and re-exports."""
+    contents = stub.read_text(encoding="utf-8", errors="replace")
+    parsed: dict[str, tuple[set[str], set[str]]] = {}
+    for document in re.split(r"^---[^\n]*\n", contents, flags=re.MULTILINE):
+        if not document.strip():
+            continue
+        if not re.search(r"^tbd-version:\s*4\s*$", document, re.MULTILINE):
+            raise ValueError(f"unsupported dylib TAPI format (expected v4): {stub}")
+        install = re.search(r"^install-name:\s*([^\n]+)", document, re.MULTILINE)
+        if not install:
+            raise ValueError(f"dylib TAPI document has no install-name: {stub}")
+        install_name = install[1].strip().strip("'\"")
+        symbols: set[str] = set()
+        links: set[str] = set()
+        for section in ("exports", "reexports", "reexported-libraries"):
+            match = re.search(r"^" + section + r":\s*\n(.*?)(?=^\S|\Z)",
+                              document, re.MULTILINE | re.DOTALL)
+            if not match:
+                continue
+            for entry in re.split(r"(?=^  - targets:)", match[1], flags=re.MULTILINE):
+                if target not in _tapi_values(entry, "targets"):
+                    continue
+                links.update(_tapi_values(entry, "libraries"))
+                for key in ("symbols", "weak-symbols", "thread-local-symbols"):
+                    for symbol in _tapi_values(entry, key):
+                        symbols.add(symbol)
+                        if symbol.startswith("$ld$previous$"):
+                            fields = symbol.split("$", 8)
+                            if len(fields) == 9 and fields[8].endswith("$"):
+                                logical = fields[8][:-1]
+                                if logical.startswith("_"):
+                                    symbols.add(logical)
+                for class_name in _tapi_values(entry, "objc-classes"):
+                    symbols.update({f"_OBJC_CLASS_$_{class_name}",
+                                    f"_OBJC_METACLASS_$_{class_name}"})
+                symbols.update(f"_OBJC_EHTYPE_$_{value}" for value in _tapi_values(entry, "objc-eh-types"))
+                symbols.update(f"_OBJC_IVAR_$_{value}" for value in _tapi_values(entry, "objc-ivars"))
+        parsed[install_name] = (symbols, links)
+    return parsed
+
+
+def _tapi_stub_index(sdk_root: pathlib.Path, include_frameworks: bool) -> dict[str, list[pathlib.Path]]:
+    """Index TAPI filenames without reading their contents."""
+    roots = [sdk_root / "usr/lib"]
+    if include_frameworks:
+        roots.append(sdk_root / "System/Library")
+    index: dict[str, list[pathlib.Path]] = collections.defaultdict(list)
+    for root in roots:
+        if not root.exists():
+            continue
+        for stub in root.rglob("*.tbd"):
+            index[stub.stem].append(stub)
+    return index
+
+
+def _tapi_stub_for_install_name(sdk_root: pathlib.Path, install_name: str) -> pathlib.Path | None:
+    relative = pathlib.PurePosixPath(install_name.lstrip("/"))
+    path = sdk_root.joinpath(*relative.parts)
+    if path.suffix == ".dylib":
+        candidate = path.with_suffix(".tbd")
+    else:
+        candidate = pathlib.Path(str(path) + ".tbd")
+    return candidate if candidate.exists() else None
+
+
+def _sdk_tapi_exports_lazy(
+    sdk_root: pathlib.Path,
+    providers: Iterable[str],
+    *,
+    include_frameworks: bool,
+    target: str,
+) -> dict[str, set[str]]:
+    """Resolve only requested providers and the TAPI re-export closure they reach."""
+    requested = {str(provider) for provider in providers if str(provider)}
+    if not requested:
+        return {}
+    index = _tapi_stub_index(sdk_root, include_frameworks)
+    own: dict[str, set[str]] = collections.defaultdict(set)
+    links: dict[str, set[str]] = collections.defaultdict(set)
+    provider_installs: dict[str, set[str]] = collections.defaultdict(set)
+    parsed_stubs: set[pathlib.Path] = set()
+
+    def register_stub(stub: pathlib.Path) -> None:
+        if stub in parsed_stubs:
+            return
+        parsed_stubs.add(stub)
+        for install_name, (symbols, dependencies) in _parse_tapi_stub(stub, target).items():
+            own[install_name].update(symbols)
+            links[install_name].update(dependencies)
+            provider = runtime_provider_name(install_name)
+            provider_installs[provider].add(install_name)
+            provider_installs[provider.removesuffix(".dylib")].add(install_name)
+
+    def register_provider(provider: str) -> None:
+        normalized = provider.removesuffix(".dylib")
+        candidates = list(index.get(normalized, []))
+        if provider != normalized:
+            candidates.extend(index.get(provider, []))
+        for stub in candidates:
+            register_stub(stub)
+
+    for provider in sorted(requested):
+        register_provider(provider)
+
+    roots: set[str] = set()
+    for provider in requested:
+        roots.update(provider_installs.get(provider, set()))
+        roots.update(provider_installs.get(provider.removesuffix(".dylib"), set()))
+
+    reachable: set[str] = set()
+    pending = list(roots)
+    while pending:
+        install_name = pending.pop()
+        if install_name in reachable:
+            continue
+        reachable.add(install_name)
+        for dependency in links.get(install_name, set()):
+            if dependency not in own:
+                exact = _tapi_stub_for_install_name(sdk_root, dependency)
+                if exact is not None:
+                    register_stub(exact)
+                if dependency not in own:
+                    register_provider(runtime_provider_name(dependency))
+            if dependency in own and dependency not in reachable:
+                pending.append(dependency)
+
+    memo: dict[str, set[str]] = {}
+    def resolved(install_name: str, stack: set[str]) -> set[str]:
+        if install_name in memo:
+            return memo[install_name]
+        if install_name in stack:
+            return set(own.get(install_name, set()))
+        symbols = set(own.get(install_name, set()))
+        next_stack = set(stack)
+        next_stack.add(install_name)
+        for dependency in links.get(install_name, set()):
+            if dependency in own:
+                symbols.update(resolved(dependency, next_stack))
+        memo[install_name] = symbols
+        return symbols
+
+    result: dict[str, set[str]] = collections.defaultdict(set)
+    for install_name in reachable:
+        symbols = resolved(install_name, set())
+        provider = runtime_provider_name(install_name)
+        result[provider].update(symbols)
+        result[provider.removesuffix(".dylib")].update(symbols)
+    return dict(result)
+
+
 def sdk_tapi_exports(
     sdk_root: pathlib.Path, *, include_frameworks: bool = True, target: str = "arm64-ios",
+    providers: Iterable[str] | None = None,
 ) -> dict[str, set[str]]:
-    """Read arm64 iOS TAPI v4 exports and their explicit re-export graph.
+    """Read TAPI v4 exports and their explicit re-export graph.
+
+    When ``providers`` is supplied, only those providers and their reachable
+    TAPI re-export closure are parsed. This is the normal audit fast path.
 
     libSystem.B.tbd embeds its component dylibs as separate YAML documents;
     looking only at its own nm output loses libc, unwind, dispatch, etc.
     Conversely, unioning the whole file would include unrelated documents,
     undefined symbols and other architectures. Keep each install-name separate.
     """
+    if providers is not None:
+        return _sdk_tapi_exports_lazy(
+            sdk_root, providers, include_frameworks=include_frameworks, target=target)
+
     own: dict[str, set[str]] = collections.defaultdict(set)
     links: dict[str, set[str]] = collections.defaultdict(set)
 
@@ -778,8 +957,6 @@ def audit(
         except (OSError, RuntimeError, ValueError) as error:
             scan_errors.append({"binary": relative_path(binary, guest),
                                 "stage": "exports", "error": str(error)})
-    native_exports = sdk_tapi_exports(sdk_root)
-    exports = shim_exports(shim_root, native_exports)
     registry = load_registry(registry_path)
     if registry_path is not None and not registry:
         raise ValueError("the supplied runtime registry is empty")
@@ -806,6 +983,34 @@ def audit(
             })
             record["weak"] = bool(record["weak"]) and bool(imported["weak"])
             record["binaries"].append(relative_path(binary, guest if guest.is_dir() else binary.parent))
+
+    shim_scan = scan_shim_images(shim_root)
+    native_provider_requests: set[str] = set()
+    for dependencies in shim_scan[1].values():
+        for dependency in dependencies:
+            native_provider_requests.add(
+                NATIVE_PROVIDER_ALIASES.get(dependency, dependency))
+    for record in imports.values():
+        symbol = str(record["symbol"])
+        provider = str(record["provider"])
+        if symbol in guest_export_symbols:
+            continue
+        if provider in SYSTEM_PROVIDERS or (provider.startswith("lib") and not provider.startswith("libswift")):
+            continue
+        native_provider_requests.add(NATIVE_PROVIDER_ALIASES.get(provider, provider))
+        descriptor = registry.get(provider)
+        if descriptor is None:
+            continue
+        implementation = re.sub(r"[^a-z]", "", str(descriptor.get("implementation", "")).lower())
+        runtime_name = str(descriptor.get("runtimeProvider", "")) or runtime_provider_name(
+            str(descriptor.get("runtimeInstallName", "")))
+        component = str(descriptor.get("component", ""))
+        if implementation == "nativeaugmented" and provider == runtime_name and component:
+            native_provider_requests.add(NATIVE_PROVIDER_ALIASES.get(component, component))
+
+    native_exports = sdk_tapi_exports(
+        sdk_root, providers=native_provider_requests)
+    exports = shim_exports(shim_root, native_exports, scan=shim_scan)
 
     records: list[dict[str, object]] = []
     for record in sorted(imports.values(), key=lambda item: (str(item["provider"]), str(item["symbol"]))):
@@ -861,6 +1066,8 @@ def audit(
         "scanErrors": scan_errors,
         "binaries": [relative_path(path, guest if guest.is_dir() else path.parent) for path in binaries],
         "guestExportCount": len(guest_export_symbols),
+        "nativeSdkProvidersRequested": len(native_provider_requests),
+        "nativeSdkProvidersResolved": len(native_exports),
         "abiDiscovery": abi_summary,
         "summary": dict(sorted(counts.items())),
         "requiredMissing": len([record for record in missing if record["status"] == "required-missing"]),

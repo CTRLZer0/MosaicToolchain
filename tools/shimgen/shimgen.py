@@ -142,10 +142,11 @@ def objc_class_name(symbol: str) -> str | None:
     return None
 
 
-def existing_symbols(paths: Iterable[Path]) -> tuple[set[str], set[str]]:
-    """Find class/data declarations already supplied by hand-written shims."""
+def existing_symbols(paths: Iterable[Path]) -> tuple[set[str], set[str], set[str]]:
+    """Find class, data and function exports already supplied by hand-written shims."""
     classes: set[str] = set()
     data: set[str] = set()
+    functions: set[str] = set()
     class_re = re.compile(r"@(?:interface|implementation)\s+([A-Za-z_][A-Za-z0-9_]*)")
     macro_re = re.compile(
         r"\b(?P<macro>MOSAIC_[A-Z0-9_]*STUB[A-Z0-9_]*)\s*\(\s*"
@@ -157,6 +158,11 @@ def existing_symbols(paths: Iterable[Path]) -> tuple[set[str], set[str]]:
         r")\s+(?:const\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=",
         re.MULTILINE,
     )
+    function_re = re.compile(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*(?:__attribute__\s*\(\([^{}]*\)\)\s*)*\{",
+        re.MULTILINE,
+    )
+    asm_label_re = re.compile(r'__asm__\s*\(\s*"([^"\s]+)"\s*\)')
     for path in paths:
         candidates = [path] if path.is_file() else [
             candidate
@@ -175,12 +181,16 @@ def existing_symbols(paths: Iterable[Path]) -> tuple[set[str], set[str]]:
                 if "CONSTANT" in macro or macro.endswith("_CONST"):
                     data.add(name)
                 elif "FUNCTION" in macro or macro.startswith("MOSAIC_GL_"):
-                    # Function stubs do not satisfy class/data generation.
-                    continue
+                    functions.add(name)
                 elif "CLASS" in macro or "APPKIT" in macro or macro.endswith("_STUB"):
                     classes.add(name)
             data.update(match.group(1) for match in data_re.finditer(contents))
-    return classes, data
+            functions.update(match.group(1) for match in function_re.finditer(contents))
+            for match in asm_label_re.finditer(contents):
+                identifier = source_identifier(match.group(1))
+                if identifier is not None:
+                    functions.add(identifier)
+    return classes, data, functions
 
 
 def generated_class_names(
@@ -211,6 +221,71 @@ def generated_data_names(
     return sorted(names)
 
 
+SAFE_FUNCTION_RETURN_ABIS = {"void", "integer", "pointer", "floating"}
+
+
+def generated_function_records(
+    records: Iterable[dict[str, object]], excluded: set[str] | None = None
+) -> list[dict[str, object]]:
+    excluded = excluded or set()
+    by_symbol: dict[str, dict[str, object]] = {}
+    for record in records:
+        if str(record.get("kind")) != "function-or-unknown":
+            continue
+        abi = record.get("abi")
+        if not isinstance(abi, dict) or abi.get("declarationKind") != "function":
+            continue
+        if str(abi.get("returnABI", "")) not in SAFE_FUNCTION_RETURN_ABIS:
+            continue
+        symbol = str(record.get("symbol", ""))
+        identifier = source_identifier(symbol)
+        if identifier is None or identifier in excluded:
+            continue
+        by_symbol.setdefault(symbol, record)
+    return [by_symbol[symbol] for symbol in sorted(by_symbol)]
+
+
+def function_stub_lines(shim: str, records: Iterable[dict[str, object]]) -> list[str]:
+    lines: list[str] = []
+    safe_shim = SHIM_RE.sub("_", shim)
+    for index, record in enumerate(records):
+        symbol = str(record.get("symbol", ""))
+        identifier = source_identifier(symbol) or "symbol"
+        abi = record.get("abi")
+        assert isinstance(abi, dict)
+        return_abi = str(abi.get("returnABI", ""))
+        local_identifier = re.sub(r"[^A-Za-z0-9_]", "_", identifier).strip("_") or "symbol"
+        local_name = f"mosaic_generated_{safe_shim}_{index}_{local_identifier}"
+        if return_abi == "void":
+            return_type, body = "void", "{}"
+        elif return_abi in {"integer", "pointer"}:
+            return_type, body = "uintptr_t", "{ return (uintptr_t)0; }"
+        elif return_abi == "floating":
+            return_type, body = "double", "{ return 0.0; }"
+        else:
+            continue
+        original_type = str(abi.get("type", "unknown"))
+        lines.append(f"/* ABI-verified zero fallback for {symbol}: {original_type}. */")
+        lines.append(
+            f'{return_type} {local_name}(void) __asm__("{symbol}") '
+            f'__attribute__((used, visibility("default")));'
+        )
+        lines.append(f"{return_type} {local_name}(void) {body}")
+    return lines
+
+
+def record_requires_review(record: dict[str, object], existing_functions: set[str]) -> bool:
+    kind = str(record.get("kind", "function-or-unknown"))
+    if kind in {"objc-class", "objc-metaclass", "data-or-constant"}:
+        return False
+    identifier = source_identifier(str(record.get("symbol", "")))
+    if identifier is not None and identifier in existing_functions:
+        return False
+    if generated_function_records([record], existing_functions):
+        return False
+    return True
+
+
 def data_declaration(name: str) -> str:
     """Return a loader-safe declaration matching common Apple constant ABIs.
 
@@ -232,11 +307,15 @@ def source_for(
     records: list[dict[str, object]],
     existing_classes: set[str] | None = None,
     existing_data: set[str] | None = None,
+    existing_functions: set[str] | None = None,
 ) -> str:
     classes = generated_class_names(records, existing_classes)
     data = generated_data_names(records, existing_data)
+    functions = generated_function_records(records, existing_functions)
     lines = [HEADER]
     lines.extend(["#import <Foundation/Foundation.h>"])
+    if functions:
+        lines.append("#include <stdint.h>")
     if any(name.startswith(("kAX", "kCF", "kMD", "kOD", "kSec", "kTIS")) for name in data):
         lines.append("#import <CoreFoundation/CoreFoundation.h>")
     lines.extend([
@@ -261,7 +340,11 @@ def source_for(
                 f"{data_declaration(name)} = NULL;"
             )
         lines.append("")
-    if not classes and not data:
+    if functions:
+        lines.append("/* ABI-verified zero-return function fallbacks. */")
+        lines.extend(function_stub_lines(shim, functions))
+        lines.append("")
+    if not classes and not data and not functions:
         lines.append("/* No ABI-safe generated symbols for this shim. */")
     lines.append(f"/* Provider shim: {shim} */")
     return "\n".join(lines) + "\n"
@@ -288,9 +371,9 @@ def review_manifest(records: list[dict[str, object]]) -> str:
         HEADER.rstrip(),
         "# Symbols requiring a typed implementation",
         "",
-        "This file is generated. It deliberately excludes guessed function stubs.",
-        "A missing function must be implemented with its SDK prototype or routed",
-        "to a native iOS equivalent before it is exported by a compatibility shim.",
+        "This file is generated. ABI-verified zero-return fallbacks are emitted automatically.",
+        "Only functions with unknown/aggregate return ABI or otherwise unsafe signatures remain",
+        "for a typed implementation or routing to a native iOS equivalent.",
         "",
     ]
     if not grouped:
@@ -316,7 +399,7 @@ def generate(
     existing_sources: Iterable[Path] = (),
 ) -> tuple[int, int, int]:
     records = missing_records(report)
-    existing_classes, existing_data = existing_symbols(existing_sources)
+    existing_classes, existing_data, existing_functions = existing_symbols(existing_sources)
     grouped: dict[str, list[dict[str, object]]] = collections.defaultdict(list)
     for record in records:
         provider = runtime_provider(record)
@@ -334,14 +417,16 @@ def generate(
     shims.update(grouped)
     for shim in sorted(shims):
         shim_records = grouped.get(shim, [])
-        source = source_for(shim, shim_records, existing_classes, existing_data)
+        source = source_for(
+            shim, shim_records, existing_classes, existing_data, existing_functions)
         source_path = out_dir / source_name(shim)
         source_path.write_text(source, encoding="utf-8")
+        function_fallbacks = generated_function_records(shim_records, existing_functions)
         safe_count = len(generated_class_names(shim_records, existing_classes))
         safe_count += len(generated_data_names(shim_records, existing_data))
+        safe_count += len(function_fallbacks)
         typed_count = sum(
-            1 for record in shim_records
-            if str(record.get("kind")) not in {"objc-class", "objc-metaclass", "data-or-constant"}
+            1 for record in shim_records if record_requires_review(record, existing_functions)
         )
         generated += safe_count
         if shim_records:
@@ -349,12 +434,13 @@ def generate(
                 "runtimeProvider": shim,
                 "source": source_path.name,
                 "safeExportCount": safe_count,
+                "abiFunctionFallbackCount": len(function_fallbacks),
                 "typedPendingCount": typed_count,
             })
 
-    review = [record for record in records if str(record.get("kind")) not in {
-        "objc-class", "objc-metaclass", "data-or-constant",
-    }]
+    review = [
+        record for record in records if record_requires_review(record, existing_functions)
+    ]
     (out_dir / "UNRESOLVED.md").write_text(review_manifest(review), encoding="utf-8")
     (out_dir / "providers.json").write_text(
         json.dumps(provider_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -371,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"mosaic-shimgen: {error}", file=sys.stderr)
         return 2
     print(f"missing symbols considered: {total}")
-    print(f"ABI-safe class/data exports generated: {generated}")
+    print(f"ABI-safe class/data/function exports generated: {generated}")
     print(f"typed implementations queued for review: {review}")
     return 0
 

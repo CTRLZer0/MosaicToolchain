@@ -123,6 +123,21 @@ bool parseObjCSignature(std::string_view line, std::string& component, std::stri
     return !component.empty() && !selector.empty();
 }
 
+std::string firstLogicalLine(std::string_view value) {
+    const size_t end = value.find_first_of("\r\n");
+    if (end != std::string_view::npos) value = value.substr(0, end);
+    return trimCopy(value);
+}
+
+std::string canonicalDependencySubject(std::string_view value) {
+    // Runtime bridges may deliver several dyld lines in one output chunk.  The
+    // dependency identity is only the first logical line after the marker; the
+    // following Referenced-from/Reason/backtrace lines are evidence detail, not
+    // part of the install-name.  Keeping this canonical also migrates knowledge
+    // persisted by older builds when it is loaded below.
+    return firstLogicalLine(value);
+}
+
 std::string tailAfter(std::string_view line, size_t marker, size_t markerLength) {
     if (marker == std::string_view::npos || marker + markerLength > line.size()) return {};
     return trimCopy(line.substr(marker + markerLength));
@@ -306,8 +321,9 @@ bool CompatibilityKnowledgeBase::ingestLogLine(std::string_view originalLine) {
                                           std::string_view("missing dependency:")}) {
         const size_t position = findInsensitive(originalLine, marker);
         if (position != std::string_view::npos) {
-            std::string subject = tailAfter(originalLine, position, marker.size());
-            if (subject.empty()) subject = trimCopy(originalLine);
+            std::string subject = canonicalDependencySubject(
+                originalLine.substr(position + marker.size()));
+            if (subject.empty()) subject = firstLogicalLine(originalLine);
             const std::string component = componentFromInstallName(subject);
             observe({RuntimeObservationKind::MissingDependency, component.empty() ? "unknown" : component,
                      std::move(subject), trimCopy(originalLine), 1});
@@ -449,13 +465,23 @@ bool CompatibilityKnowledgeBase::load(const std::filesystem::path& path) {
             return false;
         }
 
-        const std::string key = makeKey(kind, fields[2].empty() ? "unknown" : fields[2], fields[3]);
+        std::string component = std::move(fields[2]);
+        std::string subject = std::move(fields[3]);
+        std::string detail = std::move(fields[4]);
+        if (kind == RuntimeObservationKind::MissingDependency) {
+            subject = canonicalDependencySubject(subject);
+            const std::string canonicalComponent = componentFromInstallName(subject);
+            if (!canonicalComponent.empty()) component = canonicalComponent;
+        }
+        if (component.empty()) component = "unknown";
+
+        const std::string key = makeKey(kind, component, subject);
         if (loaded.entries_.size() >= kCompatibilityKnowledgeMaxEntries &&
             loaded.index_.find(key) == loaded.index_.end()) {
             return false;
         }
-        loaded.observe({kind, std::move(fields[2]), std::move(fields[3]),
-                        std::move(fields[4]), hits});
+        loaded.observe({kind, std::move(component), std::move(subject),
+                        std::move(detail), hits});
     }
     if (!stream.eof()) return false;
     *this = std::move(loaded);

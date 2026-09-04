@@ -9,6 +9,7 @@
 #include <mosaic/compatibility/CompatibilityLearning.h>
 
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 
 using namespace mosaic::compatibility;
@@ -35,8 +36,11 @@ int main() {
             "[MosaicSemantic] execution fault -[NSBar setValue:] reason=verified contract could not execute")) {
         return fail("semantic execution fault was not recognized");
     }
-    if (!knowledge.ingestLogLine(
-            "dyld: Library not loaded: /System/Library/Frameworks/Quartz.framework/Quartz")) {
+    const std::string dependencyChunk =
+        "Error loading required libraries: Library not loaded: @rpath/XcodeKit.framework/Versions/A/XcodeKit\n"
+        "  Referenced from: /Guest.app/Contents/Frameworks/libIDEApplicationLoader.dylib\n"
+        "  Reason: tried: /usr/lib/swift/XcodeKit.framework/Versions/A/XcodeKit";
+    if (!knowledge.ingestLogLine(dependencyChunk)) {
         return fail("dependency evidence was not recognized");
     }
     if (knowledge.entries().size() != 4 || knowledge.totalEvidence() != 5) {
@@ -51,6 +55,7 @@ int main() {
     bool sawSelector = false;
     bool sawSemanticMissing = false;
     bool sawSemanticFault = false;
+    bool sawCanonicalDependency = false;
     for (const auto& suggestion : suggestions) {
         if (suggestion.kind == CompatibilitySuggestionKind::SelectorSurface &&
             suggestion.subject == "getValues:forParameter:" && suggestion.evidenceCount == 2) {
@@ -64,9 +69,14 @@ int main() {
             suggestion.component == "NSBar" && suggestion.subject == "setValue:") {
             sawSemanticFault = true;
         }
+        if (suggestion.kind == CompatibilitySuggestionKind::DependencyProvider &&
+            suggestion.component == "XcodeKit" &&
+            suggestion.subject == "@rpath/XcodeKit.framework/Versions/A/XcodeKit") {
+            sawCanonicalDependency = true;
+        }
     }
-    if (!sawSelector || !sawSemanticMissing || !sawSemanticFault) {
-        return fail("semantic and selector suggestions were not classified independently");
+    if (!sawSelector || !sawSemanticMissing || !sawSemanticFault || !sawCanonicalDependency) {
+        return fail("semantic, selector, and dependency suggestions were not classified independently");
     }
 
     const auto path = std::filesystem::temp_directory_path() /
@@ -80,6 +90,25 @@ int main() {
         return fail("knowledge persistence round-trip failed");
     }
     std::filesystem::remove(path, error);
+
+    const auto legacyPath = std::filesystem::temp_directory_path() /
+                            "mosaic-compatibility-learning-legacy.mosaicknowledge";
+    std::filesystem::remove(legacyPath, error);
+    {
+        std::ofstream legacy(legacyPath, std::ios::binary | std::ios::trunc);
+        legacy << "MOSAIC-KNOWLEDGE\t1\n"
+               << "missing-dependency\t3\tXcodeKit\t"
+                  "@rpath/XcodeKit.framework/Versions/A/XcodeKit\\n  Referenced from: /old/cache/IDEKit"
+                  "\tlegacy detail\n";
+    }
+    CompatibilityKnowledgeBase migrated;
+    if (!migrated.load(legacyPath) || migrated.entries().size() != 1 ||
+        migrated.totalEvidence() != 3 ||
+        migrated.entries().front().component != "XcodeKit" ||
+        migrated.entries().front().subject != "@rpath/XcodeKit.framework/Versions/A/XcodeKit") {
+        return fail("legacy multiline dependency knowledge was not canonicalized on load");
+    }
+    std::filesystem::remove(legacyPath, error);
 
     std::cout << "compatibility learning contracts: ok\n";
     return 0;

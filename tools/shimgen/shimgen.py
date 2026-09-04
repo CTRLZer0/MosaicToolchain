@@ -35,9 +35,13 @@ OBJC_CLASS_PREFIX = "_OBJC_CLASS_$_"
 OBJC_METACLASS_PREFIX = "_OBJC_METACLASS_$_"
 IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SHIM_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+# Providers with permanent generated-source slots in ios/MosaicAOT/project.yml.
+# They must exist even when the current guest has no safe exports for them, so
+# Xcode projects never need provider-specific source-list edits or missing-file
+# workarounds. Runtime-only aliases are added dynamically from the audit.
 KNOWN_SHIMS = (
-    "CFN", "MC", "MH", "MHIT", "MI", "MosaicAppKitCompat", "MQ", "MS",
-    "MT", "MV", "MW", "MZ",
+    "CFN", "M2", "MC", "MH", "MHIT", "MI", "MosaicAppKitCompat", "MQ",
+    "MS", "MSUI", "MSys", "MT", "MV", "MVK", "MW", "MWG", "MZ",
 )
 
 
@@ -143,10 +147,13 @@ def existing_symbols(paths: Iterable[Path]) -> tuple[set[str], set[str]]:
     classes: set[str] = set()
     data: set[str] = set()
     class_re = re.compile(r"@(?:interface|implementation)\s+([A-Za-z_][A-Za-z0-9_]*)")
-    macro_re = re.compile(r"MOSAIC_[A-Z_]*STUB\(([A-Za-z_][A-Za-z0-9_]*)\)")
+    macro_re = re.compile(
+        r"\b(?P<macro>MOSAIC_[A-Z0-9_]*STUB[A-Z0-9_]*)\s*\(\s*"
+        r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\)"
+    )
     data_re = re.compile(
-        r"^\s*(?:NSString\s*\*|CFStringRef|void\s*\*|"
-        r"(?:const\s+)?(?:double|float|CGFloat|NSInteger|NSUInteger|CGPoint|CGSize|CGRect)"
+        r"^\s*(?:const\s+)?(?:NSString\s*\*|CFStringRef|void\s*\*|"
+        r"double|float|CGFloat|NSInteger|NSUInteger|CGPoint|CGSize|CGRect"
         r")\s+(?:const\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=",
         re.MULTILINE,
     )
@@ -162,7 +169,16 @@ def existing_symbols(paths: Iterable[Path]) -> tuple[set[str], set[str]]:
             except OSError:
                 continue
             classes.update(match.group(1) for match in class_re.finditer(contents))
-            classes.update(match.group(1) for match in macro_re.finditer(contents))
+            for match in macro_re.finditer(contents):
+                macro = match.group("macro")
+                name = match.group("name")
+                if "CONSTANT" in macro or macro.endswith("_CONST"):
+                    data.add(name)
+                elif "FUNCTION" in macro or macro.startswith("MOSAIC_GL_"):
+                    # Function stubs do not satisfy class/data generation.
+                    continue
+                elif "CLASS" in macro or "APPKIT" in macro or macro.endswith("_STUB"):
+                    classes.add(name)
             data.update(match.group(1) for match in data_re.finditer(contents))
     return classes, data
 
@@ -196,7 +212,16 @@ def generated_data_names(
 
 
 def data_declaration(name: str) -> str:
-    """Return a declaration compatible with the common Apple data ABIs."""
+    """Return a loader-safe declaration matching common Apple constant ABIs.
+
+    Objective-C Foundation constants are declared as NSString * const even
+    when API_UNAVAILABLE on iOS. Matching that declaration matters when the
+    generated source includes Foundation headers; the pointer representation
+    remains ABI-compatible for macOS-only NSString constants not declared by
+    the host SDK.
+    """
+    if name.startswith("NS"):
+        return f"NSString* const {name}"
     if name.startswith(("kAX", "kCF", "kMD", "kOD", "kSec", "kTIS")):
         return f"CFStringRef const {name}"
     return f"const void* const {name}"
@@ -246,13 +271,18 @@ def source_name(shim: str) -> str:
     return f"{SHIM_RE.sub('_', shim)}.generated.m"
 
 
+def runtime_provider(record: dict[str, object]) -> str:
+    """Return the Dependency Engine provider identity, with legacy fallback."""
+    return str(record.get("runtimeProvider") or record.get("shim") or "")
+
+
 def review_manifest(records: list[dict[str, object]]) -> str:
     grouped: dict[tuple[str, str], list[dict[str, object]]] = collections.defaultdict(list)
     for record in records:
         kind = str(record.get("kind", "function-or-unknown"))
         if kind in {"objc-class", "objc-metaclass", "data-or-constant"}:
             continue
-        grouped[(str(record.get("shim") or "unclassified"), kind)].append(record)
+        grouped[(runtime_provider(record) or "unclassified", kind)].append(record)
 
     lines = [
         HEADER.rstrip(),
@@ -289,25 +319,46 @@ def generate(
     existing_classes, existing_data = existing_symbols(existing_sources)
     grouped: dict[str, list[dict[str, object]]] = collections.defaultdict(list)
     for record in records:
-        shim = record.get("shim")
-        if shim:
-            grouped[str(shim)].append(record)
+        provider = runtime_provider(record)
+        if provider:
+            grouped[provider].append(record)
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    # A previous guest must never leak generated exports into the next build.
+    for stale in out_dir.glob("*.generated.m"):
+        stale.unlink()
+
     generated = 0
+    provider_manifest: list[dict[str, object]] = []
     shims = set(KNOWN_SHIMS)
     shims.update(grouped)
     for shim in sorted(shims):
         shim_records = grouped.get(shim, [])
         source = source_for(shim, shim_records, existing_classes, existing_data)
-        (out_dir / source_name(shim)).write_text(source, encoding="utf-8")
-        generated += len(generated_class_names(shim_records, existing_classes))
-        generated += len(generated_data_names(shim_records, existing_data))
+        source_path = out_dir / source_name(shim)
+        source_path.write_text(source, encoding="utf-8")
+        safe_count = len(generated_class_names(shim_records, existing_classes))
+        safe_count += len(generated_data_names(shim_records, existing_data))
+        typed_count = sum(
+            1 for record in shim_records
+            if str(record.get("kind")) not in {"objc-class", "objc-metaclass", "data-or-constant"}
+        )
+        generated += safe_count
+        if shim_records:
+            provider_manifest.append({
+                "runtimeProvider": shim,
+                "source": source_path.name,
+                "safeExportCount": safe_count,
+                "typedPendingCount": typed_count,
+            })
 
     review = [record for record in records if str(record.get("kind")) not in {
         "objc-class", "objc-metaclass", "data-or-constant",
     }]
     (out_dir / "UNRESOLVED.md").write_text(review_manifest(review), encoding="utf-8")
+    (out_dir / "providers.json").write_text(
+        json.dumps(provider_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
     return len(records), generated, len(review)
 
 

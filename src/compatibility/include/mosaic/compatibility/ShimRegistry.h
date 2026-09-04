@@ -102,6 +102,11 @@ public:
 
     void registerShim(ShimDescriptor descriptor);
     const ShimDescriptor* resolve(std::string_view component) const;
+
+    /// Resolves either an SDK component (CoreServices) or the runtime provider
+    /// identity used after guest rewriting (MJ). This keeps dependency tooling
+    /// independent from hard-coded provider tables.
+    const ShimDescriptor* resolveProvider(std::string_view provider) const;
     const ShimDescriptor* resolveInstallName(std::string_view installName) const;
 
     /// Returns a non-owning provider install-name view when Mosaic must redirect
@@ -112,9 +117,16 @@ public:
     const std::vector<ShimDescriptor>& descriptors() const { return descriptors_; }
 
 private:
+    void rebuildProviderIndex();
+
     std::vector<ShimDescriptor> descriptors_;
     std::unordered_map<std::string, size_t, ShimStringHash, std::equal_to<>> componentIndex_;
+    std::unordered_map<std::string, size_t, ShimStringHash, std::equal_to<>> providerIndex_;
 };
+
+/// Returns the canonical provider identity encoded by a runtime install name.
+/// Examples: @rpath/MJ.framework/MJ -> MJ, /usr/lib/libSystem.B.dylib -> libSystem.B.
+std::string_view shimRuntimeProviderName(std::string_view installName) noexcept;
 
 const char* shimImplementationName(ShimImplementation implementation);
 const char* shimMaturityName(ShimMaturity maturity);

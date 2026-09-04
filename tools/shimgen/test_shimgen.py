@@ -25,6 +25,10 @@ class ShimgenTests(unittest.TestCase):
             shimgen.data_declaration("kTISPropertyLocalizedName"),
             "CFStringRef const kTISPropertyLocalizedName",
         )
+        self.assertEqual(
+            shimgen.data_declaration("NSMetadataQueryLocalComputerScope"),
+            "NSString* const NSMetadataQueryLocalComputerScope",
+        )
 
     def test_generation_keeps_functions_out_of_source(self) -> None:
         report = {
@@ -67,9 +71,49 @@ class ShimgenTests(unittest.TestCase):
 
         self.assertEqual((total, generated, review), (3, 2, 1))
         self.assertIn("@interface NSBox : NSObject", source)
-        self.assertIn("const void* const NSAccessibilityHandleRole", source)
+        self.assertIn("NSString* const NSAccessibilityHandleRole", source)
         self.assertNotIn("NSAccessibilityPostNotification(void)", source)
         self.assertIn("_NSAccessibilityPostNotification", manifest)
+
+    def test_runtime_provider_takes_precedence_over_legacy_shim_field(self) -> None:
+        report = {
+            "imports": [
+                {
+                    "symbol": "__kLSOpenOptionArgumentsKey",
+                    "provider": "CoreServices",
+                    "runtimeProvider": "MJ",
+                    "shim": "WRONG",
+                    "kind": "data-or-constant",
+                    "status": "required-missing",
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            shimgen.generate(report, output)
+            provider_source = (output / "MJ.generated.m").read_text(encoding="utf-8")
+            providers = (output / "providers.json").read_text(encoding="utf-8")
+
+        self.assertIn("_kLSOpenOptionArgumentsKey", provider_source)
+        self.assertIn('"runtimeProvider": "MJ"', providers)
+        self.assertNotIn('"runtimeProvider": "WRONG"', providers)
+
+    def test_generation_removes_stale_guest_provider_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            stale = output / "OldGuestProvider.generated.m"
+            stale.write_text("stale", encoding="utf-8")
+            shimgen.generate({"imports": []}, output)
+            self.assertFalse(stale.exists())
+
+    def test_fixed_provider_slots_exist_even_when_guest_needs_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            shimgen.generate({"imports": []}, output)
+            for provider in ("MSys", "MSUI", "M2", "MVK", "MWG"):
+                source = output / f"{provider}.generated.m"
+                self.assertTrue(source.exists(), provider)
+                self.assertIn("No ABI-safe generated symbols", source.read_text(encoding="utf-8"))
 
     def test_legacy_api_diff_is_accepted(self) -> None:
         report = {
@@ -79,6 +123,25 @@ class ShimgenTests(unittest.TestCase):
         records = shimgen.missing_records(report)
         self.assertEqual(records[0]["symbol"], "_kExample")
         self.assertEqual(records[0]["kind"], "function-or-unknown")
+
+    def test_existing_symbol_macros_are_classified_by_export_kind(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            existing = Path(temporary) / "Existing.m"
+            existing.write_text(
+                "MOSAIC_STUB_CLASS(CWWiFiClient)\n"
+                "MOSAIC_APPKIT_VIEW_STUB(NSVisualEffectView)\n"
+                "MOSAIC_STUB_CONSTANT(kDADiskDescriptionVolumePathKey)\n"
+                "MOSAIC_STUB_FUNCTION(NotAClassOrData)\n"
+                "MOSAIC_GL_STUB(AlsoNotAClassOrData)\n",
+                encoding="utf-8",
+            )
+            classes, data = shimgen.existing_symbols([existing])
+
+        self.assertIn("CWWiFiClient", classes)
+        self.assertIn("NSVisualEffectView", classes)
+        self.assertIn("kDADiskDescriptionVolumePathKey", data)
+        self.assertNotIn("NotAClassOrData", classes | data)
+        self.assertNotIn("AlsoNotAClassOrData", classes | data)
 
     def test_existing_shim_declarations_are_not_repeated(self) -> None:
         report = {
@@ -95,22 +158,31 @@ class ShimgenTests(unittest.TestCase):
                     "shim": "MosaicAppKitCompat",
                     "status": "required-missing",
                 },
+                {
+                    "symbol": "_kSecOIDX509V1SubjectName",
+                    "kind": "data-or-constant",
+                    "runtimeProvider": "MU",
+                    "status": "required-missing",
+                },
             ]
         }
         with tempfile.TemporaryDirectory() as temporary:
             existing = Path(temporary) / "Existing.m"
             existing.write_text(
                 "MOSAIC_APPKIT_STUB(NSBox)\n"
-                "void* const NSAccessibilityHandleRole = 0;\n",
+                "void* const NSAccessibilityHandleRole = 0;\n"
+                "const CFStringRef kSecOIDX509V1SubjectName = CFSTR(\"1.2.3\");\n",
                 encoding="utf-8",
             )
             output = Path(temporary) / "generated"
             total, generated, review = shimgen.generate(report, output, [existing])
             source = (output / "MosaicAppKitCompat.generated.m").read_text(encoding="utf-8")
 
-        self.assertEqual((total, generated, review), (2, 0, 0))
+        self.assertEqual((total, generated, review), (3, 0, 0))
         self.assertNotIn("@interface NSBox", source)
         self.assertNotIn("NSAccessibilityHandleRole", source)
+        mu_source = output / "MU.generated.m"
+        self.assertTrue(not mu_source.exists() or "kSecOIDX509V1SubjectName" not in mu_source.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

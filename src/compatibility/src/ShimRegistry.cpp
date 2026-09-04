@@ -27,7 +27,7 @@ namespace mosaic::compatibility {
 
 namespace {
 
-std::string_view componentFromInstallName(std::string_view installName) {
+std::string_view providerFromInstallName(std::string_view installName) {
     const auto framework = installName.find(".framework/");
     if (framework != std::string_view::npos) {
         const auto slash = installName.rfind('/', framework);
@@ -53,6 +53,10 @@ bool environmentFlagEnabled(const char* name) {
 }
 
 }  // namespace
+
+std::string_view shimRuntimeProviderName(std::string_view installName) noexcept {
+    return providerFromInstallName(installName);
+}
 
 ShimRegistry ShimRegistry::makeBuiltIn() {
     ShimRegistry registry;
@@ -80,6 +84,33 @@ ShimRegistry ShimRegistry::makeBuiltIn() {
             ShimMaturity::Implemented,
             "Forwarded to Apple's native iOS networking service provider.");
     }
+    add("extensions", "PlugInKit", "PlugInKit",
+        ShimImplementation::NativeForwarded, ShimMaturity::Implemented,
+        "Forwards the versioned macOS private-framework identity to iOS PlugInKit.");
+    add("network", "NetworkStatistics", "NetworkStatistics",
+        ShimImplementation::NativeForwarded, ShimMaturity::Implemented,
+        "Forwards macOS NStat consumers to the native iOS NetworkStatistics provider.");
+    add("diagnostics", "kperf", "kperf",
+        ShimImplementation::NativeForwarded, ShimMaturity::Implemented,
+        "Forwards macOS kernel-performance consumers to the native iOS kperf provider when present.");
+    add("diagnostics", "ktrace", "ktrace",
+        ShimImplementation::NativeForwarded, ShimMaturity::Implemented,
+        "Forwards macOS ktrace file/timestamp consumers to the native iOS ktrace provider when present.");
+    add("archive", "StreamingZip", "StreamingZip",
+        ShimImplementation::NativeForwarded, ShimMaturity::Implemented,
+        "Forwards macOS streaming-archive consumers to the native iOS StreamingZip provider.");
+    add("diagnostics", "LoggingSupport", "LoggingSupport",
+        ShimImplementation::NativeForwarded, ShimMaturity::Implemented,
+        "Forwards macOS unified-logging consumers to the native iOS LoggingSupport provider.");
+    add("diagnostics", "CrashReporterSupport", "CrashReporterSupport",
+        ShimImplementation::NativeForwarded, ShimMaturity::Implemented,
+        "Forwards crash-report path sanitization to the native iOS CrashReporterSupport provider.");
+    add("foundation", "DataDetectorsCore", "DataDetectorsCore",
+        ShimImplementation::NativeForwarded, ShimMaturity::Implemented,
+        "Forwards URL/range data detection to the native iOS DataDetectorsCore provider.");
+    add("feedback", "Feedback", "Feedback",
+        ShimImplementation::NativeForwarded, ShimMaturity::Implemented,
+        "Forwards Feedback form/draft UI to the native iOS Feedback provider when present.");
 
     // Native augmentation is the preferred shim shape: re-export the iOS
     // framework and add only the typed macOS symbols that are genuinely absent.
@@ -98,6 +129,9 @@ ShimRegistry ShimRegistry::makeBuiltIn() {
     add("ui", "SwiftUI", "@rpath/MSUI.framework/MSUI",
         ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
         "Re-exports native iOS SwiftUI and provides a stable image for verified macOS-only Swift symbol bridges.");
+    add("swift-runtime", "libswiftCore", "@rpath/MSR.framework/MSR",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports Apple iOS libswiftCore and supplies only verified macOS-only stdlib entrypoints through a compact load-command-safe provider identity.");
     add("security", "Security", "@rpath/MU.framework/MU",
         ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
         "Re-exports Security and provides selected desktop authorization/keychain APIs.");
@@ -113,6 +147,18 @@ ShimRegistry ShimRegistry::makeBuiltIn() {
     add("authentication", "AuthenticationServices", "@rpath/NU.framework/NU",
         ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
         "Re-exports AuthenticationServices and adds missing macOS exports.");
+    add("authentication", "AuthKit", "AuthKit",
+        ShimImplementation::NativeForwarded, ShimMaturity::Implemented,
+        "Forwards Apple-account management to the native iOS AuthKit provider.");
+    add("lifecycle", "login", "@rpath/MLOGIN.framework/MLOGIN",
+        ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
+        "Maps macOS loginwindow screen-saver policy to a successful no-op on iOS, where that desktop surface does not exist.");
+    add("loader", "SoftLinking", "@rpath/MSL.framework/MSL",
+        ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
+        "Implements descriptor-based soft dlopen against native iOS framework paths and reports malloc-owned loader errors.");
+    add("device-services", "RemoteServiceDiscovery", "@rpath/MRS.framework/MRS",
+        ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
+        "Provides a typed empty remote-device discovery backend when no host discovery controller is available.");
     add("authentication", "SafariServices", "@rpath/NV.framework/NV",
         ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
         "Re-exports SafariServices and adds missing macOS exports.");
@@ -139,6 +185,9 @@ ShimRegistry ShimRegistry::makeBuiltIn() {
     add("appkit", "AppKit", "@rpath/MosaicAppKitCompat.framework/MosaicAppKitCompat",
         ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
         "AppKit surface translated through Mosaic and native UIKit presentation.");
+    add("appkit", "libswiftAppKit", "@rpath/MC.framework/MC",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Routes the macOS Swift AppKit overlay to Mosaic's typed AppKit bridge.");
     add("graphics", "OpenGL", "@rpath/M8.framework/M8",
         ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
         "Legacy OpenGL surface routed through Mosaic's graphics compatibility backend.");
@@ -165,6 +214,26 @@ ShimRegistry ShimRegistry::makeBuiltIn() {
     fallback("Carbon", "@rpath/M2.framework/M2");
     fallback("CoreWLAN", "@rpath/M3.framework/M3", "network");
     fallback("DiskArbitration", "@rpath/M4.framework/M4", "storage");
+    fallback("DiskManagement", "@rpath/MDM.framework/MDM", "storage");
+    fallback("FeatureFlags", "@rpath/MFF.framework/MFF", "system");
+    fallback("UniversalAccess", "@rpath/MUA.framework/MUA", "accessibility");
+    fallback("AppleSystemInfo", "@rpath/MASI.framework/MASI", "system");
+    fallback("AssertionServices", "@rpath/MARS.framework/MARS", "lifecycle");
+    fallback("AssetCacheServices", "@rpath/MACS.framework/MACS", "network");
+    fallback("CoreAnalytics", "@rpath/MCAN.framework/MCAN", "telemetry");
+    fallback("DiskImages", "@rpath/MDI.framework/MDI", "storage");
+    fallback("MobileAsset", "@rpath/MMA.framework/MMA", "assets");
+    fallback("SecurityFoundation", "@rpath/MSF.framework/MSF", "security");
+    fallback("libdtrace", "@rpath/MDT.framework/MDT", "diagnostics");
+    fallback("ArgumentParserInternal", "@rpath/MAP.framework/MAP", "cli");
+    fallback("AuthKitUI", "@rpath/MAKU.framework/MAKU", "authentication");
+    fallback("IconServices", "@rpath/MIS.framework/MIS", "icons");
+    fallback("OSAnalytics", "@rpath/MOA.framework/MOA", "diagnostics");
+    fallback("PackageKit", "@rpath/MPK.framework/MPK", "packages");
+    fallback("QuickLookUI", "@rpath/MQL.framework/MQL", "quicklook");
+    fallback("SignpostSupport", "@rpath/MSP.framework/MSP", "diagnostics");
+    fallback("SignpostCollection", "@rpath/MSC.framework/MSC", "diagnostics");
+    fallback("ViewBridge", "@rpath/MVB.framework/MVB", "appkit");
     fallback("ForceFeedback", "@rpath/M5.framework/M5", "input");
     fallback("IOBluetooth", "@rpath/M6.framework/M6", "hardware");
     fallback("OpenDirectory", "@rpath/M7.framework/M7", "directory-services");
@@ -172,7 +241,9 @@ ShimRegistry ShimRegistry::makeBuiltIn() {
     fallback("ScreenCaptureKit", "@rpath/MA.framework/MA", "media");
     fallback("SecurityInterface", "@rpath/MB.framework/MB", "security");
     fallback("ServiceManagement", "@rpath/MD.framework/MD", "system");
-    fallback("CoreServices", "@rpath/MJ.framework/MJ");
+    add("desktop-services", "CoreServices", "@rpath/MJ.framework/MJ",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports native iOS CoreServices and augments desktop-only APIs through Mosaic.");
     fallback("libsandbox.1", "@rpath/MK.framework/MK", "system");
     fallback("libcups.2", "@rpath/ME.framework/ME", "printing");
     fallback("libpmenergy", "@rpath/MF.framework/MF", "power");
@@ -202,18 +273,30 @@ ShimRegistry ShimRegistry::makeDefault() {
     return registry;
 }
 
+void ShimRegistry::rebuildProviderIndex() {
+    providerIndex_.clear();
+    providerIndex_.reserve(descriptors_.size());
+    for (size_t index = 0; index < descriptors_.size(); ++index) {
+        const auto provider = shimRuntimeProviderName(descriptors_[index].runtimeInstallName);
+        if (!provider.empty()) providerIndex_.try_emplace(std::string(provider), index);
+    }
+}
+
 void ShimRegistry::registerShim(ShimDescriptor descriptor) {
     if (const auto found = componentIndex_.find(descriptor.component);
         found != componentIndex_.end()) {
         descriptors_[found->second] = std::move(descriptor);
-        // Component identity is unchanged because the lookup above used the
-        // incoming component as the key. The index therefore remains valid.
+        // A support-pack overlay may change runtimeInstallName. Rebuild the
+        // provider index so rewritten provider identities cannot go stale.
+        rebuildProviderIndex();
         return;
     }
 
     const size_t index = descriptors_.size();
     descriptors_.push_back(std::move(descriptor));
     componentIndex_.emplace(descriptors_[index].component, index);
+    const auto provider = shimRuntimeProviderName(descriptors_[index].runtimeInstallName);
+    if (!provider.empty()) providerIndex_.try_emplace(std::string(provider), index);
 }
 
 const ShimDescriptor* ShimRegistry::resolve(std::string_view component) const {
@@ -222,12 +305,19 @@ const ShimDescriptor* ShimRegistry::resolve(std::string_view component) const {
     return &descriptors_[found->second];
 }
 
+const ShimDescriptor* ShimRegistry::resolveProvider(std::string_view provider) const {
+    if (const auto* descriptor = resolve(provider); descriptor != nullptr) return descriptor;
+    const auto found = providerIndex_.find(provider);
+    if (found == providerIndex_.end() || found->second >= descriptors_.size()) return nullptr;
+    return &descriptors_[found->second];
+}
+
 const ShimDescriptor* ShimRegistry::resolveInstallName(std::string_view installName) const {
-    return resolve(componentFromInstallName(installName));
+    return resolveProvider(providerFromInstallName(installName));
 }
 
 ResolvedInstallName ShimRegistry::replacementForInstallName(std::string_view installName) const {
-    const auto component = componentFromInstallName(installName);
+    const auto component = providerFromInstallName(installName);
     if (component == "WebGPU" && !environmentFlagEnabled("MOSAIC_WEBGPU_FACADE_READY")) {
         return {};
     }

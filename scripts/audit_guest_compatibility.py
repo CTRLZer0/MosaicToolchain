@@ -14,8 +14,10 @@ import collections
 import json
 import os
 import pathlib
+import plistlib
 import re
 import subprocess
+import struct
 import sys
 from typing import Iterable
 
@@ -36,6 +38,10 @@ IMPORT_RE = re.compile(
     r"(?:\s+\[([^\]]+)\])?\s+\(from\s+([^\)]+)\)"
 )
 SDK_FUNCTION_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)")
+SDK_AST_DECL_RE = re.compile(
+    r"\b(FunctionDecl|VarDecl)\b.*\b([A-Za-z_][A-Za-z0-9_]*) '([^']+)'"
+    r"(?:\s*:'([^']+)')?"
+)
 
 # These names mirror the Mach-O rewrite table and the frameworks packaged by
 # scripts/build_mobile_host.sh. Values are the canonical binary that owns the
@@ -125,7 +131,7 @@ SYSTEM_PROVIDERS = {
 
 
 def run(command: list[str]) -> str:
-    result = subprocess.run(command, check=False, capture_output=True, text=True)
+    result = subprocess.run(command, check=False, capture_output=True, text=True, errors="replace")
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "command failed: " + " ".join(command))
     return result.stdout
@@ -145,52 +151,147 @@ def guest_binaries(root: pathlib.Path) -> list[pathlib.Path]:
     return sorted(path for path in root.rglob("*") if path.is_file() and is_macho(path))
 
 
-def parse_imports(path: pathlib.Path) -> list[dict[str, object]]:
+def macho_architecture(path: pathlib.Path) -> str:
+    """Match the runtime's first ARM64 slice, including the arm64e subtype."""
     try:
-        output = run(["dyld_info", "-arch", "arm64", "-imports", str(path)])
-    except RuntimeError:
-        return []
+        with path.open("rb") as stream:
+            header = stream.read(32)
+            if len(header) < 12:
+                return "arm64"
+            if header[:4] == b"\xcf\xfa\xed\xfe":
+                cpu, subtype = struct.unpack_from("<II", header, 4)
+                return "arm64e" if cpu == 0x100000c and subtype & 0xffffff == 2 else "arm64"
+            if header[:4] in {b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf",
+                               b"\xbe\xba\xfe\xca", b"\xbf\xba\xfe\xca"}:
+                endian = ">" if header[0] == 0xca else "<"
+                count = struct.unpack_from(endian + "I", header, 4)[0]
+                if count > 64:
+                    raise ValueError(f"invalid fat Mach-O architecture count: {path}")
+                width = 32 if header[:4] in {b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"} else 20
+                stream.seek(8)
+                for _ in range(count):
+                    item = stream.read(width)
+                    if len(item) != width:
+                        raise ValueError(f"truncated fat Mach-O architecture table: {path}")
+                    cpu, subtype = struct.unpack_from(endian + "II", item)
+                    if cpu == 0x100000c:
+                        return "arm64e" if subtype & 0xffffff == 2 else "arm64"
+    except OSError:
+        pass  # The platform tool reports the actionable missing/unreadable file.
+    return "arm64"
+
+
+def parse_imports(path: pathlib.Path) -> list[dict[str, object]]:
+    architecture = macho_architecture(path)
+    output = run(["dyld_info", "-arch", architecture, "-imports", str(path)])
+    if "-imports:" not in output:
+        raise RuntimeError(f"no {architecture} import table returned for {path}")
 
     imports: list[dict[str, object]] = []
     for line in output.splitlines():
         match = IMPORT_RE.match(line)
         if not match:
+            if "(from " in line:
+                raise RuntimeError(f"unrecognized import in {path}: {line.strip()}")
             continue
         symbol, attributes, provider = match.groups()
         imports.append({
             "symbol": symbol,
             "provider": provider,
-            "weak": attributes == "weak-import",
+            "weak": "weak-import" in (attributes or "").split(),
         })
     return imports
 
 
 def parse_exports(path: pathlib.Path) -> set[str]:
-    try:
-        output = run(["nm", "-arch", "arm64", "-gU", str(path)])
-    except RuntimeError:
-        return set()
+    # The dyld export trie is authoritative even when a stripped symbol table
+    # or rewritten platform commands cannot be consumed by nm.
+    output = run(["dyld_info", "-arch", macho_architecture(path), "-exports", str(path)])
+    if "-exports:" not in output:
+        raise RuntimeError(f"no export table returned for {path}")
     exports: set[str] = set()
     for line in output.splitlines():
-        fields = line.split()
-        if len(fields) >= 2 and fields[-1] not in {"no", "symbols"}:
-            exports.add(fields[-1])
+        match = re.match(r"^\s*(?:0x[0-9a-fA-F]+|\[re-export\])\s+(\S+)", line)
+        if match:
+            exports.add(match[1])
     return exports
 
 
-def shim_exports(root: pathlib.Path | None) -> dict[str, set[str]]:
+def parse_reexports(path: pathlib.Path) -> set[str]:
+    try:
+        output = run(["otool", "-arch", macho_architecture(path), "-l", str(path)])
+    except RuntimeError:
+        return set()
+    providers: set[str] = set()
+    for block in re.split(r"Load command \d+", output):
+        if not re.search(r"\bcmd LC_REEXPORT_DYLIB\b", block):
+            continue
+        match = re.search(r"^\s*name (.+?) \(offset \d+\)", block, re.MULTILINE)
+        if match:
+            providers.add(runtime_provider_name(match.group(1)))
+    return providers
+
+
+def runtime_provider_name(install_name: str) -> str:
+    match = re.search(r"/([^/]+)\.framework/([^/]+)$", install_name)
+    if match:
+        return match.group(2)
+    return pathlib.PurePosixPath(install_name).name
+
+
+def load_registry(path: pathlib.Path | None) -> dict[str, dict[str, object]]:
+    if path is None:
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise ValueError("registry JSON must be an array")
+    result: dict[str, dict[str, object]] = {}
+    for item in data:
+        if not isinstance(item, dict) or not isinstance(item.get("component"), str):
+            continue
+        result[str(item["component"])] = item
+        runtime_name = str(item.get("runtimeProvider", "")) or runtime_provider_name(
+            str(item.get("runtimeInstallName", ""))
+        )
+        if runtime_name:
+            # The Dependency Engine exports the canonical provider identity. Index
+            # both the guest SDK component and rewritten runtime provider so audits
+            # never need a second provider-routing table.
+            result.setdefault(runtime_name, item)
+    return result
+
+
+def shim_exports(
+    root: pathlib.Path | None,
+    native_exports: dict[str, set[str]] | None = None,
+) -> dict[str, set[str]]:
     if root is None or not root.exists():
         return {}
     collected: dict[str, set[str]] = collections.defaultdict(set)
+    reexports: dict[str, set[str]] = collections.defaultdict(set)
     for path in root.rglob("*"):
         if not path.is_file() or not is_macho(path):
             continue
-        binary = path.name
-        collected[binary].update(parse_exports(path))
-        if binary.endswith(".framework"):
-            collected[binary.removesuffix(".framework")].update(parse_exports(path))
+        names = {path.name}
         if path.parent.name.endswith(".framework"):
-            collected[path.parent.name.removesuffix(".framework")].update(parse_exports(path))
+            names.add(path.parent.name.removesuffix(".framework"))
+        own_exports = parse_exports(path)
+        linked = parse_reexports(path)
+        for name in names:
+            collected[name].update(own_exports)
+            reexports[name].update(linked)
+
+    changed = True
+    while changed:
+        changed = False
+        for provider, dependencies in reexports.items():
+            before = len(collected[provider])
+            for dependency in dependencies:
+                collected[provider].update(collected.get(dependency, set()))
+                if native_exports is not None:
+                    collected[provider].update(native_exports.get(dependency, set()))
+                    collected[provider].update(native_exports.get(dependency.removesuffix(".dylib"), set()))
+            changed = changed or len(collected[provider]) != before
     return dict(collected)
 
 
@@ -208,6 +309,117 @@ def sdk_frameworks(sdk_root: pathlib.Path) -> set[str]:
         path.name.removesuffix(".framework")
         for path in framework_root.glob("*.framework")
     }
+
+
+def sdk_swift_exports(sdk_root: pathlib.Path) -> dict[str, set[str]]:
+    """Collect export sets for Apple Swift runtime dylibs in this SDK.
+
+    Swift dylibs need symbol-level validation: macOS and iOS can ship the same
+    install-name while exposing different stdlib/runtime entrypoints.
+    """
+    swift_root = sdk_root / "usr" / "lib" / "swift"
+    collected: dict[str, set[str]] = {}
+    if not swift_root.exists():
+        return collected
+    for stub in sorted(swift_root.glob("*.tbd")):
+        try:
+            contents = stub.read_text(errors="ignore")
+        except OSError:
+            continue
+        symbols = set(re.findall(r"(?<![A-Za-z0-9])_[A-Za-z0-9_$]+", contents))
+        for block in re.findall(r"objc-classes:\s*\[(.*?)\]", contents, re.DOTALL):
+            for class_name in re.findall(r"(?<![A-Za-z0-9])([A-Z_][A-Za-z0-9_]+)(?=\s*(?:,|$))", block):
+                symbols.add(f"_OBJC_CLASS_$_{class_name}")
+                symbols.add(f"_OBJC_METACLASS_$_{class_name}")
+        for block in re.findall(r"objc-eh-types:\s*\[(.*?)\]", contents, re.DOTALL):
+            for type_name in re.findall(r"(?<![A-Za-z0-9])([A-Z_][A-Za-z0-9_]+)(?=\s*(?:,|$))", block):
+                symbols.add(f"_OBJC_EHTYPE_$_{type_name}")
+        collected[stub.stem] = symbols
+    return collected
+
+
+def sdk_tapi_exports(
+    sdk_root: pathlib.Path, *, include_frameworks: bool = True, target: str = "arm64-ios",
+) -> dict[str, set[str]]:
+    """Read arm64 iOS TAPI v4 exports and their explicit re-export graph.
+
+    libSystem.B.tbd embeds its component dylibs as separate YAML documents;
+    looking only at its own nm output loses libc, unwind, dispatch, etc.
+    Conversely, unioning the whole file would include unrelated documents,
+    undefined symbols and other architectures. Keep each install-name separate.
+    """
+    own: dict[str, set[str]] = collections.defaultdict(set)
+    links: dict[str, set[str]] = collections.defaultdict(set)
+
+    def values(block: str, key: str) -> list[str]:
+        match = re.search(r"(?:^|\n)\s*(?:-\s*)?" + re.escape(key) + r":\s*\[(.*?)\]",
+                          block, re.DOTALL)
+        if not match:
+            return []
+        return [item.strip().strip("'\"") for item in match[1].split(",") if item.strip()]
+
+    stubs = set((sdk_root / "usr/lib").rglob("*.tbd"))
+    if include_frameworks:
+        stubs.update((sdk_root / "System/Library").rglob("*.tbd"))
+    for stub in sorted(stubs):
+        contents = stub.read_text(encoding="utf-8", errors="replace")
+        for document in re.split(r"^---[^\n]*\n", contents, flags=re.MULTILINE):
+            if not document.strip():
+                continue
+            if not re.search(r"^tbd-version:\s*4\s*$", document, re.MULTILINE):
+                raise ValueError(f"unsupported dylib TAPI format (expected v4): {stub}")
+            install = re.search(r"^install-name:\s*([^\n]+)", document, re.MULTILINE)
+            if not install:
+                raise ValueError(f"dylib TAPI document has no install-name: {stub}")
+            name = install[1].strip().strip("'\"")
+            own[name]  # Preserve even an empty export set for this image.
+            for section in ("exports", "reexports", "reexported-libraries"):
+                match = re.search(r"^" + section + r":\s*\n(.*?)(?=^\S|\Z)",
+                                  document, re.MULTILINE | re.DOTALL)
+                if not match:
+                    continue
+                for block in re.split(r"(?=^  - targets:)", match[1], flags=re.MULTILINE):
+                    if target not in values(block, "targets"):
+                        continue
+                    links[name].update(values(block, "libraries"))
+                    for key in ("symbols", "weak-symbols", "thread-local-symbols"):
+                        for symbol in values(block, key):
+                            own[name].add(symbol)
+                            # TAPI uses $ld$previous$ when an ABI symbol moved
+                            # from another image into the current one. Apple's
+                            # nm exposes both the directive and the logical
+                            # symbol, so mirror that behavior. Do not generalize
+                            # this to $ld$hide$/$ld$add$: those directives have
+                            # different visibility/version semantics.
+                            if symbol.startswith("$ld$previous$"):
+                                fields = symbol.split("$", 8)
+                                if len(fields) == 9 and fields[8].endswith("$"):
+                                    logical = fields[8][:-1]
+                                    if logical.startswith("_"):
+                                        own[name].add(logical)
+                    for class_name in values(block, "objc-classes"):
+                        own[name].update({f"_OBJC_CLASS_$_{class_name}",
+                                          f"_OBJC_METACLASS_$_{class_name}"})
+                    own[name].update(f"_OBJC_EHTYPE_$_{value}" for value in values(block, "objc-eh-types"))
+                    own[name].update(f"_OBJC_IVAR_$_{value}" for value in values(block, "objc-ivars"))
+    changed = True
+    while changed:
+        changed = False
+        for name, dependencies in links.items():
+            before = len(own[name])
+            for dependency in dependencies:
+                own[name].update(own.get(dependency, set()))
+            changed |= len(own[name]) != before
+    result: dict[str, set[str]] = {}
+    for name, symbols in own.items():
+        provider = runtime_provider_name(name)
+        result[provider] = symbols
+        result[provider.removesuffix(".dylib")] = symbols
+    return result
+
+
+def sdk_dylib_exports(sdk_root: pathlib.Path) -> dict[str, set[str]]:
+    return sdk_tapi_exports(sdk_root, include_frameworks=False)
 
 
 def sdk_exports(sdk_root: pathlib.Path, frameworks: set[str]) -> dict[str, set[str]]:
@@ -247,6 +459,127 @@ def sdk_exports(sdk_root: pathlib.Path, frameworks: set[str]) -> dict[str, set[s
     return collected
 
 
+def sdk_framework_umbrella_header(sdk_root: pathlib.Path, component: str) -> pathlib.Path | None:
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", component):
+        return None
+    for library in ("Frameworks", "PrivateFrameworks"):
+        framework = sdk_root / "System/Library" / library / f"{component}.framework"
+        for candidate in (
+            framework / "Headers" / f"{component}.h",
+            framework / "Versions/Current/Headers" / f"{component}.h",
+            framework / "Versions/A/Headers" / f"{component}.h",
+        ):
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def sdk_component_tapi_exports(sdk_root: pathlib.Path, component: str) -> set[str]:
+    """Read only one framework tree's arm64 exports via Apple's TAPI-aware nm."""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", component):
+        return set()
+    for library in ("Frameworks", "PrivateFrameworks"):
+        framework = sdk_root / "System/Library" / library / f"{component}.framework"
+        if not framework.is_dir():
+            continue
+        symbols: set[str] = set()
+        for stub in sorted(framework.rglob("*.tbd")):
+            try:
+                output = run(["xcrun", "nm", "-arch", "arm64", "-gU", str(stub)])
+            except RuntimeError:
+                continue
+            for line in output.splitlines():
+                fields = line.split()
+                if fields:
+                    symbols.add(fields[-1])
+        return symbols
+    return set()
+
+
+def sdk_component_ast_declarations(
+    sdk_root: pathlib.Path, component: str, wanted: set[str],
+) -> dict[str, dict[str, str]]:
+    header = sdk_framework_umbrella_header(sdk_root, component)
+    if header is None or not wanted:
+        return {}
+    process = subprocess.Popen([
+        "xcrun", "clang", "-target", "arm64-apple-macos15.0",
+        "-isysroot", str(sdk_root), "-fsyntax-only", "-x", "objective-c", "-",
+        "-Xclang", "-ast-dump",
+    ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
+    assert process.stdin is not None and process.stdout is not None
+    process.stdin.write(f'#import "{header}"\n')
+    process.stdin.close()
+    declarations: dict[str, dict[str, str]] = {}
+    for line in process.stdout:
+        match = SDK_AST_DECL_RE.search(line)
+        if not match:
+            continue
+        decl_kind, name, spelled_type, canonical_type = match.groups()
+        if name in wanted:
+            declarations.setdefault(name, {
+                "declarationKind": "function" if decl_kind == "FunctionDecl" else "data",
+                "type": canonical_type or spelled_type, "spelledType": spelled_type,
+                "component": component,
+            })
+    return declarations if process.wait() == 0 else {}
+
+
+def function_return_abi(function_type: str) -> str:
+    match = re.match(r"^(.+?)\s*\(", function_type.strip())
+    if not match:
+        return "unknown"
+    result = re.sub(r"\b_(?:Nullable|Nonnull|Null_unspecified)\b", "", match.group(1)).strip()
+    if result == "void": return "void"
+    if "*" in result or "^" in result or result in {"id", "Class", "SEL"}: return "pointer"
+    if re.search(r"\b(?:float|double|CGFloat)\b", result): return "floating"
+    if result.startswith(("struct ", "union ")) or result in {"NSPoint", "NSSize", "NSRect", "CGPoint", "CGSize", "CGRect", "CGAffineTransform"}: return "aggregate"
+    if re.search(r"\b(?:bool|BOOL|Boolean|char|short|int|long|NSInteger|NSUInteger|CFIndex|OSStatus|OSErr|OSType|FourCharCode|size_t|ssize_t|pid_t|uid_t|gid_t)\b", result): return "integer"
+    return "unknown"
+
+
+def sdk_abi_declarations(
+    sdk_root: pathlib.Path, records: Iterable[dict[str, object]],
+    registry: dict[str, dict[str, object]],
+) -> tuple[dict[tuple[str, str], dict[str, str]], dict[str, object]]:
+    """Resolve exact macOS declarations for imported C/data symbols."""
+    wanted_by_component: dict[str, dict[str, str]] = collections.defaultdict(dict)
+    for record in records:
+        symbol = str(record.get("symbol", ""))
+        provider = str(record.get("provider", ""))
+        if symbol.startswith(("_OBJC_", "_$s")):
+            continue
+        identifier = symbol[1:] if symbol.startswith("_") else symbol
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", identifier):
+            continue
+        descriptor = registry.get(provider)
+        component = str(descriptor.get("component", "")) if descriptor else provider
+        if component:
+            wanted_by_component[component][identifier] = symbol
+
+    resolved: dict[tuple[str, str], dict[str, str]] = {}
+    scanned = 0
+    for component, identifiers in sorted(wanted_by_component.items()):
+        if sdk_framework_umbrella_header(sdk_root, component) is None:
+            continue
+        exports = sdk_component_tapi_exports(sdk_root, component)
+        exported = {identifier: symbol for identifier, symbol in identifiers.items() if symbol in exports}
+        if not exported:
+            continue
+        scanned += 1
+        declarations = sdk_component_ast_declarations(sdk_root, component, set(exported))
+        for identifier, declaration in declarations.items():
+            symbol = exported[identifier]
+            if declaration["declarationKind"] == "function":
+                declaration["returnABI"] = function_return_abi(declaration["type"])
+            resolved[(component, symbol)] = declaration
+    return resolved, {
+        "componentsConsidered": len(wanted_by_component),
+        "componentsScanned": scanned,
+        "declarationsResolved": len(resolved),
+    }
+
+
 def sdk_function_symbols(sdk_root: pathlib.Path) -> set[str]:
     """Collect C function names from the macOS SDK headers.
 
@@ -271,18 +604,24 @@ def sdk_function_symbols(sdk_root: pathlib.Path) -> set[str]:
     return functions
 
 
-def symbol_kind(symbol: str, function_symbols: set[str] | None = None) -> str:
+def symbol_kind(
+    symbol: str, function_symbols: set[str] | None = None,
+    declaration: dict[str, str] | None = None,
+) -> str:
     if symbol.startswith("_OBJC_CLASS_$_"):
         return "objc-class"
     if symbol.startswith("_OBJC_METACLASS_$_"):
         return "objc-metaclass"
     if symbol.startswith("_OBJC_IVAR_$_"):
         return "objc-ivar"
-    if function_symbols:
-        identifier = symbol[1:] if symbol.startswith("_") else symbol
-        if identifier in function_symbols:
-            return "function-or-unknown"
-    if symbol.startswith("_k") or symbol.startswith("_NS"):
+    if declaration is not None:
+        return "data-or-constant" if declaration.get("declarationKind") == "data" else "function-or-unknown"
+    identifier = symbol[1:] if symbol.startswith("_") else symbol
+    if function_symbols and identifier in function_symbols:
+        return "function-or-unknown"
+    # k/_k is a useful last-resort SDK constant convention. NS-prefixed names
+    # are not guessed because private AppKit also exposes NS* C functions.
+    if identifier.startswith(("k", "_k")):
         return "data-or-constant"
     return "function-or-unknown"
 
@@ -298,16 +637,48 @@ def classify(
     guest_export_symbols: set[str],
     exports: dict[str, set[str]],
     native_exports: dict[str, set[str]],
+    registry: dict[str, dict[str, object]],
 ) -> tuple[str, str | None]:
     if provider == "<weak-def-coalesce>":
         return "linker-weak", None
     if symbol in guest_export_symbols:
         return "guest", None
-    if provider in SYSTEM_PROVIDERS or provider.startswith("lib"):
+    if provider in SYSTEM_PROVIDERS or (provider.startswith("lib") and not provider.startswith("libswift")):
         return "native", None
+    if provider.startswith("libswift") and symbol in native_exports.get(provider, set()):
+        return "native", None
+    if symbol in exports.get(provider, set()):
+        return "mosaic", provider
 
-    shim = target_shim(provider)
-    canonical = ALIASES_TO_CANONICAL.get(shim or shim or "", shim)
+    descriptor = registry.get(provider)
+    registry_shim = None
+    if descriptor is not None:
+        implementation = re.sub(r"[^a-z]", "", str(descriptor.get("implementation", "")).lower())
+        runtime_name = str(descriptor.get("runtimeProvider", "")) or runtime_provider_name(
+            str(descriptor.get("runtimeInstallName", ""))
+        )
+        if implementation == "nativeforwarded":
+            return "native-forwarded", runtime_name or provider
+        if runtime_name:
+            registry_shim = runtime_name
+            if symbol in exports.get(runtime_name, set()):
+                return "mosaic", runtime_name
+            # A rewritten guest names the runtime facade (MY/MX/MJ/...) rather
+            # than the Apple component it augments. For NativeAugmented routes
+            # the registry's component is still the authoritative native
+            # provider, so preserve that relationship during symbol coverage.
+            # This is deliberately registry-scoped: never borrow exports from
+            # an unrelated host framework or from Mosaic-owned/fallback shims.
+            if implementation == "nativeaugmented" and provider == runtime_name:
+                component = str(descriptor.get("component", ""))
+                native_component = NATIVE_PROVIDER_ALIASES.get(component, component)
+                if component and symbol in native_exports.get(native_component, set()):
+                    return "native-augmented", runtime_name
+
+    # With an engine registry, routing is exclusively registry-driven. The old
+    # static table survives only for standalone legacy audits that omit --registry.
+    shim = registry_shim if registry else target_shim(provider)
+    canonical = shim if registry else ALIASES_TO_CANONICAL.get(shim or "", shim)
     if canonical is not None and symbol in exports.get(canonical, set()):
         return "mosaic", canonical
     if shim is not None and symbol in exports.get(shim, set()):
@@ -325,34 +696,121 @@ def relative_path(path: pathlib.Path, root: pathlib.Path) -> str:
         return str(path)
 
 
+def closure_coverage(
+    guest: pathlib.Path, binaries: list[pathlib.Path], dependency_map: pathlib.Path | None,
+) -> dict[str, object]:
+    """Compare the on-disk inventory with the whole planner graph, not its hot set.
+
+    A sparse runner's `images` list only describes materialized images. All graph
+    nodes AND edges must be present before claiming that graph was audited.
+    This does not prove coverage of future dlopen paths or deferred subtrees.
+    """
+    if dependency_map is None:
+        return {"verified": False, "complete": None, "missingImages": []}
+    with dependency_map.open("rb") as stream:
+        data = plistlib.load(stream)
+    if not isinstance(data, dict):
+        raise ValueError("dependency map must be a dictionary")
+    graph = data.get("dependencyGraph")
+    if not isinstance(graph, dict) or not graph:
+        raise ValueError("dependency map needs a non-empty dependencyGraph, not only images")
+    expected: set[str] = set()
+
+    def add(value: object) -> None:
+        if not isinstance(value, str) or not value:
+            raise ValueError("dependency map image must be a non-empty relative path")
+        path = pathlib.PurePosixPath(value)
+        if path.is_absolute() or ".." in path.parts or path == pathlib.PurePosixPath("."):
+            raise ValueError(f"invalid dependency map image: {value}")
+        expected.add(str(path))
+
+    for source, dependencies in graph.items():
+        add(source)
+        if not isinstance(dependencies, list):
+            raise ValueError("dependencyGraph edges must be arrays")
+        for dependency in dependencies:
+            add(dependency)
+    for key in ("images", "promotedImages"):
+        values = data.get(key, [])
+        if not isinstance(values, list):
+            raise ValueError(f"dependency map {key} must be an array")
+        for value in values:
+            add(value)
+    available = {relative_path(path, guest) for path in binaries}
+    missing = sorted(expected - available)
+    return {
+        "verified": True,
+        "complete": not missing,
+        "dependencyMap": str(dependency_map),
+        "cacheKey": data.get("cacheKey"),
+        "graphNodes": len(graph),
+        "expectedImages": len(expected),
+        "presentImages": len(expected & available),
+        "missingImages": missing,
+        "deferredRoots": data.get("deferredRoots", []),
+        "scope": "enumerated dependency graph; dynamic loads outside it remain unverified",
+    }
+
+
 def audit(
     guest: pathlib.Path,
     shim_root: pathlib.Path | None,
     sdk_root: pathlib.Path,
     macos_sdk_root: pathlib.Path | None = None,
+    registry_path: pathlib.Path | None = None,
+    dependency_map: pathlib.Path | None = None,
 ) -> dict[str, object]:
+    if not guest.exists():
+        raise ValueError(f"guest path does not exist: {guest}")
+    if not (sdk_root / "System/Library/Frameworks").is_dir():
+        raise ValueError(f"invalid iOS SDK root: {sdk_root}")
+    if shim_root is not None and not shim_root.is_dir():
+        raise ValueError(f"shim directory does not exist: {shim_root}")
     binaries = guest_binaries(guest)
-    guest_export_symbols = guest_exports(binaries)
-    exports = shim_exports(shim_root)
-    available_frameworks = sdk_frameworks(sdk_root)
-    native_exports = sdk_exports(sdk_root, available_frameworks)
-    function_symbols = sdk_function_symbols(macos_sdk_root) if macos_sdk_root else set()
-    imports: dict[tuple[str, str, bool], dict[str, object]] = {}
+    if not binaries:
+        raise ValueError(f"no Mach-O binaries found in {guest}")
+    coverage = closure_coverage(guest, binaries, dependency_map)
+    scan_errors: list[dict[str, str]] = []
+    guest_export_symbols: set[str] = set()
+    for binary in binaries:
+        try:
+            guest_export_symbols.update(parse_exports(binary))
+        except (OSError, RuntimeError, ValueError) as error:
+            scan_errors.append({"binary": relative_path(binary, guest),
+                                "stage": "exports", "error": str(error)})
+    native_exports = sdk_tapi_exports(sdk_root)
+    exports = shim_exports(shim_root, native_exports)
+    registry = load_registry(registry_path)
+    if registry_path is not None and not registry:
+        raise ValueError("the supplied runtime registry is empty")
+    imports: dict[tuple[str, str], dict[str, object]] = {}
 
     for binary in binaries:
-        for imported in parse_imports(binary):
-            key = (str(imported["symbol"]), str(imported["provider"]), bool(imported["weak"]))
+        try:
+            binary_imports = parse_imports(binary)
+        except (OSError, RuntimeError, ValueError) as error:
+            scan_errors.append({"binary": relative_path(binary, guest), "error": str(error)})
+            continue
+        for imported in binary_imports:
+            # Closure requirements are keyed by provider+symbol. If one image
+            # imports a symbol weakly but another imports it strongly, the
+            # closure as a whole has a strong requirement. Collapsing the two
+            # records prevents duplicate missing counts while retaining every
+            # importing binary for diagnostics.
+            key = (str(imported["symbol"]), str(imported["provider"]))
             record = imports.setdefault(key, {
                 "symbol": imported["symbol"],
                 "provider": imported["provider"],
                 "weak": imported["weak"],
-                "kind": symbol_kind(str(imported["symbol"]), function_symbols),
                 "binaries": [],
             })
+            record["weak"] = bool(record["weak"]) and bool(imported["weak"])
             record["binaries"].append(relative_path(binary, guest if guest.is_dir() else binary.parent))
 
     records: list[dict[str, object]] = []
     for record in sorted(imports.values(), key=lambda item: (str(item["provider"]), str(item["symbol"]))):
+        provider = str(record["provider"])
+        descriptor = registry.get(provider)
         status, shim = classify(
             str(record["symbol"]),
             str(record["provider"]),
@@ -360,12 +818,34 @@ def audit(
             guest_export_symbols,
             exports,
             native_exports,
+            registry,
         )
         record["status"] = status
+        # `runtimeProvider` is the authoritative Dependency Engine identity. Keep
+        # `shim` as a compatibility alias for older shimgen/report consumers.
+        record["runtimeProvider"] = shim
         record["shim"] = shim
-        record["category"] = CATEGORY_BY_PROVIDER.get(str(record["provider"]), "unclassified")
+        registry_category = str(descriptor.get("category", "")) if descriptor is not None else ""
+        record["category"] = registry_category or CATEGORY_BY_PROVIDER.get(str(record["provider"]), "unclassified")
         record["binaries"] = sorted(set(record["binaries"]))
         records.append(record)
+
+    abi_candidates = [record for record in records if str(record["status"]).endswith("missing")]
+    if macos_sdk_root is not None:
+        abi_declarations, abi_summary = sdk_abi_declarations(macos_sdk_root, abi_candidates, registry)
+    else:
+        abi_declarations, abi_summary = {}, {
+            "componentsConsidered": 0, "componentsScanned": 0, "declarationsResolved": 0,
+        }
+    for record in records:
+        provider = str(record["provider"])
+        symbol = str(record["symbol"])
+        descriptor = registry.get(provider)
+        component = str(descriptor.get("component", "")) if descriptor is not None else provider
+        declaration = abi_declarations.get((component, symbol))
+        record["kind"] = symbol_kind(symbol, declaration=declaration)
+        if declaration is not None:
+            record["abi"] = declaration
 
     counts = collections.Counter(str(record["status"]) for record in records)
     missing = [record for record in records if str(record["status"]).endswith("missing")]
@@ -375,8 +855,13 @@ def audit(
         "sdkRoot": str(sdk_root),
         "macosSdkRoot": str(macos_sdk_root) if macos_sdk_root else None,
         "shimRoot": str(shim_root) if shim_root else None,
+        "registry": str(registry_path) if registry_path else None,
+        "scanComplete": not scan_errors and coverage["complete"] is not False,
+        "closureCoverage": coverage,
+        "scanErrors": scan_errors,
         "binaries": [relative_path(path, guest if guest.is_dir() else path.parent) for path in binaries],
         "guestExportCount": len(guest_export_symbols),
+        "abiDiscovery": abi_summary,
         "summary": dict(sorted(counts.items())),
         "requiredMissing": len([record for record in missing if record["status"] == "required-missing"]),
         "optionalMissing": len([record for record in missing if record["status"] == "optional-missing"]),
@@ -387,6 +872,15 @@ def audit(
 def print_summary(report: dict[str, object]) -> None:
     summary = report["summary"]
     print("Compatibility closure")
+    print(f"  import scan complete: {report.get('scanComplete', False)}")
+    coverage = report.get("closureCoverage", {})
+    if coverage.get("verified"):
+        print(f"  graph images present: {coverage['presentImages']}/{coverage['expectedImages']}")
+        print(f"  graph images missing: {len(coverage['missingImages'])}")
+    else:
+        print("  graph coverage: unverified (no dependency map supplied)")
+    for error in report.get("scanErrors", []):
+        print(f"  scan error: {error['binary']}: {error['error']}")
     print(f"  required missing: {report['requiredMissing']}")
     print(f"  optional missing: {report['optionalMissing']}")
     print("  statuses: " + ", ".join(f"{key}={value}" for key, value in summary.items()))
@@ -420,7 +914,15 @@ def main() -> int:
         type=pathlib.Path,
         help="macOS SDK root used to identify C functions from public headers",
     )
+    parser.add_argument(
+        "--registry", type=pathlib.Path,
+        help="mosaic-compat registry --json output used as the authoritative route map",
+    )
     parser.add_argument("--output", type=pathlib.Path, help="Write the complete JSON report")
+    parser.add_argument(
+        "--dependency-map", type=pathlib.Path,
+        help="Planner dependency-map.plist; require all graph images, including cold images",
+    )
     parser.add_argument("--summary", action="store_true", help="Print a compact report")
     parser.add_argument(
         "--strict",
@@ -436,8 +938,9 @@ def main() -> int:
         macos_sdk_root = args.macos_sdk_root or pathlib.Path(
             run(["xcrun", "--sdk", "macosx", "--show-sdk-path"]).strip()
         )
-        report = audit(args.guest, args.shim_root, sdk_root, macos_sdk_root)
-    except (OSError, RuntimeError) as error:
+        report = audit(args.guest, args.shim_root, sdk_root, macos_sdk_root, args.registry,
+                       args.dependency_map)
+    except (OSError, RuntimeError, ValueError, plistlib.InvalidFileException) as error:
         print(f"audit_guest_compatibility: {error}", file=sys.stderr)
         return 2
 
@@ -446,6 +949,8 @@ def main() -> int:
         args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if args.summary or not args.output:
         print_summary(report)
+    if not report["scanComplete"]:
+        return 2
     return 1 if args.strict and report["requiredMissing"] else 0
 
 

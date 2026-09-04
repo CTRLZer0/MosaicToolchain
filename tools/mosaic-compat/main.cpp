@@ -38,6 +38,7 @@ void usage() {
         << "  mosaic-compat suggest <App.app> [--pack-dir DIR] [--profiles DIR] [--knowledge FILE] [--json]\n"
         << "  mosaic-compat learn <runtime.log> --knowledge FILE [--pack-dir DIR]\n"
         << "  mosaic-compat knowledge <FILE> [--pack-dir DIR] [--json]\n"
+        << "  mosaic-compat registry [--json]\n"
         << "  mosaic-compat benchmark <App.app> [--iterations N] [--pack-dir DIR] [--profiles DIR]\n"
         << "  mosaic-compat build <project.mosaicproj> -o <pack.mosaicpack>\n"
         << "  mosaic-compat project init <project.mosaicproj> --name NAME --id IDENTIFIER [--version V] [--min-mosaic V]\n"
@@ -513,6 +514,8 @@ void printPackDescriptorJson(const mc::ShimDescriptor& shim) {
     appendJsonEscaped(std::cout, shim.component);
     std::cout << ",\"runtimeInstallName\":";
     appendJsonEscaped(std::cout, shim.runtimeInstallName);
+    std::cout << ",\"runtimeProvider\":";
+    appendJsonEscaped(std::cout, mc::shimRuntimeProviderName(shim.runtimeInstallName));
     std::cout << ",\"implementation\":";
     appendJsonEscaped(std::cout, mc::shimImplementationName(shim.implementation));
     std::cout << ",\"maturity\":";
@@ -520,6 +523,27 @@ void printPackDescriptorJson(const mc::ShimDescriptor& shim) {
     std::cout << ",\"notes\":";
     appendJsonEscaped(std::cout, shim.notes);
     std::cout << '}';
+}
+
+int commandRegistry(const Args& args) {
+    const auto registry = mc::ShimRegistry::makeDefault();
+    if (hasFlag(args, "--json")) {
+        std::cout << '[';
+        const auto& descriptors = registry.descriptors();
+        for (size_t i = 0; i < descriptors.size(); ++i) {
+            if (i != 0) std::cout << ',';
+            printPackDescriptorJson(descriptors[i]);
+        }
+        std::cout << "]\n";
+        return 0;
+    }
+    for (const auto& shim : registry.descriptors()) {
+        std::cout << shim.component << " [" << shim.category << "] "
+                  << mc::shimImplementationName(shim.implementation) << "/"
+                  << mc::shimMaturityName(shim.maturity) << " -> "
+                  << shim.runtimeInstallName << '\n';
+    }
+    return 0;
 }
 
 int commandPack(const Args& args) {
@@ -580,6 +604,7 @@ int main(int argc, char** argv) {
     if (args[1] == "suggest") return commandAnalyze(args, true);
     if (args[1] == "learn") return commandLearn(args);
     if (args[1] == "knowledge") return commandKnowledge(args);
+    if (args[1] == "registry") return commandRegistry(args);
     if (args[1] == "benchmark") return commandBenchmark(args);
     if (args[1] == "build") return commandBuild(args);
     if (args[1] == "project") return commandProject(args);

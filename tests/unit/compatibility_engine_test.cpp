@@ -113,6 +113,35 @@ int main(int argc, char** argv) {
         return fail("semantic contract clear did not empty the registry");
     }
 
+    engine.beginInitializationRun("fixture.headless", true);
+    engine.ingestLogLine(
+        "[MosaicInit] event=image-load path=@rpath/Foundation.framework/Foundation");
+    engine.ingestLogLine(
+        "[MosaicInit] event=provider-first-bind provider=MY symbol=_NSHomeDirectory");
+    engine.ingestLogLine("[MosaicInit] event=guest-main path=/Guest/Fixture");
+    engine.ingestLogLine("[MosaicInit] event=main-return path=/Guest/Fixture");
+    InitializationRun completed;
+    if (!engine.finishInitializationRun(std::nullopt, &completed) ||
+        completed.outcome != InitializationOutcome::HeadlessReady ||
+        engine.stats().initializationModelRuns != 1) {
+        return fail("engine did not consolidate a headless initialization run");
+    }
+
+    engine.beginInitializationRun("fixture.query", true);
+    engine.ingestLogLine(
+        "[MosaicInit] event=image-load path=@rpath/Foundation.framework/Foundation");
+    const auto initMatches = engine.initializationMatches();
+    const auto initPredictions = engine.initializationPredictions();
+    if (initMatches.empty() || initMatches.front().applicationId != "fixture.headless" ||
+        initPredictions.empty()) {
+        return fail("engine initialization oracle did not reuse the learned model");
+    }
+    engine.clearInitializationModels();
+    if (engine.stats().initializationModelRuns != 0 ||
+        engine.stats().initializationModelApplications != 0) {
+        return fail("initialization model clear did not empty oracle state");
+    }
+
     engine.clearCache();
     if (engine.stats().cacheEntries != 0) return fail("cache clear did not empty the cache");
 

@@ -24,6 +24,7 @@
 
 #include <mosaic/compatibility/CompatibilityAnalyzer.h>
 #include <mosaic/compatibility/CompatibilityLearning.h>
+#include <mosaic/compatibility/InitializationModel.h>
 #include <mosaic/compatibility/SemanticContract.h>
 #include <mosaic/compatibility/SupportPack.h>
 #include <mosaic/core/Status.h>
@@ -42,9 +43,12 @@ struct CompatibilityEngineStats {
     uint64_t cacheHits = 0;
     uint64_t cacheMisses = 0;
     uint64_t learnedLines = 0;
+    uint64_t initializationTraceLines = 0;
     size_t cacheEntries = 0;
     size_t knowledgeEntries = 0;
     size_t semanticContracts = 0;
+    size_t initializationModelApplications = 0;
+    uint64_t initializationModelRuns = 0;
     size_t packsLoaded = 0;
     size_t packsRejected = 0;
 };
@@ -90,6 +94,23 @@ public:
     core::Status analyze(const std::string& bundlePath, CompatibilityEngineResult& out);
 
     bool ingestLogLine(std::string_view line);
+
+    /// Starts one compatibility-centric initialization trace. While active,
+    /// ingestLogLine() feeds both generic compatibility learning and this
+    /// temporal first-use graph.
+    void beginInitializationRun(std::string applicationId, bool headless = false);
+    bool finishInitializationRun(
+        std::optional<InitializationOutcome> outcome = std::nullopt,
+        InitializationRun* completedRun = nullptr);
+    InitializationRun initializationTraceSnapshot() const;
+    std::vector<InitializationModelMatch> initializationMatches(size_t limit = 5) const;
+    std::vector<InitializationNextPrediction> initializationPredictions(
+        size_t limit = 8, size_t neighborLimit = 8) const;
+    bool loadInitializationModels(const std::filesystem::path& path);
+    bool saveInitializationModels(const std::filesystem::path& path) const;
+    void clearInitializationModels();
+    InitializationModelDatabase initializationModelsSnapshot() const;
+
     bool loadKnowledge(const std::filesystem::path& path);
     bool saveKnowledge(const std::filesystem::path& path) const;
     void clearKnowledge();
@@ -129,6 +150,8 @@ private:
     ShimRegistry registry_;
     SemanticContractRegistry semanticRegistry_;
     CompatibilityKnowledgeBase knowledge_;
+    InitializationTraceRecorder initializationTrace_;
+    InitializationModelDatabase initializationModels_;
     std::unordered_map<std::string, CacheEntry> cache_;
     uint64_t stamp_ = 0;
     CompatibilityEngineStats stats_;

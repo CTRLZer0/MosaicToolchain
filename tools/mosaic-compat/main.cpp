@@ -38,6 +38,9 @@ void usage() {
         << "  mosaic-compat suggest <App.app> [--pack-dir DIR] [--profiles DIR] [--knowledge FILE] [--json]\n"
         << "  mosaic-compat learn <runtime.log> --knowledge FILE [--pack-dir DIR]\n"
         << "  mosaic-compat knowledge <FILE> [--pack-dir DIR] [--json]\n"
+        << "  mosaic-compat init-model learn <runtime.log> --models FILE [--app-id ID] [--headless] [--outcome OUTCOME]\n"
+        << "  mosaic-compat init-model predict <runtime.log> --models FILE [--app-id ID] [--headless] [--limit N] [--json]\n"
+        << "  mosaic-compat init-model inspect <models.db> [--json]\n"
         << "  mosaic-compat registry [--json]\n"
         << "  mosaic-compat benchmark <App.app> [--iterations N] [--pack-dir DIR] [--profiles DIR]\n"
         << "  mosaic-compat build <project.mosaicproj> -o <pack.mosaicpack>\n"
@@ -314,6 +317,270 @@ int commandKnowledge(const Args& args) {
     std::cout << "\nSuggestions:\n";
     for (const auto& suggestion : suggestions) printSuggestionText(suggestion);
     return 0;
+}
+
+size_t boundedSizeOption(const Args& args, std::string_view option,
+                         size_t fallback, size_t maximum) {
+    const auto value = optionValue(args, option);
+    if (!value.has_value()) return fallback;
+    try {
+        return std::max<size_t>(1, std::min<size_t>(maximum, std::stoull(*value)));
+    } catch (...) {
+        return fallback;
+    }
+}
+
+bool loadInitializationModelsIfPresent(mc::InitializationModelDatabase& database,
+                                       const std::filesystem::path& path) {
+    std::error_code error;
+    if (!std::filesystem::exists(path, error)) return !error;
+    return database.load(path);
+}
+
+void printInitializationEventJson(const mc::InitializationEvent& event) {
+    std::cout << "{\"kind\":";
+    appendJsonEscaped(std::cout, mc::initializationEventKindName(event.kind));
+    std::cout << ",\"stage\":";
+    appendJsonEscaped(std::cout, mc::initializationStageName(event.stage));
+    std::cout << ",\"component\":";
+    appendJsonEscaped(std::cout, event.component);
+    std::cout << ",\"subject\":";
+    appendJsonEscaped(std::cout, event.subject);
+    std::cout << '}';
+}
+
+void printInitializationOracleJson(
+    const mc::InitializationRun& run,
+    const std::vector<mc::InitializationModelMatch>& matches,
+    const std::vector<mc::InitializationNextPrediction>& predictions) {
+    std::cout << "{\"applicationId\":";
+    appendJsonEscaped(std::cout, run.applicationId);
+    std::cout << ",\"headless\":" << (run.headless ? "true" : "false")
+              << ",\"outcome\":";
+    appendJsonEscaped(std::cout, mc::initializationOutcomeName(run.outcome));
+    std::cout << ",\"events\":" << run.events.size() << ",\"matches\":[";
+    for (size_t i = 0; i < matches.size(); ++i) {
+        if (i != 0) std::cout << ',';
+        const auto& match = matches[i];
+        std::cout << "{\"applicationId\":";
+        appendJsonEscaped(std::cout, match.applicationId);
+        std::cout << ",\"score\":" << std::fixed << std::setprecision(6) << match.score
+                  << ",\"nodeCoverage\":" << match.nodeCoverage
+                  << ",\"edgeCoverage\":" << match.edgeCoverage
+                  << ",\"stageConsistency\":" << match.stageConsistency
+                  << ",\"historicalSuccessRate\":" << match.historicalSuccessRate
+                  << ",\"modelRuns\":" << match.modelRuns
+                  << ",\"matchedNodes\":" << match.matchedNodes
+                  << ",\"matchedEdges\":" << match.matchedEdges << '}';
+    }
+    std::cout << "],\"predictions\":[";
+    for (size_t i = 0; i < predictions.size(); ++i) {
+        if (i != 0) std::cout << ',';
+        const auto& prediction = predictions[i];
+        std::cout << "{\"event\":";
+        printInitializationEventJson(prediction.event);
+        std::cout << ",\"action\":";
+        appendJsonEscaped(std::cout, mc::initializationActionName(prediction.action));
+        std::cout << ",\"automaticSafe\":" << (prediction.automaticSafe ? "true" : "false")
+                  << ",\"probability\":" << std::fixed << std::setprecision(6)
+                  << prediction.probability
+                  << ",\"confidence\":" << prediction.confidence
+                  << ",\"historicalSuccessRate\":" << prediction.historicalSuccessRate
+                  << ",\"support\":" << prediction.support << ",\"rationale\":";
+        appendJsonEscaped(std::cout, prediction.rationale);
+        std::cout << '}';
+    }
+    std::cout << "]}\n";
+}
+
+int initModelLearn(const Args& args) {
+    if (args.size() < 4) {
+        usage();
+        return 2;
+    }
+    const auto appId = optionValue(args, "--app-id");
+    const auto modelsPath = optionValue(args, "--models");
+    if (!modelsPath.has_value()) {
+        std::cerr << "error: init-model learn requires --models FILE\n";
+        return 2;
+    }
+    std::ifstream stream(args[3], std::ios::binary);
+    if (!stream) {
+        std::cerr << "error: could not open initialization log: " << args[3] << '\n';
+        return 1;
+    }
+    mc::InitializationModelDatabase database;
+    if (!loadInitializationModelsIfPresent(database, *modelsPath)) {
+        std::cerr << "error: invalid initialization model database: " << *modelsPath << '\n';
+        return 1;
+    }
+    mc::InitializationTraceRecorder recorder;
+    recorder.begin(appId.value_or("unknown"), hasFlag(args, "--headless"));
+    uint64_t lines = 0;
+    uint64_t traced = 0;
+    std::string line;
+    while (std::getline(stream, line)) {
+        ++lines;
+        if (recorder.ingestLogLine(line)) ++traced;
+    }
+    if (!stream.eof()) {
+        std::cerr << "error: initialization log could not be read completely\n";
+        return 1;
+    }
+    std::optional<mc::InitializationOutcome> forcedOutcome;
+    if (const auto value = optionValue(args, "--outcome")) {
+        mc::InitializationOutcome parsed;
+        if (!mc::parseInitializationOutcome(*value, parsed)) {
+            std::cerr << "error: invalid --outcome value: " << *value << '\n';
+            return 2;
+        }
+        forcedOutcome = parsed;
+    }
+    const auto run = recorder.finish(forcedOutcome);
+    if (run.applicationId.empty() || run.applicationId == "unknown") {
+        std::cerr << "error: trace has no bundle identity; pass --app-id ID\n";
+        return 2;
+    }
+    if (traced == 0 || run.events.size() <= 1) {
+        std::cerr << "error: log contains no compatibility-relevant initialization evidence\n";
+        return 1;
+    }
+    if (!database.observe(run) || !database.save(*modelsPath)) {
+        std::cerr << "error: could not merge/write initialization model database\n";
+        return 1;
+    }
+    std::cout << "processed=" << lines << " traced=" << traced
+              << " first-use-events=" << run.events.size()
+              << " app=" << run.applicationId
+              << " version=" << (run.applicationVersion.empty() ? "unknown" : run.applicationVersion)
+              << " outcome=" << mc::initializationOutcomeName(run.outcome)
+              << " applications=" << database.applications().size()
+              << " runs=" << database.totalRuns() << '\n';
+    return 0;
+}
+
+int initModelPredict(const Args& args) {
+    if (args.size() < 4) {
+        usage();
+        return 2;
+    }
+    const auto modelsPath = optionValue(args, "--models");
+    if (!modelsPath.has_value()) {
+        std::cerr << "error: init-model predict requires --models FILE\n";
+        return 2;
+    }
+    mc::InitializationModelDatabase database;
+    if (!database.load(*modelsPath)) {
+        std::cerr << "error: invalid initialization model database: " << *modelsPath << '\n';
+        return 1;
+    }
+    std::ifstream stream(args[3], std::ios::binary);
+    if (!stream) {
+        std::cerr << "error: could not open initialization log: " << args[3] << '\n';
+        return 1;
+    }
+    mc::InitializationTraceRecorder recorder;
+    recorder.begin(optionValue(args, "--app-id").value_or("oracle-query"),
+                   hasFlag(args, "--headless"));
+    uint64_t traced = 0;
+    std::string line;
+    while (std::getline(stream, line)) {
+        if (recorder.ingestLogLine(line)) ++traced;
+    }
+    if (!stream.eof() || traced == 0) {
+        std::cerr << "error: log contains no readable initialization evidence\n";
+        return 1;
+    }
+    const auto run = recorder.snapshot();
+    const size_t limit = boundedSizeOption(args, "--limit", 8, 100);
+    const size_t neighbors = boundedSizeOption(args, "--neighbors", 8, 100);
+    const auto matches = database.nearest(run, neighbors);
+    const auto predictions = database.predictNext(run, limit, neighbors);
+    if (hasFlag(args, "--json")) {
+        printInitializationOracleJson(run, matches, predictions);
+        return 0;
+    }
+    std::cout << "trace-events=" << run.events.size() << " model-runs=" << database.totalRuns()
+              << " model-applications=" << database.applications().size() << "\n\nNearest initialization models:\n";
+    for (const auto& match : matches) {
+        std::cout << "- " << match.applicationId << " score=" << std::fixed << std::setprecision(3)
+                  << match.score << " nodes=" << match.matchedNodes
+                  << " edges=" << match.matchedEdges
+                  << " success=" << match.historicalSuccessRate
+                  << " runs=" << match.modelRuns << '\n';
+    }
+    std::cout << "\nPredicted next compatibility units:\n";
+    for (const auto& prediction : predictions) {
+        std::cout << "- [" << mc::initializationEventKindName(prediction.event.kind) << "] "
+                  << prediction.event.component;
+        if (!prediction.event.subject.empty() &&
+            prediction.event.subject != prediction.event.component) {
+            std::cout << " :: " << prediction.event.subject;
+        }
+        std::cout << " action=" << mc::initializationActionName(prediction.action)
+                  << (prediction.automaticSafe ? "[safe]" : "[review]")
+                  << " probability=" << std::fixed << std::setprecision(3)
+                  << prediction.probability << " confidence=" << prediction.confidence
+                  << " support=" << prediction.support
+                  << " historical-success=" << prediction.historicalSuccessRate << '\n';
+    }
+    return 0;
+}
+
+int initModelInspect(const Args& args) {
+    if (args.size() < 4) {
+        usage();
+        return 2;
+    }
+    mc::InitializationModelDatabase database;
+    if (!database.load(args[3])) {
+        std::cerr << "error: invalid initialization model database: " << args[3] << '\n';
+        return 1;
+    }
+    if (hasFlag(args, "--json")) {
+        std::cout << "{\"runs\":" << database.totalRuns()
+                  << ",\"applications\":[";
+        size_t index = 0;
+        for (const auto& [id, model] : database.applications()) {
+            if (index++ != 0) std::cout << ',';
+            std::cout << "{\"applicationId\":";
+            appendJsonEscaped(std::cout, id);
+            std::cout << ",\"runs\":" << model.runs
+                      << ",\"successfulRuns\":" << model.successfulRuns
+                      << ",\"failedRuns\":" << model.failedRuns
+                      << ",\"headlessRuns\":" << model.headlessRuns
+                      << ",\"versions\":" << model.versions.size()
+                      << ",\"nodes\":" << model.nodes.size()
+                      << ",\"edges\":" << model.edges.size() << '}';
+        }
+        std::cout << "]}\n";
+        return 0;
+    }
+    std::cout << "runs=" << database.totalRuns()
+              << " applications=" << database.applications().size() << '\n';
+    for (const auto& [id, model] : database.applications()) {
+        const uint64_t labeled = model.successfulRuns + model.failedRuns;
+        const double success = labeled == 0 ? 0.5
+            : static_cast<double>(model.successfulRuns + 1) / static_cast<double>(labeled + 2);
+        std::cout << "- " << id << " runs=" << model.runs
+                  << " success=" << std::fixed << std::setprecision(3) << success
+                  << " headless=" << model.headlessRuns
+                  << " versions=" << model.versions.size()
+                  << " nodes=" << model.nodes.size() << " edges=" << model.edges.size() << '\n';
+    }
+    return 0;
+}
+
+int commandInitModel(const Args& args) {
+    if (args.size() < 3) {
+        usage();
+        return 2;
+    }
+    if (args[2] == "learn") return initModelLearn(args);
+    if (args[2] == "predict") return initModelPredict(args);
+    if (args[2] == "inspect") return initModelInspect(args);
+    usage();
+    return 2;
 }
 
 int commandBenchmark(const Args& args) {
@@ -620,6 +887,7 @@ int main(int argc, char** argv) {
     if (args[1] == "suggest") return commandAnalyze(args, true);
     if (args[1] == "learn") return commandLearn(args);
     if (args[1] == "knowledge") return commandKnowledge(args);
+    if (args[1] == "init-model") return commandInitModel(args);
     if (args[1] == "registry") return commandRegistry(args);
     if (args[1] == "benchmark") return commandBenchmark(args);
     if (args[1] == "build") return commandBuild(args);

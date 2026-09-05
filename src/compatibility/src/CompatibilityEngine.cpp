@@ -248,11 +248,76 @@ core::Status CompatibilityEngine::analyze(const std::string& bundlePath,
 bool CompatibilityEngine::ingestLogLine(std::string_view line) {
     std::lock_guard lock(mutex_);
     const bool learned = knowledge_.ingestLogLine(line);
+    const bool traced = initializationTrace_.active() && initializationTrace_.ingestLogLine(line);
     if (learned) {
         ++stats_.learnedLines;
         stats_.knowledgeEntries = knowledge_.entries().size();
     }
-    return learned;
+    if (traced) ++stats_.initializationTraceLines;
+    return learned || traced;
+}
+
+void CompatibilityEngine::beginInitializationRun(std::string applicationId, bool headless) {
+    std::lock_guard lock(mutex_);
+    initializationTrace_.begin(std::move(applicationId), headless);
+}
+
+bool CompatibilityEngine::finishInitializationRun(
+    std::optional<InitializationOutcome> outcome, InitializationRun* completedRun) {
+    std::lock_guard lock(mutex_);
+    if (!initializationTrace_.active()) return false;
+    InitializationRun run = initializationTrace_.finish(outcome);
+    if (completedRun != nullptr) *completedRun = run;
+    if (!initializationModels_.observe(run)) return false;
+    stats_.initializationModelApplications = initializationModels_.applications().size();
+    stats_.initializationModelRuns = initializationModels_.totalRuns();
+    return true;
+}
+
+InitializationRun CompatibilityEngine::initializationTraceSnapshot() const {
+    std::lock_guard lock(mutex_);
+    return initializationTrace_.snapshot();
+}
+
+std::vector<InitializationModelMatch> CompatibilityEngine::initializationMatches(size_t limit) const {
+    std::lock_guard lock(mutex_);
+    if (!initializationTrace_.active()) return {};
+    return initializationModels_.nearest(initializationTrace_.snapshot(), limit);
+}
+
+std::vector<InitializationNextPrediction> CompatibilityEngine::initializationPredictions(
+    size_t limit, size_t neighborLimit) const {
+    std::lock_guard lock(mutex_);
+    if (!initializationTrace_.active()) return {};
+    return initializationModels_.predictNext(initializationTrace_.snapshot(), limit, neighborLimit);
+}
+
+bool CompatibilityEngine::loadInitializationModels(const std::filesystem::path& path) {
+    InitializationModelDatabase loaded;
+    if (!loaded.load(path)) return false;
+    std::lock_guard lock(mutex_);
+    initializationModels_ = std::move(loaded);
+    stats_.initializationModelApplications = initializationModels_.applications().size();
+    stats_.initializationModelRuns = initializationModels_.totalRuns();
+    return true;
+}
+
+bool CompatibilityEngine::saveInitializationModels(const std::filesystem::path& path) const {
+    std::lock_guard lock(mutex_);
+    return initializationModels_.save(path);
+}
+
+void CompatibilityEngine::clearInitializationModels() {
+    std::lock_guard lock(mutex_);
+    initializationModels_.clear();
+    initializationTrace_.clear();
+    stats_.initializationModelApplications = 0;
+    stats_.initializationModelRuns = 0;
+}
+
+InitializationModelDatabase CompatibilityEngine::initializationModelsSnapshot() const {
+    std::lock_guard lock(mutex_);
+    return initializationModels_;
 }
 
 bool CompatibilityEngine::loadKnowledge(const std::filesystem::path& path) {
@@ -301,6 +366,8 @@ CompatibilityEngineStats CompatibilityEngine::stats() const {
     result.cacheEntries = cache_.size();
     result.knowledgeEntries = knowledge_.entries().size();
     result.semanticContracts = semanticRegistry_.size();
+    result.initializationModelApplications = initializationModels_.applications().size();
+    result.initializationModelRuns = initializationModels_.totalRuns();
     return result;
 }
 

@@ -312,6 +312,111 @@ class ShimgenTests(unittest.TestCase):
         self.assertEqual(candidate["fallbackPolicy"], "null")
 
 
+    def test_host_exact_nsstring_data_is_promoted_and_removed_from_semantic_review(self) -> None:
+        report = {"imports": [{
+            "symbol": "_NSAboutPanelOptionApplicationIcon",
+            "provider": "AppKit",
+            "runtimeProvider": "MosaicAppKitCompat",
+            "kind": "data-or-constant",
+            "status": "required-missing",
+            "abi": {
+                "declarationKind": "data",
+                "type": "NSString *const",
+                "spelledType": "NSAboutPanelOption const",
+                "component": "AppKit",
+            },
+            "semanticProfile": {
+                "behaviorClass": "constant-value",
+                "requiresContract": True,
+                "risk": "medium",
+            },
+        }]}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            oracle = root / "oracle.py"
+            oracle.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "print(json.dumps({'schemaVersion': 1, 'symbol': sys.argv[2], "
+                "'kind': 'nsstring', 'value': 'ApplicationIcon', "
+                "'runtime': 'macOS test', 'framework': 'AppKit', 'trust': 'host-exact'}))\n",
+                encoding="utf-8",
+            )
+            oracle.chmod(0o755)
+            output = root / "generated"
+            result = shimgen.generate(report, output, data_oracle=oracle)
+            source = (output / "MosaicAppKitCompat.generated.m").read_text()
+            semantic = (output / "SEMANTIC_REVIEW.md").read_text()
+            observations = __import__("json").loads((output / "data-observations.json").read_text())
+            providers = __import__("json").loads((output / "providers.json").read_text())
+
+        self.assertEqual(result, (1, 1, 0))
+        self.assertIn('NSAboutPanelOptionApplicationIcon = @"ApplicationIcon";', source)
+        self.assertNotIn("`_NSAboutPanelOptionApplicationIcon`", semantic)
+        self.assertEqual(observations["observations"][0]["trust"], "host-exact")
+        self.assertEqual(observations["observations"][0]["component"], "AppKit")
+        self.assertEqual(providers[0]["hostExactDataExportCount"], 1)
+
+    def test_bad_data_oracle_output_falls_back_to_null_and_review(self) -> None:
+        report = {"imports": [{
+            "symbol": "_NSExampleConstant",
+            "provider": "AppKit",
+            "runtimeProvider": "MosaicAppKitCompat",
+            "kind": "data-or-constant",
+            "status": "required-missing",
+            "abi": {
+                "declarationKind": "data", "type": "NSString *",
+                "spelledType": "NSString *", "component": "AppKit",
+            },
+            "semanticProfile": {"requiresContract": True, "risk": "medium"},
+        }]}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            oracle = root / "oracle.py"
+            oracle.write_text(
+                "#!/usr/bin/env python3\n"
+                "print('\"not-the-contract\"')\n", encoding="utf-8")
+            oracle.chmod(0o755)
+            output = root / "generated"
+            shimgen.generate(report, output, data_oracle=oracle)
+            source = (output / "MosaicAppKitCompat.generated.m").read_text()
+            semantic = (output / "SEMANTIC_REVIEW.md").read_text()
+            observations = __import__("json").loads((output / "data-observations.json").read_text())
+
+        self.assertIn("NSExampleConstant = NULL;", source)
+        self.assertIn("`_NSExampleConstant`", semantic)
+        self.assertEqual(observations["observations"], [])
+        self.assertEqual(len(observations["failures"]), 1)
+
+    def test_data_oracle_is_not_called_without_exact_nsstring_sdk_abi(self) -> None:
+        record = {
+            "symbol": "_NSLooksLikeAString",
+            "provider": "AppKit",
+            "runtimeProvider": "MosaicAppKitCompat",
+            "kind": "data-or-constant",
+            "status": "required-missing",
+            "abi": {
+                "declarationKind": "data", "type": "void *",
+                "spelledType": "void *", "component": "AppKit",
+            },
+            "semanticProfile": {"requiresContract": True, "risk": "medium"},
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            marker = root / "CALLED"
+            oracle = root / "oracle.py"
+            oracle.write_text(
+                "#!/usr/bin/env python3\n"
+                f"open({str(marker)!r}, 'w').write('called')\n", encoding="utf-8")
+            oracle.chmod(0o755)
+            output = root / "generated"
+            shimgen.generate({"imports": [record]}, output, data_oracle=oracle)
+            source = (output / "MosaicAppKitCompat.generated.m").read_text()
+
+        self.assertFalse(marker.exists())
+        self.assertIn("NSLooksLikeAString = NULL;", source)
+
+
 
 if __name__ == "__main__":
     unittest.main()

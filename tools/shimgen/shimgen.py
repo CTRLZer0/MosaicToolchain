@@ -14,6 +14,7 @@ import argparse
 import collections
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Iterable
@@ -75,6 +76,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--include-optional",
         action="store_true",
         help="also generate weak/optional imports (off by default so guest feature detection remains intact)",
+    )
+    parser.add_argument(
+        "--data-oracle",
+        type=Path,
+        help=("optional macOS mosaic-objc-oracle executable; only SDK-certified "
+              "NSString data imports may be promoted from NULL to host-exact values"),
     )
     return parser.parse_args(argv)
 
@@ -216,18 +223,112 @@ def generated_class_names(
     return sorted(names)
 
 
+def generated_data_records(
+    records: Iterable[dict[str, object]], excluded: set[str] | None = None
+) -> list[dict[str, object]]:
+    excluded = excluded or set()
+    by_name: dict[str, dict[str, object]] = {}
+    for record in records:
+        if str(record.get("kind")) != "data-or-constant":
+            continue
+        name = source_identifier(str(record.get("symbol", "")))
+        if name is None or name in excluded:
+            continue
+        by_name.setdefault(name, record)
+    return [by_name[name] for name in sorted(by_name)]
+
+
 def generated_data_names(
     records: Iterable[dict[str, object]], excluded: set[str] | None = None
 ) -> list[str]:
-    excluded = excluded or set()
-    names = {
-        name
-        for record in records
-        if str(record.get("kind")) == "data-or-constant"
-        for name in [source_identifier(str(record.get("symbol", "")))]
-        if name is not None and name not in excluded
-    }
-    return sorted(names)
+    return [
+        source_identifier(str(record.get("symbol", ""))) or ""
+        for record in generated_data_records(records, excluded)
+    ]
+
+
+def _normalized_data_type(type_name: str) -> str:
+    value = re.sub(r"\b_(?:Nullable|Nonnull|Null_unspecified)\b", "", type_name)
+    value = re.sub(r"\b(?:const|volatile|restrict|__restrict)\b", "", value)
+    value = re.sub(r"\s*\*\s*", " *", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def nsstring_data_oracle_candidate(record: dict[str, object]) -> tuple[str, str] | None:
+    """Return (component, symbol) only for an SDK-certified NSString data import."""
+    if str(record.get("kind")) != "data-or-constant":
+        return None
+    abi = record.get("abi")
+    if not isinstance(abi, dict) or abi.get("declarationKind") != "data":
+        return None
+    type_names = [str(abi.get("type", "")), str(abi.get("spelledType", ""))]
+    if not any(_normalized_data_type(value) == "NSString *" for value in type_names if value):
+        return None
+    component = str(abi.get("component", ""))
+    symbol = str(record.get("symbol", ""))
+    if not component or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", component):
+        return None
+    if source_identifier(symbol) is None:
+        return None
+    return component, symbol
+
+
+def observe_nsstring_data(
+    records: Iterable[dict[str, object]], oracle: Path | None, *, timeout: float = 5.0,
+) -> tuple[dict[tuple[str, str], dict[str, object]], list[dict[str, object]]]:
+    """Observe exact NSString constants on macOS without making generation depend on success."""
+    observations: dict[tuple[str, str], dict[str, object]] = {}
+    failures: list[dict[str, object]] = []
+    if oracle is None:
+        return observations, failures
+    if not oracle.is_file():
+        raise ValueError(f"data oracle is not a file: {oracle}")
+    candidates = sorted({
+        candidate for record in records
+        for candidate in [nsstring_data_oracle_candidate(record)]
+        if candidate is not None
+    })
+    for component, symbol in candidates:
+        command = [str(oracle), "resolve-data", symbol, "--kind", "nsstring",
+                   "--framework", component]
+        try:
+            process = subprocess.run(
+                command, capture_output=True, text=True, timeout=timeout, check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            failures.append({"component": component, "symbol": symbol, "error": str(error)})
+            continue
+        if process.returncode != 0:
+            error = (process.stderr or f"oracle exited {process.returncode}").strip()
+            failures.append({"component": component, "symbol": symbol, "error": error[:1000]})
+            continue
+        try:
+            payload = json.loads(process.stdout)
+        except json.JSONDecodeError as error:
+            failures.append({"component": component, "symbol": symbol, "error": f"invalid JSON: {error}"})
+            continue
+        if not isinstance(payload, dict) or (
+            payload.get("schemaVersion") != 1 or payload.get("symbol") != symbol or
+            payload.get("kind") != "nsstring" or payload.get("trust") != "host-exact" or
+            not isinstance(payload.get("value"), str)
+        ):
+            failures.append({"component": component, "symbol": symbol,
+                             "error": "oracle output did not satisfy the host-exact NSString contract"})
+            continue
+        observation = dict(payload)
+        observation["component"] = component
+        observations[(component, symbol)] = observation
+    return observations, failures
+
+
+def data_observation(
+    record: dict[str, object], observations: dict[tuple[str, str], dict[str, object]],
+) -> dict[str, object] | None:
+    candidate = nsstring_data_oracle_candidate(record)
+    return observations.get(candidate) if candidate is not None else None
+
+
+def objc_string_literal(value: str) -> str:
+    return "@" + json.dumps(value, ensure_ascii=False)
 
 
 SAFE_FUNCTION_RETURN_ABIS = {"void", "integer", "pointer", "floating"}
@@ -334,6 +435,7 @@ def record_requires_review(record: dict[str, object], existing_functions: set[st
 def record_requires_semantic_review(
     record: dict[str, object], existing_classes: set[str], existing_data: set[str],
     existing_functions: set[str],
+    observations: dict[tuple[str, str], dict[str, object]] | None = None,
 ) -> bool:
     profile = record.get("semanticProfile")
     if not isinstance(profile, dict) or not profile.get("requiresContract", True):
@@ -347,7 +449,9 @@ def record_requires_semantic_review(
     if identifier is None:
         return False
     if kind == "data-or-constant":
-        return identifier not in existing_data
+        if identifier in existing_data:
+            return False
+        return data_observation(record, observations or {}) is None
     if kind == "function-or-unknown":
         return bool(generated_function_records([record], existing_functions))
     return False
@@ -442,9 +546,12 @@ def source_for(
     existing_classes: set[str] | None = None,
     existing_data: set[str] | None = None,
     existing_functions: set[str] | None = None,
+    observations: dict[tuple[str, str], dict[str, object]] | None = None,
 ) -> str:
+    observations = observations or {}
     classes = generated_class_names(records, existing_classes)
-    data = generated_data_names(records, existing_data)
+    data_records = generated_data_records(records, existing_data)
+    data = [source_identifier(str(record.get("symbol", ""))) or "" for record in data_records]
     functions = generated_function_records(records, existing_functions)
     lines = [HEADER]
     lines.extend(["#import <Foundation/Foundation.h>"])
@@ -467,11 +574,19 @@ def source_for(
             ])
         lines.append("")
     if data:
-        lines.append("/* Pointer-sized data exports; promote known values to typed APIs. */")
-        for name in data:
+        lines.append("/* Pointer-sized data exports; host-exact values require SDK ABI + oracle evidence. */")
+        for record in data_records:
+            name = source_identifier(str(record.get("symbol", ""))) or ""
+            observation = data_observation(record, observations)
+            initializer = (objc_string_literal(str(observation["value"]))
+                           if observation is not None else "NULL")
+            if observation is not None:
+                lines.append(
+                    f"/* host-exact {observation.get('runtime', 'macOS')} "
+                    f"component={observation.get('component', '')} */")
             lines.append(
                 f'__attribute__((used, visibility("default"))) '
-                f"{data_declaration(name)} = NULL;"
+                f"{data_declaration(name)} = {initializer};"
             )
         lines.append("")
     if functions:
@@ -531,9 +646,10 @@ def generate(
     report: dict[str, object],
     out_dir: Path,
     existing_sources: Iterable[Path] = (),
-    *, include_optional: bool = False,
+    *, include_optional: bool = False, data_oracle: Path | None = None,
 ) -> tuple[int, int, int]:
     records = missing_records(report, include_optional=include_optional)
+    observations, observation_failures = observe_nsstring_data(records, data_oracle)
     existing_classes, existing_data, existing_functions = existing_symbols(existing_sources)
     grouped: dict[str, list[dict[str, object]]] = collections.defaultdict(list)
     for record in records:
@@ -554,7 +670,7 @@ def generate(
     for shim in sorted(shims):
         shim_records = grouped.get(shim, [])
         source = source_for(
-            shim, shim_records, existing_classes, existing_data, existing_functions)
+            shim, shim_records, existing_classes, existing_data, existing_functions, observations)
         source_path = out_dir / source_name(shim)
         source_path.write_text(source, encoding="utf-8")
         function_fallbacks = generated_function_records(shim_records, existing_functions)
@@ -567,7 +683,7 @@ def generate(
         semantic_records = deduplicate_semantic_records([
             record for record in shim_records
             if record_requires_semantic_review(
-                record, existing_classes, existing_data, existing_functions)
+                record, existing_classes, existing_data, existing_functions, observations)
         ])
         semantic_review.extend(semantic_records)
         generated += safe_count
@@ -578,6 +694,9 @@ def generate(
                 "safeExportCount": safe_count,
                 "loaderSafeExportCount": safe_count,
                 "abiFunctionFallbackCount": len(function_fallbacks),
+                "hostExactDataExportCount": sum(
+                    1 for record in generated_data_records(shim_records, existing_data)
+                    if data_observation(record, observations) is not None),
                 "semanticPendingCount": len(semantic_records),
                 "typedPendingCount": typed_count,
             })
@@ -592,6 +711,15 @@ def generate(
     (out_dir / "semantic-candidates.json").write_text(
         json.dumps(semantic_candidates(semantic_review), indent=2, sort_keys=True) + "\n",
         encoding="utf-8")
+    observation_manifest = {
+        "schemaVersion": 1,
+        "oracle": str(data_oracle) if data_oracle is not None else None,
+        "observations": [observations[key] for key in sorted(observations)],
+        "failures": observation_failures,
+    }
+    (out_dir / "data-observations.json").write_text(
+        json.dumps(observation_manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8")
     (out_dir / "providers.json").write_text(
         json.dumps(provider_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -603,7 +731,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         report = {"imports": []} if args.empty else read_report(args.diff)
         total, generated, review = generate(
-            report, args.out_dir, args.existing_source, include_optional=args.include_optional)
+            report, args.out_dir, args.existing_source, include_optional=args.include_optional,
+            data_oracle=args.data_oracle)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"mosaic-shimgen: {error}", file=sys.stderr)
         return 2

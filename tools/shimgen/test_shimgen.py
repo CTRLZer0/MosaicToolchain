@@ -184,6 +184,134 @@ class ShimgenTests(unittest.TestCase):
         mu_source = output / "MU.generated.m"
         self.assertTrue(not mu_source.exists() or "kSecOIDX509V1SubjectName" not in mu_source.read_text(encoding="utf-8"))
 
+    def test_abi_safe_function_is_logged_and_kept_semantically_pending(self) -> None:
+        report = {
+            "imports": [{
+                "symbol": "_QueryThing",
+                "provider": "AppKit",
+                "runtimeProvider": "MosaicAppKitCompat",
+                "kind": "function-or-unknown",
+                "status": "required-missing",
+                "abi": {
+                    "declarationKind": "function",
+                    "type": "BOOL (id)",
+                    "returnABI": "integer",
+                },
+                "semanticProfile": {
+                    "behaviorClass": "query-or-factory",
+                    "risk": "medium",
+                    "requiresContract": True,
+                    "reason": "ABI does not define the returned value.",
+                },
+            }]
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            total, generated, review = shimgen.generate(report, output)
+            source = (output / "MosaicAppKitCompat.generated.m").read_text()
+            semantic = (output / "SEMANTIC_REVIEW.md").read_text()
+            providers = (output / "providers.json").read_text()
+        self.assertEqual((total, generated, review), (1, 1, 0))
+        self.assertIn("[MosaicGeneratedFallback] provider=MosaicAppKitCompat symbol=_QueryThing", source)
+        self.assertIn("_Atomic int", source)
+        self.assertIn("`_QueryThing`", semantic)
+        self.assertIn('"semanticPendingCount": 1', providers)
+
+    def test_manual_function_suppresses_loader_and_semantic_generation(self) -> None:
+        report = {
+            "imports": [{
+                "symbol": "_QueryThing",
+                "runtimeProvider": "MosaicAppKitCompat",
+                "kind": "function-or-unknown",
+                "status": "required-missing",
+                "abi": {"declarationKind": "function", "type": "BOOL (void)", "returnABI": "integer"},
+                "semanticProfile": {"requiresContract": True, "risk": "medium"},
+            }]
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            existing = root / "manual.m"
+            existing.write_text("int QueryThing(void) { return 1; }\n")
+            output = root / "generated"
+            total, generated, review = shimgen.generate(report, output, [existing])
+            semantic = (output / "SEMANTIC_REVIEW.md").read_text()
+        self.assertEqual((total, generated, review), (1, 0, 0))
+        self.assertNotIn("_QueryThing", semantic)
+
+
+    def test_optional_imports_are_not_generated_unless_explicitly_requested(self) -> None:
+        report = {"imports": [{
+            "symbol": "_kOptionalFeature",
+            "runtimeProvider": "MZ",
+            "kind": "data-or-constant",
+            "status": "optional-missing",
+        }]}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            default_out = root / "default"
+            explicit_out = root / "explicit"
+            self.assertEqual(shimgen.generate(report, default_out), (0, 0, 0))
+            self.assertNotIn(
+                "kOptionalFeature", (default_out / "MZ.generated.m").read_text())
+            self.assertEqual(
+                shimgen.generate(report, explicit_out, include_optional=True), (1, 1, 0))
+            self.assertIn(
+                "kOptionalFeature", (explicit_out / "MZ.generated.m").read_text())
+
+
+    def test_status_function_fallback_fails_closed(self) -> None:
+        record = {
+            "symbol": "_DoThing",
+            "runtimeProvider": "MJ",
+            "kind": "function-or-unknown",
+            "status": "required-missing",
+            "abi": {
+                "declarationKind": "function",
+                "type": "OSStatus (CFTypeRef, void **)",
+                "returnABI": "integer",
+                "hasOutputPointer": True,
+            },
+            "semanticProfile": {"requiresContract": True, "risk": "high"},
+        }
+        self.assertEqual(shimgen.function_fallback_policy(record)[0], "fail-closed")
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            shimgen.generate({"imports": [record]}, output)
+            source = (output / "MJ.generated.m").read_text()
+        self.assertIn("policy=fail-closed", source)
+        self.assertIn("(intptr_t)-4", source)
+        self.assertNotIn("return (uintptr_t)0;", source)
+
+    def test_semantic_candidate_is_abi_only_and_non_executable(self) -> None:
+        record = {
+            "symbol": "_QueryThing",
+            "provider": "CoreServices",
+            "runtimeProvider": "MJ",
+            "kind": "function-or-unknown",
+            "status": "required-missing",
+            "abi": {
+                "declarationKind": "function",
+                "type": "CFTypeRef (void)",
+                "returnABI": "pointer",
+            },
+            "semanticProfile": {
+                "behaviorClass": "query-or-factory",
+                "risk": "medium",
+                "requiresContract": True,
+            },
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            shimgen.generate({"imports": [record]}, output)
+            import json
+            candidate = json.loads(
+                (output / "semantic-candidates.json").read_text())["candidates"][0]
+        self.assertEqual(candidate["trust"], "abi-only")
+        self.assertEqual(candidate["strategy"], "unsupported")
+        self.assertFalse(candidate["executableSemanticContract"])
+        self.assertEqual(candidate["fallbackPolicy"], "null")
+
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -49,12 +49,32 @@ struct CompatibilityEngineStats {
     size_t packsRejected = 0;
 };
 
+enum class CompatibilityPredictionOutcome : uint8_t {
+    Blocked,
+    Risky,
+    StaticReady,
+    RuntimeObserved,
+};
+
+struct CompatibilityPrediction {
+    CompatibilityPredictionOutcome outcome = CompatibilityPredictionOutcome::Risky;
+    uint32_t readinessScore = 0;
+    double confidence = 0.0;
+    uint64_t runtimeSuccessEvidence = 0;
+    uint64_t runtimeFailureEvidence = 0;
+    std::vector<std::string> blockers;
+    std::vector<std::string> risks;
+};
+
 struct CompatibilityEngineResult {
     CompatibilityReport report;
     std::vector<CompatibilitySuggestion> suggestions;
+    CompatibilityPrediction prediction;
     uint64_t fingerprint = 0;
     bool cacheHit = false;
 };
+
+const char* compatibilityPredictionOutcomeName(CompatibilityPredictionOutcome outcome) noexcept;
 
 /// Coordinates Mosaic's cold-path compatibility intelligence. ABI discovery,
 /// runtime evidence and semantic behavior intentionally remain distinct:
@@ -98,6 +118,9 @@ private:
     static uint64_t fingerprintBundle(const std::filesystem::path& bundlePath);
     static void appendStaticSuggestions(const CompatibilityReport& report,
                                         std::vector<CompatibilitySuggestion>& suggestions);
+    static CompatibilityPrediction predict(
+        const CompatibilityReport& report,
+        const std::vector<CompatibilityKnowledgeEntry>& knowledge);
     void trimCacheLocked();
 
     CompatibilityEngineOptions options_;

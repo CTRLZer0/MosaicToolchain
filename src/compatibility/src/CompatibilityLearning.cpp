@@ -195,6 +195,7 @@ bool parseObservationKind(std::string_view value, RuntimeObservationKind& out) {
                             RuntimeObservationKind::MissingSemanticContract,
                             RuntimeObservationKind::SemanticExecutionFault,
                             RuntimeObservationKind::FallbackHit,
+                            RuntimeObservationKind::DynamicLoad,
                             RuntimeObservationKind::LaunchSuccess,
                             RuntimeObservationKind::LaunchFailure,
                             RuntimeObservationKind::Crash}) {
@@ -289,6 +290,33 @@ bool CompatibilityKnowledgeBase::ingestLogLine(std::string_view originalLine) {
         return true;
     }
 
+    const auto dynamicMarker = findInsensitive(originalLine, "[mosaicdynamicload] event=");
+    if (dynamicMarker != std::string_view::npos) {
+        const auto eventPos = findInsensitive(originalLine, "event=");
+        const auto pathPos = findInsensitive(originalLine, " path=");
+        if (eventPos != std::string_view::npos && pathPos != std::string_view::npos) {
+            const size_t eventBegin = eventPos + std::string_view("event=").size();
+            const size_t eventEnd = originalLine.find(' ', eventBegin);
+            std::string event = trimCopy(originalLine.substr(
+                eventBegin, (eventEnd == std::string_view::npos ? originalLine.size() : eventEnd) - eventBegin));
+            const size_t pathBegin = pathPos + std::string_view(" path=").size();
+            size_t pathEnd = originalLine.find(" resolved=", pathBegin);
+            if (pathEnd == std::string_view::npos) pathEnd = originalLine.find(" mode=", pathBegin);
+            if (pathEnd == std::string_view::npos) pathEnd = originalLine.size();
+            std::string subject = trimCopy(originalLine.substr(pathBegin, pathEnd - pathBegin));
+            const std::string component = componentFromInstallName(subject);
+            if (!subject.empty()) {
+                if (event == "request" || event == "fault-in") return false;
+                const auto kind = event == "failed"
+                    ? RuntimeObservationKind::MissingDependency
+                    : RuntimeObservationKind::DynamicLoad;
+                observe({kind, component.empty() ? "unknown" : component, std::move(subject),
+                         trimCopy(originalLine), 1});
+                return true;
+            }
+        }
+    }
+
     const auto selectorMarker = findInsensitive(originalLine, "unrecognized selector");
     if (selectorMarker != std::string_view::npos) {
         std::string component;
@@ -329,6 +357,30 @@ bool CompatibilityKnowledgeBase::ingestLogLine(std::string_view originalLine) {
                      std::move(subject), trimCopy(originalLine), 1});
             return true;
         }
+    }
+
+    const auto generatedFallback = findInsensitive(originalLine, "[mosaicgeneratedfallback]");
+    if (generatedFallback != std::string_view::npos) {
+        std::string component = "generated";
+        std::string subject;
+        const auto providerPos = findInsensitive(originalLine, "provider=");
+        const auto symbolPos = findInsensitive(originalLine, "symbol=");
+        if (providerPos != std::string_view::npos) {
+            const size_t begin = providerPos + std::string_view("provider=").size();
+            const size_t end = originalLine.find(' ', begin);
+            component = trimCopy(originalLine.substr(
+                begin, (end == std::string_view::npos ? originalLine.size() : end) - begin));
+        }
+        if (symbolPos != std::string_view::npos) {
+            const size_t begin = symbolPos + std::string_view("symbol=").size();
+            const size_t end = originalLine.find(' ', begin);
+            subject = trimCopy(originalLine.substr(
+                begin, (end == std::string_view::npos ? originalLine.size() : end) - begin));
+        }
+        if (subject.empty()) subject = trimCopy(originalLine);
+        observe({RuntimeObservationKind::FallbackHit, std::move(component), std::move(subject),
+                 trimCopy(originalLine), 1});
+        return true;
     }
 
     if (findInsensitive(originalLine, "compatibility fallback") != std::string_view::npos ||
@@ -400,6 +452,8 @@ std::vector<CompatibilitySuggestion> CompatibilityKnowledgeBase::suggestions(
                 suggestion.confidence = confidenceFor(entry.hits, 0.46);
                 suggestion.rationale = "A fallback or stub surface was exercised at runtime. Replace it with native forwarding, a verified semantic recipe, or a typed bridge; do not infer success from a non-crashing default return.";
                 break;
+            case RuntimeObservationKind::DynamicLoad:
+                continue;
             case RuntimeObservationKind::LaunchFailure:
             case RuntimeObservationKind::Crash:
                 suggestion.kind = CompatibilitySuggestionKind::StabilityInvestigation;
@@ -533,6 +587,7 @@ const char* runtimeObservationKindName(RuntimeObservationKind kind) noexcept {
         case RuntimeObservationKind::MissingSemanticContract: return "missing-semantic-contract";
         case RuntimeObservationKind::SemanticExecutionFault: return "semantic-execution-fault";
         case RuntimeObservationKind::FallbackHit: return "fallback-hit";
+        case RuntimeObservationKind::DynamicLoad: return "dynamic-load";
         case RuntimeObservationKind::LaunchSuccess: return "launch-success";
         case RuntimeObservationKind::LaunchFailure: return "launch-failure";
         case RuntimeObservationKind::Crash: return "crash";

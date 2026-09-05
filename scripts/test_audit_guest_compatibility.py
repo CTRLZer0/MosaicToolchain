@@ -432,6 +432,72 @@ Load command 2
             ("required-missing", None),
         )
 
+    def test_function_abi_profile_tracks_parameters_callbacks_and_variadics(self) -> None:
+        profile = audit.function_abi_profile(
+            "OSStatus (CFTypeRef, void (^ _Nullable)(int), char **, ...)"
+        )
+        self.assertEqual(profile["returnABI"], "integer")
+        self.assertEqual(profile["parameterCount"], 3)
+        self.assertTrue(profile["variadic"])
+        self.assertTrue(profile["hasCallback"])
+        self.assertTrue(profile["hasOutputPointer"])
+        self.assertEqual(profile["parameterABI"], ["pointer", "pointer", "pointer"])
+
+    def test_semantic_profile_never_confuses_abi_with_behavior(self) -> None:
+        declaration = {
+            "declarationKind": "function",
+            "returnABI": "pointer",
+            "hasCallback": False,
+            "hasOutputPointer": False,
+        }
+        profile = audit.semantic_profile("_CreateWidget", declaration)
+        self.assertEqual(profile["ownership"], "retained")
+        self.assertEqual(profile["behaviorClass"], "query-or-factory")
+        self.assertTrue(profile["requiresContract"])
+        self.assertEqual(profile["risk"], "high")
+
+    def test_dynamic_load_candidates_and_runtime_trace_are_reconciled(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "guest"
+            binary.write_bytes(
+                b"\xcf\xfa\xed\xfe"
+                b"@rpath/PlugIns/Optional.framework/Optional\x00"
+                b"/usr/lib/libAlreadyLinked.dylib\x00"
+            )
+            log = root / "run.log"
+            log.write_text(
+                "[MosaicDynamicLoad] event=request path=@rpath/PlugIns/Optional.framework/Optional "
+                "resolved=/Guest/Optional.framework/Optional mode=0x2\n"
+                "[MosaicDynamicLoad] event=loaded path=@rpath/PlugIns/Optional.framework/Optional "
+                "resolved=/Guest/Optional.framework/Optional mode=0x2\n"
+            )
+            coverage = audit.dynamic_load_coverage(
+                [binary], root, {"libAlreadyLinked.dylib", "libAlreadyLinked"}, log
+            )
+        self.assertEqual(len(coverage["staticCandidates"]), 1)
+        self.assertEqual(coverage["unobservedCandidates"], [])
+        self.assertEqual(coverage["runtimeEvents"], 2)
+        self.assertEqual(coverage["candidateObservationRatio"], 1.0)
+
+
+    def test_swift_demangle_classifies_metadata_descriptors_and_functions(self) -> None:
+        self.assertEqual(
+            audit.swift_symbol_class("type metadata accessor for SwiftUI.NSHostingView"),
+            "swift-metadata-accessor",
+        )
+        self.assertEqual(
+            audit.swift_symbol_class("nominal type descriptor for SwiftUI.NSHostingView"),
+            "swift-descriptor",
+        )
+        self.assertEqual(
+            audit.swift_symbol_class(
+                "SwiftUI.NSHostingView.__allocating_init(rootView: A) -> SwiftUI.NSHostingView<A>"),
+            "swift-function",
+        )
+        self.assertEqual(audit.symbol_kind("_$s7SwiftUI4TextVMn"), "swift-mangled")
+
+
 
 if __name__ == "__main__":
     unittest.main()

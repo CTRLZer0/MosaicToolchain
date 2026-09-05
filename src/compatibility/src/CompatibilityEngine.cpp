@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <system_error>
 #include <utility>
@@ -225,15 +226,18 @@ core::Status CompatibilityEngine::analyze(const std::string& bundlePath,
     }
 
     std::vector<CompatibilitySuggestion> suggestions;
+    std::vector<CompatibilityKnowledgeEntry> knowledgeSnapshot;
     appendStaticSuggestions(report, suggestions);
     {
         std::lock_guard lock(mutex_);
         mergeSuggestions(suggestions, knowledge_.suggestions(registry_));
+        knowledgeSnapshot = knowledge_.entries();
         stats_.knowledgeEntries = knowledge_.entries().size();
         stats_.semanticContracts = semanticRegistry_.size();
         stats_.cacheEntries = cache_.size();
     }
 
+    out.prediction = predict(report, knowledgeSnapshot);
     out.report = std::move(report);
     out.suggestions = std::move(suggestions);
     out.fingerprint = fingerprint;
@@ -359,6 +363,121 @@ void CompatibilityEngine::appendStaticSuggestions(
         }
     }
     std::sort(suggestions.begin(), suggestions.end(), suggestionLess);
+}
+
+CompatibilityPrediction CompatibilityEngine::predict(
+    const CompatibilityReport& report,
+    const std::vector<CompatibilityKnowledgeEntry>& knowledge) {
+    CompatibilityPrediction prediction;
+    int score = 100;
+
+    if (report.state == CompatibilityState::Unsupported) {
+        prediction.blockers.emplace_back("application profile is unsupported");
+        score -= 35;
+    } else if (report.state == CompatibilityState::PreparationRequired) {
+        prediction.risks.emplace_back("application still requires preparation");
+        score -= 12;
+    } else if (report.state == CompatibilityState::Experimental) {
+        prediction.risks.emplace_back("application profile remains experimental");
+        score -= 8;
+    }
+    if (!report.hasEntryPoint) {
+        prediction.blockers.emplace_back("guest entry point is unavailable");
+        score -= 40;
+    }
+
+    for (const auto& dependency : report.dependencyRecords) {
+        switch (dependency.disposition) {
+            case DependencyDisposition::Missing:
+                prediction.blockers.push_back("missing dependency: " + dependency.installName);
+                score -= 18;
+                break;
+            case DependencyDisposition::Unsupported:
+                prediction.blockers.push_back("unsupported dependency: " + dependency.installName);
+                score -= 22;
+                break;
+            case DependencyDisposition::PreparationRequired:
+                prediction.risks.push_back("dependency requires preparation: " + dependency.installName);
+                score -= 6;
+                break;
+            case DependencyDisposition::CompatibilityFallback:
+                prediction.risks.push_back("compatibility fallback may require semantic verification: " +
+                                           dependency.installName);
+                score -= 5;
+                break;
+            default:
+                break;
+        }
+    }
+
+    uint64_t runtimeSignals = 0;
+    for (const auto& entry : knowledge) {
+        runtimeSignals = runtimeSignals > std::numeric_limits<uint64_t>::max() - entry.hits
+            ? std::numeric_limits<uint64_t>::max() : runtimeSignals + entry.hits;
+        switch (entry.kind) {
+            case RuntimeObservationKind::LaunchSuccess:
+                prediction.runtimeSuccessEvidence += entry.hits;
+                break;
+            case RuntimeObservationKind::LaunchFailure:
+            case RuntimeObservationKind::Crash:
+                prediction.runtimeFailureEvidence += entry.hits;
+                break;
+            case RuntimeObservationKind::SemanticExecutionFault:
+                prediction.runtimeFailureEvidence += entry.hits;
+                prediction.risks.emplace_back("semantic contract execution faults were observed");
+                score -= 10;
+                break;
+            case RuntimeObservationKind::MissingSemanticContract:
+                prediction.risks.emplace_back("exercised APIs are missing semantic contracts");
+                score -= 7;
+                break;
+            case RuntimeObservationKind::FallbackHit:
+                prediction.risks.emplace_back("runtime exercised compatibility fallback behavior");
+                score -= 4;
+                break;
+            default:
+                break;
+        }
+    }
+    if (prediction.runtimeFailureEvidence > prediction.runtimeSuccessEvidence) {
+        prediction.risks.emplace_back("runtime failure evidence currently outweighs successful launches");
+        score -= 12;
+    } else if (prediction.runtimeSuccessEvidence > prediction.runtimeFailureEvidence &&
+               prediction.runtimeSuccessEvidence != 0) {
+        score += 5;
+    }
+
+    prediction.readinessScore = static_cast<uint32_t>(std::clamp(score, 0, 100));
+    double confidence = 0.35;
+    if (!report.dependencyRecords.empty()) confidence += 0.10;
+    if (report.hasEntryPoint) confidence += 0.10;
+    if (runtimeSignals != 0) {
+        confidence += std::min(0.28, std::log2(static_cast<double>(runtimeSignals) + 1.0) * 0.055);
+    }
+    if (prediction.runtimeSuccessEvidence != 0) confidence += 0.08;
+    prediction.confidence = std::min(0.98, confidence);
+
+    if (!prediction.blockers.empty()) {
+        prediction.outcome = CompatibilityPredictionOutcome::Blocked;
+    } else if (prediction.runtimeSuccessEvidence > prediction.runtimeFailureEvidence &&
+               prediction.readinessScore >= 70) {
+        prediction.outcome = CompatibilityPredictionOutcome::RuntimeObserved;
+    } else if (prediction.readinessScore >= 80) {
+        prediction.outcome = CompatibilityPredictionOutcome::StaticReady;
+    } else {
+        prediction.outcome = CompatibilityPredictionOutcome::Risky;
+    }
+    return prediction;
+}
+
+const char* compatibilityPredictionOutcomeName(CompatibilityPredictionOutcome outcome) noexcept {
+    switch (outcome) {
+        case CompatibilityPredictionOutcome::Blocked: return "blocked";
+        case CompatibilityPredictionOutcome::Risky: return "risky";
+        case CompatibilityPredictionOutcome::StaticReady: return "static-ready";
+        case CompatibilityPredictionOutcome::RuntimeObserved: return "runtime-observed";
+    }
+    return "risky";
 }
 
 void CompatibilityEngine::trimCacheLocked() {

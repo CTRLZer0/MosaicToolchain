@@ -36,6 +36,7 @@ enum class RuntimeObservationKind : uint8_t {
     MissingSemanticContract,
     SemanticExecutionFault,
     FallbackHit,
+    DynamicLoad,
     LaunchSuccess,
     LaunchFailure,
     Crash,

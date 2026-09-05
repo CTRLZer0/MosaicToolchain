@@ -95,6 +95,54 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "duplicate"):
                 workflow.load_apps(path)
 
+    def test_runtime_ui_evidence_requires_health_and_surface(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            path.write_text(
+                "14   ExampleApp 0x1037b8b58 main + 224\n"
+                "[MosaicRunner] ui-health-ack token=7\n"
+                "[MosaicHost] guest frame received: /tmp/frame.png\n"
+            )
+            evidence = workflow.runtime_evidence(path, {"ExampleApp"})
+        self.assertTrue(evidence["guestMainObserved"])
+        self.assertTrue(evidence["uiVerified"])
+        self.assertEqual(evidence["phase"], "guest-ui-observed")
+
+    def test_prediction_blocks_known_strong_gaps(self):
+        scan = {
+            "scanComplete": True,
+            "scanErrors": [],
+            "requiredMissing": 4,
+            "optionalMissing": 0,
+            "closureCoverage": {"verified": True, "complete": True},
+            "dynamicLoadCoverage": {"runtimeFailures": [], "unobservedCandidates": [], "runtimeEvents": 0},
+        }
+        runtime = {"phase": "unobserved", "guestMainObserved": False, "uiVerified": False}
+        prediction = workflow.end_to_end_prediction(scan, runtime)
+        self.assertEqual(prediction["outcome"], "blocked")
+        self.assertTrue(any("strong symbol" in value for value in prediction["blockers"]))
+
+    def test_prediction_promotes_observed_healthy_ui_without_calling_it_probability(self):
+        scan = {
+            "scanComplete": True,
+            "scanErrors": [],
+            "requiredMissing": 0,
+            "optionalMissing": 0,
+            "closureCoverage": {"verified": True, "complete": True},
+            "dynamicLoadCoverage": {"runtimeFailures": [], "unobservedCandidates": [], "runtimeEvents": 3},
+        }
+        runtime = {
+            "phase": "guest-ui-observed", "path": "/tmp/run.log",
+            "guestMainObserved": True, "uiVerified": True,
+            "semanticFaults": 0, "semanticMissing": 0, "generatedFallbacks": [],
+        }
+        prediction = workflow.end_to_end_prediction(scan, runtime)
+        self.assertEqual(prediction["outcome"], "end-to-end-observed")
+        self.assertEqual(prediction["readinessScore"], 100)
+        self.assertLessEqual(prediction["confidence"], 0.98)
+        self.assertIn("not a calibrated probability", prediction["meaning"])
+
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -196,13 +196,29 @@ int commandAnalyze(const Args& args, bool suggestionsOnly) {
         appendJsonEscaped(std::cout, result.report.reason);
         std::cout << ",\"fingerprint\":" << result.fingerprint
                   << ",\"cacheHit\":" << (result.cacheHit ? "true" : "false")
+                  << ",\"prediction\":{\"outcome\":";
+        appendJsonEscaped(std::cout, mc::compatibilityPredictionOutcomeName(result.prediction.outcome));
+        std::cout << ",\"readinessScore\":" << result.prediction.readinessScore
+                  << ",\"confidence\":" << std::fixed << std::setprecision(4)
+                  << result.prediction.confidence
+                  << ",\"runtimeSuccessEvidence\":" << result.prediction.runtimeSuccessEvidence
+                  << ",\"runtimeFailureEvidence\":" << result.prediction.runtimeFailureEvidence
+                  << ",\"blockerCount\":" << result.prediction.blockers.size()
+                  << ",\"riskCount\":" << result.prediction.risks.size() << "}"
                   << ",\"suggestions\":";
         printSuggestionsJson(result.suggestions);
         std::cout << "}\n";
         return 0;
     }
 
-    if (!suggestionsOnly) std::cout << result.report.toMarkdown() << '\n';
+    if (!suggestionsOnly) {
+        std::cout << result.report.toMarkdown() << '\n';
+        std::cout << "## End-to-end readiness\n\n"
+                  << "outcome=" << mc::compatibilityPredictionOutcomeName(result.prediction.outcome)
+                  << ", score=" << result.prediction.readinessScore << "/100"
+                  << ", confidence=" << std::fixed << std::setprecision(2)
+                  << result.prediction.confidence << "\n\n";
+    }
     std::cout << "## Compatibility suggestions\n\n";
     if (result.suggestions.empty()) {
         std::cout << "No candidate changes.\n";

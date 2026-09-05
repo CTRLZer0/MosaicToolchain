@@ -74,13 +74,121 @@ def runtime_evidence(path: pathlib.Path | None, guest_images: set[str] | None = 
     else:
         phase = "inconclusive"
     graph = re.search(r"static graph header-only:\s*(\d+) Mach-O", text)
+    dynamic = audit.runtime_dynamic_load_evidence(path)
+    semantic_missing = len(re.findall(r"\[MosaicSemantic\] missing semantic contract", text, re.I))
+    semantic_faults = len(re.findall(r"\[MosaicSemantic\] execution fault", text, re.I))
+    generated_fallbacks = sorted(set(re.findall(
+        r"\[MosaicGeneratedFallback\].*?symbol=([^\s]+)", text)))
+    ui_health_acks = len(re.findall(r"ui-health-ack", text, re.I))
+    ui_surface = bool(re.search(
+        r"__MOSAIC_(?:UI|FRAME|METAL_SURFACE)__|guest frame received|guest Metal surface received",
+        text, re.I))
+    ui_verified = bool(ui_health_acks and ui_surface and not crash)
+    if not crash and ui_verified:
+        phase = "guest-ui-observed"
+    elif not crash and guest_main:
+        phase = "guest-main-observed"
     return {
         "phase": phase, "path": str(path), "sha256": fingerprint(path),
         "runId": run_ids[0] if run_ids else None,
-        "guestMainObserved": guest_main, "uiVerified": False,
+        "guestMainObserved": guest_main, "uiVerified": ui_verified,
+        "uiHealthAcks": ui_health_acks, "uiSurfaceObserved": ui_surface,
+        "semanticMissing": semantic_missing, "semanticFaults": semantic_faults,
+        "generatedFallbacks": generated_fallbacks,
+        "dynamicLoads": dynamic,
         "runtimeGraphImages": int(graph[1]) if graph else None,
         "firstDiagnostic": evidence[0] if evidence else None,
         "evidence": evidence,
+    }
+
+
+def end_to_end_prediction(scan: dict, runtime: dict) -> dict:
+    """Evidence-weighted readiness prediction, not a statistical probability."""
+    blockers: list[str] = []
+    risks: list[str] = []
+    score = 100
+    coverage = scan.get("closureCoverage", {})
+    dynamic = scan.get("dynamicLoadCoverage", {})
+
+    if scan.get("scanErrors"):
+        blockers.append("one or more Mach-O images could not be scanned")
+        score -= 35
+    if coverage.get("verified") is not True:
+        risks.append("dependency graph coverage is unverified")
+        score -= 15
+    elif coverage.get("complete") is False:
+        blockers.append("dependency graph has missing images")
+        score -= 45
+    required = int(scan.get("requiredMissing", 0) or 0)
+    if required:
+        blockers.append(f"{required} strong symbol requirements remain uncovered")
+        score -= min(55, 12 + required // 12)
+    optional = int(scan.get("optionalMissing", 0) or 0)
+    if optional:
+        risks.append(f"{optional} weak/optional symbol requirements remain")
+        score -= min(10, 1 + optional // 80)
+    dynamic_failures = list(dynamic.get("runtimeFailures", []))
+    if dynamic_failures:
+        blockers.append(f"{len(dynamic_failures)} observed dynamic load(s) failed")
+        score -= min(35, 15 + len(dynamic_failures) * 3)
+    unobserved = list(dynamic.get(
+        "unobservedHighConfidenceCandidates", dynamic.get("unobservedCandidates", [])))
+    if unobserved:
+        risks.append(
+            f"{len(unobserved)} high-confidence dynamic-load candidate(s) remain unobserved")
+        score -= min(15, 2 + len(unobserved) // 8)
+
+    runtime_phase = runtime.get("phase", "unobserved")
+    if runtime_phase in {
+        "guest-runtime-crash", "guest-dyld-failure", "launch-preparation-failure",
+        "host-failure", "guest-ui-failure", "crash-entry-unverified",
+    }:
+        blockers.append(f"latest run ended in {runtime_phase}")
+        score -= 35
+    if runtime.get("semanticFaults"):
+        blockers.append(f"{runtime['semanticFaults']} semantic contract execution fault(s) observed")
+        score -= min(30, 10 + int(runtime["semanticFaults"]) * 4)
+    if runtime.get("semanticMissing"):
+        risks.append(f"{runtime['semanticMissing']} exercised API semantic contract(s) are missing")
+        score -= min(20, 5 + int(runtime["semanticMissing"]) * 2)
+    if runtime.get("generatedFallbacks"):
+        risks.append(f"{len(runtime['generatedFallbacks'])} ABI-only generated fallback(s) were exercised")
+        score -= min(15, 3 + len(runtime["generatedFallbacks"]) * 2)
+
+    if runtime.get("guestMainObserved") and not blockers:
+        score += 5
+    if runtime.get("uiVerified") and not blockers:
+        score += 10
+    score = max(0, min(100, score))
+
+    confidence = 0.20
+    if coverage.get("verified") is True: confidence += 0.20
+    if scan.get("scanComplete"): confidence += 0.15
+    if runtime.get("path"): confidence += 0.15
+    if runtime.get("guestMainObserved"): confidence += 0.10
+    if runtime.get("uiVerified"): confidence += 0.15
+    if dynamic.get("runtimeEvents", 0): confidence += 0.05
+    confidence = round(min(0.98, confidence), 3)
+
+    if blockers:
+        outcome = "blocked"
+    elif runtime.get("uiVerified"):
+        outcome = "end-to-end-observed"
+    elif runtime.get("guestMainObserved"):
+        outcome = "runtime-start-observed"
+    elif runtime.get("path"):
+        outcome = "runtime-unverified"
+    elif score >= 80:
+        outcome = "static-ready"
+    else:
+        outcome = "static-risk"
+    return {
+        "outcome": outcome,
+        "readinessScore": score,
+        "confidence": confidence,
+        "blockers": blockers,
+        "risks": risks,
+        "meaning": "Evidence-weighted readiness score; not a calibrated probability of success.",
     }
 
 
@@ -181,15 +289,17 @@ def load_apps(manifest: pathlib.Path) -> list[dict]:
 def render_summary(report: dict) -> str:
     lines = ["# Compatibility workflow", "",
              "Static audit coverage is not a claim of runtime or UI support.", "",
-             "| App | Graph present | Strong missing | Scan complete | Runtime evidence |",
-             "| --- | --- | --- | --- | --- |"]
+             "| App | Graph present | Strong missing | Scan complete | Runtime evidence | Prediction |",
+             "| --- | --- | --- | --- | --- | --- |"]
     for app in report["apps"]:
         scan = app["audit"]
         coverage = scan["closureCoverage"]
         count = (f"{coverage['presentImages']}/{coverage['expectedImages']}"
                  if coverage["verified"] else "unverified")
+        prediction = app.get("prediction", {})
         lines.append(f"| {app['id']} | {count} | {scan['requiredMissing']} | "
-                     f"{scan['scanComplete']} | {app['runtime']['phase']} |")
+                     f"{scan['scanComplete']} | {app['runtime']['phase']} | "
+                     f"{prediction.get('outcome', 'n/a')} ({prediction.get('readinessScore', 0)}/100) |")
     lines.extend(["", "## Shared provider priorities", "",
                   "Fixes are ranked by affected apps, then unique strong symbols. "
                   "This is potential reach, not a promise that a fix makes an app work.", ""])
@@ -263,8 +373,9 @@ def main() -> int:
             print(f"Auditing {app['id']}…", flush=True)
             folder = args.output / app["id"]
             folder.mkdir()
-            scan = audit.audit(app["guest"], args.shim_root, sdk, macos, registry_path,
-                               app.get("dependencyMap"))
+            scan = audit.audit(
+                app["guest"], args.shim_root, sdk, macos, registry_path,
+                app.get("dependencyMap"), app.get("runtimeLog"))
             entry_directory = app["guest"] / "Contents/MacOS"
             guest_images = ({path.name for path in entry_directory.iterdir() if path.is_file()}
                             if entry_directory.is_dir() else {app["guest"].name})
@@ -281,8 +392,10 @@ def main() -> int:
                                      "build": data.get("CFBundleVersion"),
                                      "infoPlistSHA256": fingerprint(plist)})
                     break
+            prediction = end_to_end_prediction(scan, runtime)
             entry = {"id": app["id"], "identity": identity, "audit": scan, "runtime": runtime,
-                     "signedRunners": [], "deviceValidation": "not-performed-by-this-command"}
+                     "prediction": prediction, "signedRunners": [],
+                     "deviceValidation": "not-performed-by-this-command"}
             if app.get("dependencyMap"):
                 entry["dependencyMapSHA256"] = fingerprint(app["dependencyMap"])
             if app["id"] in previous:
@@ -306,9 +419,13 @@ def main() -> int:
                   "registrySHA256": fingerprint(registry_path),
                   "engineSHA256": fingerprint(args.compat_bin),
                   "manifestSHA256": fingerprint(args.manifest),
-                  "limitations": ["Unenumerated dynamic loads and deferred subtrees remain unverified.",
-                                  "Native-forwarded routes retain the existing auditor's assumptions.",
-                                  "Candidate data/class exports still require semantic review."]}
+                  "limitations": [
+                      "Static dynamic-load strings are candidates, not proof that a path executes.",
+                      "Reflective/generated paths absent from binaries still require runtime observation.",
+                      "Native-forwarded routes retain the existing auditor's assumptions.",
+                      "Loader-safe generated exports remain semantically unverified until a trusted contract exists.",
+                      "Readiness score is evidence-weighted, not a calibrated statistical probability.",
+                  ]}
         write_json(args.output / "workflow.json", report)
         (args.output / "SUMMARY.md").write_text(render_summary(report))
         if args.generate:

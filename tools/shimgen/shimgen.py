@@ -71,6 +71,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         help="source file or directory whose existing exports must be excluded",
     )
+    parser.add_argument(
+        "--include-optional",
+        action="store_true",
+        help="also generate weak/optional imports (off by default so guest feature detection remains intact)",
+    )
     return parser.parse_args(argv)
 
 
@@ -111,7 +116,9 @@ def _api_diff_records(report: dict[str, object]) -> Iterable[dict[str, object]]:
                 yield record
 
 
-def missing_records(report: dict[str, object]) -> list[dict[str, object]]:
+def missing_records(
+    report: dict[str, object], *, include_optional: bool = False,
+) -> list[dict[str, object]]:
     imports = report.get("imports")
     if isinstance(imports, list):
         records = [value for value in imports if isinstance(value, dict)]
@@ -120,7 +127,9 @@ def missing_records(report: dict[str, object]) -> list[dict[str, object]]:
     return [
         record
         for record in records
-        if str(record.get("status", "required-missing")).endswith("missing")
+        if (str(record.get("status", "required-missing")) == "required-missing" or
+            (include_optional and
+             str(record.get("status", "required-missing")) == "optional-missing"))
     ]
 
 
@@ -245,6 +254,29 @@ def generated_function_records(
     return [by_symbol[symbol] for symbol in sorted(by_symbol)]
 
 
+def function_fallback_policy(record: dict[str, object]) -> tuple[str, str]:
+    abi = record.get("abi")
+    if not isinstance(abi, dict):
+        return "review-only", ""
+    return_abi = str(abi.get("returnABI", ""))
+    function_type = str(abi.get("type", ""))
+    return_match = re.match(r"^(.+?)\s*\(", function_type.strip())
+    return_spelling = return_match.group(1).strip() if return_match else ""
+    if return_abi == "void":
+        return "no-op", ""
+    if return_abi == "pointer":
+        return "null", "return (uintptr_t)0;"
+    if return_abi == "floating":
+        return "zero", "return 0.0;"
+    if return_abi == "integer":
+        if re.search(r"\b(?:OSStatus|OSErr|kern_return_t|errno_t)\b", return_spelling):
+            return "fail-closed", "return (uintptr_t)(intptr_t)-4;"
+        if bool(abi.get("hasOutputPointer")):
+            return "fail-closed", "return (uintptr_t)(intptr_t)-1;"
+        return "zero", "return (uintptr_t)0;"
+    return "review-only", ""
+
+
 def function_stub_lines(shim: str, records: Iterable[dict[str, object]]) -> list[str]:
     lines: list[str] = []
     safe_shim = SHIM_RE.sub("_", shim)
@@ -257,20 +289,33 @@ def function_stub_lines(shim: str, records: Iterable[dict[str, object]]) -> list
         local_identifier = re.sub(r"[^A-Za-z0-9_]", "_", identifier).strip("_") or "symbol"
         local_name = f"mosaic_generated_{safe_shim}_{index}_{local_identifier}"
         if return_abi == "void":
-            return_type, body = "void", "{}"
+            return_type = "void"
         elif return_abi in {"integer", "pointer"}:
-            return_type, body = "uintptr_t", "{ return (uintptr_t)0; }"
+            return_type = "uintptr_t"
         elif return_abi == "floating":
-            return_type, body = "double", "{ return 0.0; }"
+            return_type = "double"
         else:
             continue
+        policy, return_statement = function_fallback_policy(record)
+        if policy == "review-only":
+            continue
         original_type = str(abi.get("type", "unknown"))
-        lines.append(f"/* ABI-verified zero fallback for {symbol}: {original_type}. */")
+        semantic = record.get("semanticProfile") if isinstance(record.get("semanticProfile"), dict) else {}
+        risk = str(semantic.get("risk", "high"))
+        lines.append(
+            f"/* ABI-verified loader fallback for {symbol}: {original_type}; "
+            f"semantic-risk={risk}; policy={policy}. */")
+        lines.append(f"static _Atomic int {local_name}_logged = 0;")
         lines.append(
             f'{return_type} {local_name}(void) __asm__("{symbol}") '
             f'__attribute__((used, visibility("default")));'
         )
-        lines.append(f"{return_type} {local_name}(void) {body}")
+        log = (
+            f'if (!atomic_exchange_explicit(&{local_name}_logged, 1, memory_order_relaxed)) '
+            f'fprintf(stderr, "[MosaicGeneratedFallback] provider={safe_shim} symbol={symbol} semantic=unverified\\n");'
+        )
+        body_tail = f" {return_statement}" if return_statement else ""
+        lines.append(f"{return_type} {local_name}(void) {{ {log}{body_tail} }}")
     return lines
 
 
@@ -284,6 +329,95 @@ def record_requires_review(record: dict[str, object], existing_functions: set[st
     if generated_function_records([record], existing_functions):
         return False
     return True
+
+
+def record_requires_semantic_review(
+    record: dict[str, object], existing_classes: set[str], existing_data: set[str],
+    existing_functions: set[str],
+) -> bool:
+    profile = record.get("semanticProfile")
+    if not isinstance(profile, dict) or not profile.get("requiresContract", True):
+        return False
+    kind = str(record.get("kind", "function-or-unknown"))
+    symbol = str(record.get("symbol", ""))
+    if kind in {"objc-class", "objc-metaclass"}:
+        name = objc_class_name(symbol)
+        return name is not None and name not in existing_classes
+    identifier = source_identifier(symbol)
+    if identifier is None:
+        return False
+    if kind == "data-or-constant":
+        return identifier not in existing_data
+    if kind == "function-or-unknown":
+        return bool(generated_function_records([record], existing_functions))
+    return False
+
+
+def deduplicate_semantic_records(records: Iterable[dict[str, object]]) -> list[dict[str, object]]:
+    unique: dict[tuple[str, str], dict[str, object]] = {}
+    for record in records:
+        kind = str(record.get("kind", "function-or-unknown"))
+        symbol = str(record.get("symbol", ""))
+        if kind in {"objc-class", "objc-metaclass"}:
+            logical = "objc:" + (objc_class_name(symbol) or symbol)
+        else:
+            logical = symbol
+        unique.setdefault((runtime_provider(record), logical), record)
+    return [unique[key] for key in sorted(unique)]
+
+
+def semantic_candidates(records: list[dict[str, object]]) -> dict[str, object]:
+    values = []
+    for record in deduplicate_semantic_records(records):
+        kind = str(record.get("kind", "function-or-unknown"))
+        target_kind = (
+            "objc-class-identity" if kind in {"objc-class", "objc-metaclass"}
+            else "constant" if kind == "data-or-constant"
+            else "c-function"
+        )
+        abi = record.get("abi") if isinstance(record.get("abi"), dict) else None
+        profile = record.get("semanticProfile") if isinstance(record.get("semanticProfile"), dict) else {}
+        policy = function_fallback_policy(record)[0] if target_kind == "c-function" else "identity-only"
+        values.append({
+            "targetKind": target_kind,
+            "provider": str(record.get("provider", "")),
+            "runtimeProvider": runtime_provider(record),
+            "symbol": str(record.get("symbol", "")),
+            "abi": abi,
+            "semanticProfile": profile,
+            "fallbackPolicy": policy,
+            "strategy": "unsupported",
+            "trust": "abi-only",
+            "executableSemanticContract": False,
+        })
+    return {"schemaVersion": 1, "candidates": values}
+
+
+def semantic_review_manifest(records: list[dict[str, object]]) -> str:
+    records = deduplicate_semantic_records(records)
+    lines = [
+        HEADER.rstrip(),
+        "# Generated exports awaiting semantic verification",
+        "",
+        "These symbols are loader/ABI-safe only. Their generated identity, address, or zero return",
+        "does not claim macOS-equivalent behavior. Runtime hits are logged and must be promoted",
+        "through Mosaic SemanticContract trust/differential verification before end-to-end support",
+        "can be considered verified.",
+        "",
+    ]
+    if not records:
+        lines.append("No generated exports require semantic verification.")
+        return "\n".join(lines) + "\n"
+    for record in sorted(records, key=lambda item: (runtime_provider(item), str(item.get("symbol", "")))):
+        profile = record.get("semanticProfile") if isinstance(record.get("semanticProfile"), dict) else {}
+        lines.append(
+            f"- `{record.get('symbol', '')}` — provider `{runtime_provider(record) or 'unclassified'}`, "
+            f"behavior `{profile.get('behaviorClass', 'unknown')}`, risk `{profile.get('risk', 'high')}`"
+        )
+        reason = str(profile.get("reason", "ABI compatibility does not prove behavior."))
+        if reason:
+            lines.append(f"  - {reason}")
+    return "\n".join(lines) + "\n"
 
 
 def data_declaration(name: str) -> str:
@@ -315,7 +449,7 @@ def source_for(
     lines = [HEADER]
     lines.extend(["#import <Foundation/Foundation.h>"])
     if functions:
-        lines.append("#include <stdint.h>")
+        lines.extend(["#include <stdint.h>", "#include <stdatomic.h>", "#include <stdio.h>"])
     if any(name.startswith(("kAX", "kCF", "kMD", "kOD", "kSec", "kTIS")) for name in data):
         lines.append("#import <CoreFoundation/CoreFoundation.h>")
     lines.extend([
@@ -397,8 +531,9 @@ def generate(
     report: dict[str, object],
     out_dir: Path,
     existing_sources: Iterable[Path] = (),
+    *, include_optional: bool = False,
 ) -> tuple[int, int, int]:
-    records = missing_records(report)
+    records = missing_records(report, include_optional=include_optional)
     existing_classes, existing_data, existing_functions = existing_symbols(existing_sources)
     grouped: dict[str, list[dict[str, object]]] = collections.defaultdict(list)
     for record in records:
@@ -412,6 +547,7 @@ def generate(
         stale.unlink()
 
     generated = 0
+    semantic_review: list[dict[str, object]] = []
     provider_manifest: list[dict[str, object]] = []
     shims = set(KNOWN_SHIMS)
     shims.update(grouped)
@@ -428,13 +564,21 @@ def generate(
         typed_count = sum(
             1 for record in shim_records if record_requires_review(record, existing_functions)
         )
+        semantic_records = deduplicate_semantic_records([
+            record for record in shim_records
+            if record_requires_semantic_review(
+                record, existing_classes, existing_data, existing_functions)
+        ])
+        semantic_review.extend(semantic_records)
         generated += safe_count
         if shim_records:
             provider_manifest.append({
                 "runtimeProvider": shim,
                 "source": source_path.name,
                 "safeExportCount": safe_count,
+                "loaderSafeExportCount": safe_count,
                 "abiFunctionFallbackCount": len(function_fallbacks),
+                "semanticPendingCount": len(semantic_records),
                 "typedPendingCount": typed_count,
             })
 
@@ -442,6 +586,12 @@ def generate(
         record for record in records if record_requires_review(record, existing_functions)
     ]
     (out_dir / "UNRESOLVED.md").write_text(review_manifest(review), encoding="utf-8")
+    semantic_review = deduplicate_semantic_records(semantic_review)
+    (out_dir / "SEMANTIC_REVIEW.md").write_text(
+        semantic_review_manifest(semantic_review), encoding="utf-8")
+    (out_dir / "semantic-candidates.json").write_text(
+        json.dumps(semantic_candidates(semantic_review), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8")
     (out_dir / "providers.json").write_text(
         json.dumps(provider_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -452,7 +602,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         report = {"imports": []} if args.empty else read_report(args.diff)
-        total, generated, review = generate(report, args.out_dir, args.existing_source)
+        total, generated, review = generate(
+            report, args.out_dir, args.existing_source, include_optional=args.include_optional)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"mosaic-shimgen: {error}", file=sys.stderr)
         return 2

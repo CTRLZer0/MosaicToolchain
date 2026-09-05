@@ -47,6 +47,10 @@ int main(int argc, char** argv) {
         return fail("cached report changed analysis data");
     }
 
+    if (second.prediction.readinessScore > 100 || second.prediction.confidence > 1.0) {
+        return fail("engine prediction escaped bounded readiness/confidence ranges");
+    }
+
     const auto stats = engine.stats();
     if (stats.analyses != 2 || stats.cacheHits != 1 || stats.cacheMisses != 1 ||
         stats.cacheEntries != 1) {
@@ -59,6 +63,18 @@ int main(int argc, char** argv) {
     }
     if (engine.totalEvidence() != 1 || engine.knowledgeSuggestions().empty()) {
         return fail("engine did not expose learned compatibility suggestions");
+    }
+    if (!engine.ingestLogLine(
+            "[MosaicDynamicLoad] event=loaded path=@rpath/Test.framework/Test "
+            "resolved=/Guest/Test.framework/Test mode=0x2") ||
+        !engine.ingestLogLine("guest launched")) {
+        return fail("engine did not ingest dynamic-load/success evidence");
+    }
+    CompatibilityEngineResult evidenced;
+    const auto evidencedStatus = engine.analyze(argv[1], evidenced);
+    if (!evidencedStatus || evidenced.prediction.runtimeSuccessEvidence == 0 ||
+        evidenced.prediction.confidence < second.prediction.confidence) {
+        return fail("runtime evidence did not strengthen engine prediction confidence");
     }
 
     SemanticContract observed;

@@ -43,19 +43,30 @@ int main() {
     if (!knowledge.ingestLogLine(dependencyChunk)) {
         return fail("dependency evidence was not recognized");
     }
-    if (knowledge.entries().size() != 4 || knowledge.totalEvidence() != 5) {
+    if (!knowledge.ingestLogLine(
+            "[MosaicDynamicLoad] event=loaded path=@rpath/PlugIns/IDEKit.framework/IDEKit "
+            "resolved=/Guest/PlugIns/IDEKit.framework/IDEKit mode=0x2")) {
+        return fail("dynamic-load evidence was not recognized");
+    }
+    if (!knowledge.ingestLogLine(
+            "[MosaicGeneratedFallback] provider=MJ symbol=_QueryThing semantic=unverified")) {
+        return fail("generated fallback evidence was not recognized");
+    }
+    if (knowledge.entries().size() != 6 || knowledge.totalEvidence() != 7) {
         return fail("evidence was not aggregated by semantic kind");
     }
 
     auto registry = ShimRegistry::makeDefault();
     const auto suggestions = knowledge.suggestions(registry);
-    if (suggestions.size() != 4 || suggestions.front().automatic) {
+    if (suggestions.size() != 5 || suggestions.front().automatic) {
         return fail("ranked suggestions are missing or unexpectedly automatic");
     }
     bool sawSelector = false;
     bool sawSemanticMissing = false;
     bool sawSemanticFault = false;
     bool sawCanonicalDependency = false;
+    bool sawDynamicLoad = false;
+    bool sawGeneratedFallback = false;
     for (const auto& suggestion : suggestions) {
         if (suggestion.kind == CompatibilitySuggestionKind::SelectorSurface &&
             suggestion.subject == "getValues:forParameter:" && suggestion.evidenceCount == 2) {
@@ -75,8 +86,20 @@ int main() {
             sawCanonicalDependency = true;
         }
     }
-    if (!sawSelector || !sawSemanticMissing || !sawSemanticFault || !sawCanonicalDependency) {
-        return fail("semantic, selector, and dependency suggestions were not classified independently");
+    for (const auto& entry : knowledge.entries()) {
+        if (entry.kind == RuntimeObservationKind::DynamicLoad &&
+            entry.component == "IDEKit" &&
+            entry.subject == "@rpath/PlugIns/IDEKit.framework/IDEKit") {
+            sawDynamicLoad = true;
+        }
+        if (entry.kind == RuntimeObservationKind::FallbackHit &&
+            entry.component == "MJ" && entry.subject == "_QueryThing") {
+            sawGeneratedFallback = true;
+        }
+    }
+    if (!sawSelector || !sawSemanticMissing || !sawSemanticFault ||
+        !sawCanonicalDependency || !sawDynamicLoad || !sawGeneratedFallback) {
+        return fail("semantic, selector, dependency, and dynamic-load evidence were not classified independently");
     }
 
     const auto path = std::filesystem::temp_directory_path() /

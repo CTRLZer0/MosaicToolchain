@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import mmap
 import os
 import pathlib
 import plistlib
@@ -40,6 +41,10 @@ IMPORT_RE = re.compile(
 SDK_FUNCTION_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)")
 SDK_AST_DECL_RE = re.compile(
     r"\b(FunctionDecl|VarDecl)\b.*\b([A-Za-z_][A-Za-z0-9_]*) '([^']+)'"
+    r"(?:\s*:'([^']+)')?"
+)
+SDK_AST_TYPEDEF_RE = re.compile(
+    r"\bTypedefDecl\b.*\b([A-Za-z_][A-Za-z0-9_]*) '([^']+)'"
     r"(?:\s*:'([^']+)')?"
 )
 
@@ -129,6 +134,12 @@ SYSTEM_PROVIDERS = {
     "<weak-def-coalesce>",
 }
 
+DYNAMIC_LOADER_SYMBOLS = {
+    "_dlopen", "_dlopen_preflight", "_NSCreateObjectFileImageFromFile",
+    "_NSLinkModule", "_CFBundleLoadExecutable",
+    "_CFBundleLoadExecutableAndReturnError",
+}
+
 
 def run(command: list[str]) -> str:
     result = subprocess.run(command, check=False, capture_output=True, text=True, errors="replace")
@@ -149,6 +160,155 @@ def guest_binaries(root: pathlib.Path) -> list[pathlib.Path]:
     if root.is_file():
         return [root] if is_macho(root) else []
     return sorted(path for path in root.rglob("*") if path.is_file() and is_macho(path))
+
+
+
+def _looks_like_dynamic_load_literal(value: str) -> bool:
+    if not (4 <= len(value) <= 4096) or "\x00" in value:
+        return False
+    # Keep this intentionally stricter than a generic string search. Runtime
+    # tracing catches constructed/space-containing paths; static discovery is
+    # useful only when the literal itself looks like a loader argument.
+    if not re.fullmatch(r"[@A-Za-z0-9_./+~-]+", value):
+        return False
+    if value.startswith(("-", ".debug", ".framework", ".dylib", ".so")):
+        return False
+    has_slash = "/" in value
+    if not has_slash and not (value.startswith("lib") and value.endswith(".dylib")):
+        return False
+    if ".framework/" in value:
+        before, after = value.rsplit(".framework/", 1)
+        framework_name = before.rsplit("/", 1)[-1]
+        executable = after.rsplit("/", 1)[-1]
+        if not framework_name or executable != framework_name:
+            return False
+        return True
+    if re.search(r"(?:\.dylib|\.so(?:\.[0-9]+)*)$", value):
+        return True
+    if ".bundle/" in value:
+        # Bundle executable paths normally terminate in Contents/MacOS/<name>.
+        return "/Contents/MacOS/" in value
+    return False
+
+
+def binary_dynamic_load_candidates(path: pathlib.Path) -> set[str]:
+    """Extract bounded ASCII path literals that can feed dlopen/NSBundle.
+
+    mmap keeps the hot scan inside the regex engine instead of iterating every
+    byte in Python. This remains candidate discovery rather than proof of use.
+    """
+    candidates: set[str] = set()
+    try:
+        with path.open("rb") as stream:
+            if path.stat().st_size == 0:
+                return candidates
+            with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as view:
+                for match in re.finditer(rb"[ -~]{4,4096}", view):
+                    raw = match.group(0)
+                    if not (b".framework/" in raw or b".dylib" in raw or
+                            b".bundle" in raw or b".so" in raw or
+                            raw.startswith((b"@rpath/", b"@loader_path/", b"@executable_path/"))):
+                        continue
+                    value = raw.decode("ascii", errors="ignore").strip(" " + chr(39) + chr(34))
+                    if _looks_like_dynamic_load_literal(value):
+                        candidates.add(value)
+    except (OSError, ValueError):
+        return set()
+    return candidates
+
+
+def runtime_dynamic_load_evidence(path: pathlib.Path | None) -> dict[str, object]:
+    if path is None:
+        return {"observed": [], "failed": [], "events": 0}
+    observed: set[str] = set()
+    failed: set[str] = set()
+    events = 0
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        marker = re.search(r"\[MosaicDynamicLoad\] event=(request|loaded|fault-in|failed|dyld-image) path=(.*?)"
+                           r"(?: resolved=(.*?))?(?: mode=0x[0-9a-fA-F]+)?$", line)
+        if marker:
+            events += 1
+            event, requested, resolved = marker.groups()
+            value = (resolved or requested).strip()
+            if value:
+                observed.add(value)
+                if event == "failed":
+                    failed.add(value)
+            continue
+        legacy = re.search(r"\[MosaicSys\] dlopen (?:failed path=|fault-in resolved -> retry )([^ ]+)", line)
+        if legacy:
+            events += 1
+            value = legacy.group(1).strip()
+            observed.add(value)
+            if "dlopen failed path=" in line:
+                failed.add(value)
+    return {"observed": sorted(observed), "failed": sorted(failed), "events": events}
+
+
+def dynamic_load_candidate_confidence(value: str, loader_callsite: bool) -> str:
+    if loader_callsite:
+        return "high"
+    if value.startswith(("@rpath/", "@loader_path/", "@executable_path/")):
+        return "medium"
+    if value.startswith((
+        "/System/Library/", "/System/Developer/", "/Developer/",
+        "/Library/Developer/", "/usr/lib/", "/usr/appleinternal/",
+    )):
+        return "medium"
+    return "low"
+
+
+def dynamic_load_coverage(
+    binaries: list[pathlib.Path], guest: pathlib.Path, imported_providers: set[str],
+    runtime_log: pathlib.Path | None, loader_callers: set[str] | None = None,
+) -> dict[str, object]:
+    loader_callers = loader_callers or set()
+    candidates: dict[str, set[str]] = collections.defaultdict(set)
+    for binary in binaries:
+        binary_name = relative_path(binary, guest if guest.is_dir() else binary.parent)
+        for value in binary_dynamic_load_candidates(binary):
+            provider = runtime_provider_name(value)
+            if provider in imported_providers or provider.removesuffix(".dylib") in imported_providers:
+                continue
+            candidates[value].add(binary_name)
+    runtime = runtime_dynamic_load_evidence(runtime_log)
+    observed = set(runtime["observed"])
+    observed_providers = {runtime_provider_name(value) for value in observed}
+    records: list[dict[str, object]] = []
+    unobserved: list[str] = []
+    unobserved_high: list[str] = []
+    confidence_counts: collections.Counter[str] = collections.Counter()
+    for value in sorted(candidates):
+        sources = sorted(candidates[value])
+        confidence = dynamic_load_candidate_confidence(
+            value, any(source in loader_callers for source in sources))
+        confidence_counts[confidence] += 1
+        seen = value in observed or runtime_provider_name(value) in observed_providers
+        records.append({
+            "path": value, "binaries": sources, "confidence": confidence,
+            "observed": seen,
+        })
+        if not seen:
+            unobserved.append(value)
+            if confidence == "high":
+                unobserved_high.append(value)
+    return {
+        "staticCandidates": records,
+        "candidateConfidence": dict(sorted(confidence_counts.items())),
+        "runtimeObserved": runtime["observed"],
+        "runtimeFailures": runtime["failed"],
+        "runtimeEvents": runtime["events"],
+        "unobservedCandidates": unobserved,
+        "unobservedHighConfidenceCandidates": unobserved_high,
+        "candidateObservationRatio": (
+            1.0 if not candidates else round((len(candidates) - len(unobserved)) / len(candidates), 6)
+        ),
+        "highConfidenceObservationRatio": (
+            1.0 if confidence_counts["high"] == 0 else
+            round((confidence_counts["high"] - len(unobserved_high)) / confidence_counts["high"], 6)
+        ),
+        "scope": "static load-string candidates ranked by loader-callsite evidence plus run-scoped dyld observations; candidates are not proof of execution",
+    }
 
 
 def macho_architecture(path: pathlib.Path) -> str:
@@ -677,10 +837,10 @@ def sdk_component_tapi_exports(sdk_root: pathlib.Path, component: str) -> set[st
 
 def sdk_component_ast_declarations(
     sdk_root: pathlib.Path, component: str, wanted: set[str],
-) -> dict[str, dict[str, str]]:
+) -> tuple[dict[str, dict[str, str]], dict[str, str]]:
     header = sdk_framework_umbrella_header(sdk_root, component)
     if header is None or not wanted:
-        return {}
+        return {}, {}
     process = subprocess.Popen([
         "xcrun", "clang", "-target", "arm64-apple-macos15.0",
         "-isysroot", str(sdk_root), "-fsyntax-only", "-x", "objective-c", "-",
@@ -690,7 +850,12 @@ def sdk_component_ast_declarations(
     process.stdin.write(f'#import "{header}"\n')
     process.stdin.close()
     declarations: dict[str, dict[str, str]] = {}
+    typedefs: dict[str, str] = {}
     for line in process.stdout:
+        typedef_match = SDK_AST_TYPEDEF_RE.search(line)
+        if typedef_match:
+            name, spelled_type, canonical_type = typedef_match.groups()
+            typedefs.setdefault(name, canonical_type or spelled_type)
         match = SDK_AST_DECL_RE.search(line)
         if not match:
             continue
@@ -701,21 +866,184 @@ def sdk_component_ast_declarations(
                 "type": canonical_type or spelled_type, "spelledType": spelled_type,
                 "component": component,
             })
-    return declarations if process.wait() == 0 else {}
+    if process.wait() != 0:
+        return {}, {}
+    return declarations, typedefs
 
 
-def function_return_abi(function_type: str) -> str:
+def _normalize_abi_type(type_name: str) -> str:
+    value = re.sub(r"\b_(?:Nullable|Nonnull|Null_unspecified)\b", "", type_name).strip()
+    value = re.sub(r"\b(?:const|volatile|restrict|__restrict)\b", "", value).strip()
+    return re.sub(r"\s+", " ", value)
+
+
+def _desugar_abi_type(type_name: str, typedefs: dict[str, str] | None = None) -> str:
+    value = _normalize_abi_type(type_name)
+    if not typedefs:
+        return value
+    seen: set[str] = set()
+    while re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value) and value in typedefs and value not in seen:
+        seen.add(value)
+        value = _normalize_abi_type(typedefs[value])
+    return value
+
+
+def abi_type_class(type_name: str, typedefs: dict[str, str] | None = None) -> str:
+    value = _desugar_abi_type(type_name, typedefs)
+    if value == "void":
+        return "void"
+    if ("^" in value or "*" in value or value in {"id", "Class", "SEL"} or
+        re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*Ref", value)):
+        return "pointer"
+    if re.search(r"\b(?:float|double|CGFloat)\b", value):
+        return "floating"
+    if value.startswith(("struct ", "union ")) or value in {
+        "NSPoint", "NSSize", "NSRect", "CGPoint", "CGSize", "CGRect", "CGAffineTransform",
+    }:
+        return "aggregate"
+    if value.startswith("enum "):
+        return "integer"
+    if re.search(r"\b(?:bool|BOOL|Boolean|char|short|int|long|NSInteger|NSUInteger|"
+                 r"CFIndex|OSStatus|OSErr|OSType|FourCharCode|size_t|ssize_t|"
+                 r"pid_t|uid_t|gid_t|int8_t|uint8_t|int16_t|uint16_t|int32_t|"
+                 r"uint32_t|int64_t|uint64_t|intptr_t|uintptr_t|UniChar|UniCharCount|"
+                 r"OptionBits|CFOptionFlags)\b", value):
+        return "integer"
+    if re.fullmatch(r"(?:U?Int|SInt)(?:8|16|32|64)", value):
+        return "integer"
+    return "unknown"
+
+
+def function_return_abi(
+    function_type: str, typedefs: dict[str, str] | None = None,
+) -> str:
     match = re.match(r"^(.+?)\s*\(", function_type.strip())
     if not match:
         return "unknown"
-    result = re.sub(r"\b_(?:Nullable|Nonnull|Null_unspecified)\b", "", match.group(1)).strip()
-    if result == "void": return "void"
-    if "*" in result or "^" in result or result in {"id", "Class", "SEL"}: return "pointer"
-    if re.search(r"\b(?:float|double|CGFloat)\b", result): return "floating"
-    if result.startswith(("struct ", "union ")) or result in {"NSPoint", "NSSize", "NSRect", "CGPoint", "CGSize", "CGRect", "CGAffineTransform"}: return "aggregate"
-    if re.search(r"\b(?:bool|BOOL|Boolean|char|short|int|long|NSInteger|NSUInteger|CFIndex|OSStatus|OSErr|OSType|FourCharCode|size_t|ssize_t|pid_t|uid_t|gid_t)\b", result): return "integer"
-    return "unknown"
+    return abi_type_class(match.group(1), typedefs)
 
+
+def _split_top_level_csv(value: str) -> list[str]:
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for char in value:
+        if char in "([{<":
+            depth += 1
+        elif char in ")]}>" and depth > 0:
+            depth -= 1
+        if char == "," and depth == 0:
+            item = "".join(current).strip()
+            if item:
+                parts.append(item)
+            current.clear()
+            continue
+        current.append(char)
+    item = "".join(current).strip()
+    if item:
+        parts.append(item)
+    return parts
+
+
+def function_parameter_types(function_type: str) -> tuple[list[str], bool]:
+    text = function_type.strip()
+    opening = text.find("(")
+    closing = text.rfind(")")
+    if opening < 0 or closing < opening:
+        return [], False
+    body = text[opening + 1:closing].strip()
+    if not body or body == "void":
+        return [], False
+    values = _split_top_level_csv(body)
+    variadic = bool(values and values[-1] == "...")
+    if variadic:
+        values.pop()
+    return values, variadic
+
+
+
+
+def function_abi_profile(
+    function_type: str, typedefs: dict[str, str] | None = None,
+) -> dict[str, object]:
+    parameters, variadic = function_parameter_types(function_type)
+    parameter_abi = [abi_type_class(value, typedefs) for value in parameters]
+    return_abi = function_return_abi(function_type, typedefs)
+    has_callback = any("^" in value or re.search(r"\(\s*\*", value) for value in parameters)
+    has_output_pointer = any(
+        "**" in value or
+        ("*" in value and not re.search(r"\bconst\b", value) and
+         abi_type_class(value, typedefs) == "pointer")
+        for value in parameters
+    )
+    exact = return_abi != "unknown" and all(value != "unknown" for value in parameter_abi)
+    return {
+        "returnABI": return_abi,
+        "parameterABI": parameter_abi,
+        "parameterTypes": parameters,
+        "parameterCount": len(parameters),
+        "variadic": variadic,
+        "hasCallback": has_callback,
+        "hasOutputPointer": has_output_pointer,
+        "confidence": "exact-sdk-declaration" if exact else "partial-sdk-declaration",
+    }
+
+
+def semantic_profile(symbol: str, declaration: dict[str, object] | None) -> dict[str, object]:
+    identifier = symbol[1:] if symbol.startswith("_") else symbol
+    if declaration is None:
+        return {
+            "behaviorClass": "unknown",
+            "ownership": "unknown",
+            "requiresContract": True,
+            "risk": "high",
+            "reason": "No authoritative SDK declaration is available.",
+        }
+    if declaration.get("declarationKind") == "data":
+        return {
+            "behaviorClass": "constant-value",
+            "ownership": "n/a",
+            "requiresContract": True,
+            "risk": "medium",
+            "reason": "A loader-safe data address does not prove the constant value is semantically valid.",
+        }
+    abi = declaration.get("abi") if isinstance(declaration.get("abi"), dict) else declaration
+    has_callback = bool(abi.get("hasCallback"))
+    has_output = bool(abi.get("hasOutputPointer"))
+    lower = identifier.lower()
+    ownership = "retained" if re.search(r"(?:create|copy)", lower) else (
+        "borrowed" if re.search(r"(?:get|find|lookup)", lower) else "unspecified")
+    if has_callback:
+        behavior = "callback-or-async"
+    elif re.search(r"(?:register|unregister|schedule|unschedule|start|stop|open|close|invalidate)", lower):
+        behavior = "resource-lifecycle"
+    elif re.search(r"(?:set|enable|disable|update|post|send|execute|perform|write|remove|add)", lower):
+        behavior = "state-mutation"
+    elif re.search(r"(?:get|copy|create|is|has|count|value|result|type|state|find|lookup)", lower):
+        behavior = "query-or-factory"
+    else:
+        behavior = "unknown"
+    risk = "high" if (has_callback or has_output or behavior in {
+        "resource-lifecycle", "state-mutation", "unknown"
+    } or ownership == "retained") else "medium"
+    reasons: list[str] = []
+    if has_callback:
+        reasons.append("signature carries a callback")
+    if has_output:
+        reasons.append("signature carries a writable/output pointer")
+    if ownership == "retained":
+        reasons.append("Create/Copy naming implies ownership semantics")
+    if behavior in {"resource-lifecycle", "state-mutation"}:
+        reasons.append("name implies observable state or lifecycle effects")
+    if not reasons:
+        reasons.append("ABI describes registers, not the API's returned value or side effects")
+    return {
+        "behaviorClass": behavior,
+        "ownership": ownership,
+        "requiresContract": True,
+        "risk": risk,
+        "reason": "; ".join(reasons) + ".",
+    }
 
 def sdk_abi_declarations(
     sdk_root: pathlib.Path, records: Iterable[dict[str, object]],
@@ -746,11 +1074,14 @@ def sdk_abi_declarations(
         if not exported:
             continue
         scanned += 1
-        declarations = sdk_component_ast_declarations(sdk_root, component, set(exported))
+        declarations, typedefs = sdk_component_ast_declarations(
+            sdk_root, component, set(exported))
         for identifier, declaration in declarations.items():
             symbol = exported[identifier]
             if declaration["declarationKind"] == "function":
-                declaration["returnABI"] = function_return_abi(declaration["type"])
+                profile = function_abi_profile(declaration["type"], typedefs)
+                declaration.update(profile)
+                declaration["abi"] = dict(profile)
             resolved[(component, symbol)] = declaration
     return resolved, {
         "componentsConsidered": len(wanted_by_component),
@@ -783,6 +1114,50 @@ def sdk_function_symbols(sdk_root: pathlib.Path) -> set[str]:
     return functions
 
 
+def swift_symbol_class(demangled: str) -> str:
+    lower = demangled.lower()
+    if lower.startswith("type metadata accessor for "):
+        return "swift-metadata-accessor"
+    if any(marker in lower for marker in (
+        "descriptor for ", "protocol conformance descriptor for ",
+        "nominal type descriptor for ", "property descriptor for ",
+        "method descriptor for ", "associated type descriptor for ",
+        "protocol requirements base descriptor for ", "reflection metadata",
+        "field offset for ", "protocol witness table for ",
+    )):
+        return "swift-descriptor"
+    if "metadata" in lower and "accessor" not in lower:
+        return "swift-descriptor"
+    if (" -> " in demangled or "getter for " in lower or "setter for " in lower or
+            ".__allocating_init" in demangled or ".init(" in demangled):
+        return "swift-function"
+    return "swift-mangled"
+
+
+def swift_symbol_details(symbols: Iterable[str]) -> dict[str, dict[str, str]]:
+    requested = sorted({symbol for symbol in symbols if symbol.startswith(("_$s", "_$S"))})
+    if not requested:
+        return {}
+    logical = [symbol[1:] for symbol in requested]
+    try:
+        output = run(["xcrun", "swift-demangle", *logical])
+    except RuntimeError:
+        return {}
+    lines = output.splitlines()
+    if len(lines) != len(requested):
+        return {}
+    details: dict[str, dict[str, str]] = {}
+    for symbol, mangled, demangled in zip(requested, logical, lines):
+        value = demangled.strip()
+        if value.startswith(mangled + " ---> "):
+            value = value[len(mangled) + 6:]
+        details[symbol] = {
+            "demangled": value,
+            "symbolClass": swift_symbol_class(value),
+        }
+    return details
+
+
 def symbol_kind(
     symbol: str, function_symbols: set[str] | None = None,
     declaration: dict[str, str] | None = None,
@@ -793,6 +1168,8 @@ def symbol_kind(
         return "objc-metaclass"
     if symbol.startswith("_OBJC_IVAR_$_"):
         return "objc-ivar"
+    if symbol.startswith(("_$s", "_$S")):
+        return "swift-mangled"
     if declaration is not None:
         return "data-or-constant" if declaration.get("declarationKind") == "data" else "function-or-unknown"
     identifier = symbol[1:] if symbol.startswith("_") else symbol
@@ -938,6 +1315,7 @@ def audit(
     macos_sdk_root: pathlib.Path | None = None,
     registry_path: pathlib.Path | None = None,
     dependency_map: pathlib.Path | None = None,
+    runtime_log: pathlib.Path | None = None,
 ) -> dict[str, object]:
     if not guest.exists():
         raise ValueError(f"guest path does not exist: {guest}")
@@ -945,6 +1323,8 @@ def audit(
         raise ValueError(f"invalid iOS SDK root: {sdk_root}")
     if shim_root is not None and not shim_root.is_dir():
         raise ValueError(f"shim directory does not exist: {shim_root}")
+    if runtime_log is not None and not runtime_log.is_file():
+        raise ValueError(f"runtime log does not exist: {runtime_log}")
     binaries = guest_binaries(guest)
     if not binaries:
         raise ValueError(f"no Mach-O binaries found in {guest}")
@@ -961,6 +1341,7 @@ def audit(
     if registry_path is not None and not registry:
         raise ValueError("the supplied runtime registry is empty")
     imports: dict[tuple[str, str], dict[str, object]] = {}
+    dynamic_loader_callers: set[str] = set()
 
     for binary in binaries:
         try:
@@ -968,6 +1349,9 @@ def audit(
         except (OSError, RuntimeError, ValueError) as error:
             scan_errors.append({"binary": relative_path(binary, guest), "error": str(error)})
             continue
+        binary_name = relative_path(binary, guest if guest.is_dir() else binary.parent)
+        if any(str(item.get("symbol", "")) in DYNAMIC_LOADER_SYMBOLS for item in binary_imports):
+            dynamic_loader_callers.add(binary_name)
         for imported in binary_imports:
             # Closure requirements are keyed by provider+symbol. If one image
             # imports a symbol weakly but another imports it strongly, the
@@ -983,6 +1367,10 @@ def audit(
             })
             record["weak"] = bool(record["weak"]) and bool(imported["weak"])
             record["binaries"].append(relative_path(binary, guest if guest.is_dir() else binary.parent))
+
+    imported_providers = {str(record["provider"]) for record in imports.values()}
+    dynamic_coverage = dynamic_load_coverage(
+        binaries, guest, imported_providers, runtime_log, dynamic_loader_callers)
 
     shim_scan = scan_shim_images(shim_root)
     native_provider_requests: set[str] = set()
@@ -1042,6 +1430,10 @@ def audit(
         abi_declarations, abi_summary = {}, {
             "componentsConsidered": 0, "componentsScanned": 0, "declarationsResolved": 0,
         }
+    swift_details = swift_symbol_details(
+        str(record["symbol"]) for record in records
+        if str(record["status"]).endswith("missing"))
+
     for record in records:
         provider = str(record["provider"])
         symbol = str(record["symbol"])
@@ -1049,8 +1441,13 @@ def audit(
         component = str(descriptor.get("component", "")) if descriptor is not None else provider
         declaration = abi_declarations.get((component, symbol))
         record["kind"] = symbol_kind(symbol, declaration=declaration)
+        swift = swift_details.get(symbol)
+        if swift is not None:
+            record["swift"] = swift
+            record["kind"] = swift["symbolClass"]
         if declaration is not None:
             record["abi"] = declaration
+        record["semanticProfile"] = semantic_profile(symbol, declaration)
 
     counts = collections.Counter(str(record["status"]) for record in records)
     missing = [record for record in records if str(record["status"]).endswith("missing")]
@@ -1063,6 +1460,8 @@ def audit(
         "registry": str(registry_path) if registry_path else None,
         "scanComplete": not scan_errors and coverage["complete"] is not False,
         "closureCoverage": coverage,
+        "dynamicLoadCoverage": dynamic_coverage,
+        "runtimeLog": str(runtime_log) if runtime_log else None,
         "scanErrors": scan_errors,
         "binaries": [relative_path(path, guest if guest.is_dir() else path.parent) for path in binaries],
         "guestExportCount": len(guest_export_symbols),
@@ -1130,6 +1529,10 @@ def main() -> int:
         "--dependency-map", type=pathlib.Path,
         help="Planner dependency-map.plist; require all graph images, including cold images",
     )
+    parser.add_argument(
+        "--runtime-log", type=pathlib.Path,
+        help="Run-scoped log used to reconcile observed dlopen/fault-in activity with static candidates",
+    )
     parser.add_argument("--summary", action="store_true", help="Print a compact report")
     parser.add_argument(
         "--strict",
@@ -1146,7 +1549,7 @@ def main() -> int:
             run(["xcrun", "--sdk", "macosx", "--show-sdk-path"]).strip()
         )
         report = audit(args.guest, args.shim_root, sdk_root, macos_sdk_root, args.registry,
-                       args.dependency_map)
+                       args.dependency_map, args.runtime_log)
     except (OSError, RuntimeError, ValueError, plistlib.InvalidFileException) as error:
         print(f"audit_guest_compatibility: {error}", file=sys.stderr)
         return 2

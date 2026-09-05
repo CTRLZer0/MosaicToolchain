@@ -81,6 +81,22 @@ int main() {
         return fail("repeated fallback evidence was rejected");
     }
     recorder.ingestLogLine("[MosaicInit] event=main-return path=/Guest/Trace");
+    mc::InitializationTraceRecorder probeRecorder;
+    probeRecorder.begin("com.example.Probe", true);
+    probeRecorder.ingestLogLine(
+        "[MosaicInit] event=application-info bundle=com.example.Probe version=2.0");
+    probeRecorder.ingestLogLine("[MosaicInit] event=image-load path=@main");
+    probeRecorder.ingestLogLine("[MosaicInit] event=initializer-enter path=@main");
+    probeRecorder.ingestLogLine("[MosaicInit] event=initializer-complete path=@main count=3");
+    if (!probeRecorder.ingestLogLine("[MosaicInit] event=probe-complete path=@main")) {
+        return fail("initialization probe completion was not ingested");
+    }
+    const auto probe = probeRecorder.finish();
+    if (probe.outcome != mc::InitializationOutcome::InitializationReady ||
+        std::string(mc::initializationOutcomeName(probe.outcome)) != "initialization-ready") {
+        return fail("probe-complete did not produce initialization-ready outcome");
+    }
+
     const auto headless = recorder.finish();
     if (headless.outcome != mc::InitializationOutcome::HeadlessReady) {
         return fail("headless main-return did not produce a headless-ready outcome");

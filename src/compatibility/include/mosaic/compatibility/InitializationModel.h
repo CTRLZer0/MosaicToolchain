@@ -52,6 +52,7 @@ enum class InitializationStage : uint8_t {
 
 enum class InitializationOutcome : uint8_t {
     Unknown,
+    InitializationReady,
     HeadlessReady,
     UiReady,
     Succeeded,

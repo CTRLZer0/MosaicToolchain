@@ -27,7 +27,8 @@ constexpr size_t kMaxField = 4096;
 constexpr size_t kMaxLine = 65536;
 
 bool outcomeSucceeded(InitializationOutcome outcome) noexcept {
-    return outcome == InitializationOutcome::HeadlessReady ||
+    return outcome == InitializationOutcome::InitializationReady ||
+           outcome == InitializationOutcome::HeadlessReady ||
            outcome == InitializationOutcome::UiReady ||
            outcome == InitializationOutcome::Succeeded;
 }
@@ -311,6 +312,7 @@ const char* initializationStageName(InitializationStage stage) noexcept {
 const char* initializationOutcomeName(InitializationOutcome outcome) noexcept {
     switch (outcome) {
         case InitializationOutcome::Unknown: return "unknown";
+        case InitializationOutcome::InitializationReady: return "initialization-ready";
         case InitializationOutcome::HeadlessReady: return "headless-ready";
         case InitializationOutcome::UiReady: return "ui-ready";
         case InitializationOutcome::Succeeded: return "succeeded";
@@ -400,6 +402,7 @@ bool parseInitializationStage(std::string_view value, InitializationStage& out) 
 
 bool parseInitializationOutcome(std::string_view value, InitializationOutcome& out) noexcept {
     for (const auto outcome : {InitializationOutcome::Unknown,
+                               InitializationOutcome::InitializationReady,
                                InitializationOutcome::HeadlessReady,
                                InitializationOutcome::UiReady,
                                InitializationOutcome::Succeeded,
@@ -503,6 +506,12 @@ bool InitializationTraceRecorder::ingestLogLine(std::string_view line) {
                            componentFromInstallName(path),
                            canonicalLoadIdentity(path) + ":" + subject,
                            InitializationStage::Initializers);
+        }
+        if (*event == "probe-complete") {
+            advanceStage(InitializationStage::Stable);
+            outcome_ = InitializationOutcome::InitializationReady;
+            return observe(InitializationEventKind::Milestone, "application",
+                           "initialization-ready", InitializationStage::Stable);
         }
         if (*event == "guest-main") {
             return observe(InitializationEventKind::Milestone, "application", "guest-main",

@@ -152,7 +152,8 @@ def annotate_blocker_scope(blocker: dict[str, Any], exports: set[str], bundle_id
     key = str(blocker.get("key") or "")
     blocker["scope"] = "product-candidate"
     blocker["productBlocker"] = True
-    if key in {"missing-info-plist", "external-bundle-executable", "missing-cfbundle-executable"}:
+    if key in {"missing-info-plist", "external-bundle-executable", "missing-cfbundle-executable",
+               "script-bundle-executable"}:
         blocker["scope"] = "corpus-noncanonical-bundle"
         blocker["productBlocker"] = False
         blocker["action"] = "probe:bundle-discovery"
@@ -174,6 +175,21 @@ def annotate_blocker_scope(blocker: dict[str, Any], exports: set[str], bundle_id
             blocker["productBlocker"] = False
             blocker["action"] = "probe:host-fidelity"
     return blocker
+
+
+def bundle_executable_is_script(app: Path | None) -> bool:
+    if app is None:
+        return False
+    meta = bundle_metadata(app)
+    executable = str(meta.get("executable") or "")
+    if not executable:
+        return False
+    path = app / "Contents/MacOS" / executable
+    try:
+        with path.open("rb") as stream:
+            return stream.read(2) == b"#!"
+    except OSError:
+        return False
 
 
 def classify_blocker(stderr: str, app: Path | None = None) -> dict[str, Any]:
@@ -223,6 +239,10 @@ def classify_blocker(stderr: str, app: Path | None = None) -> dict[str, Any]:
     if "materialized image exceeds the" in message and "safety limit" in message:
         return {"key": "materialized-image-safety-limit", "action": "loader:image-layout",
                 "message": re.sub(r"\b\d+\s+GiB\b", "N GiB", message), "generic": True}
+    if "only little-endian 64-bit Mach-O images are supported" in message and \
+            bundle_executable_is_script(app):
+        return {"key": "script-bundle-executable", "action": "process:bundle-inspection",
+                "message": message, "generic": True}
 
     normalized = message
     if app is not None:
@@ -390,6 +410,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", action="append", type=Path, dest="roots",
                         help="application root to scan (repeatable)")
+    parser.add_argument("--app", action="append", type=Path, dest="apps",
+                        help="probe exactly this .app bundle (repeatable; bypass root discovery)")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--models", type=Path)
     parser.add_argument("--mosaic-run", type=Path, required=True)
@@ -430,7 +452,20 @@ def main() -> int:
         print(f"work-queue={output / 'work-queue.json'}")
         return 0
 
-    apps = discover_apps([root.expanduser() for root in roots])
+    if args.apps:
+        selected: dict[str, Path] = {}
+        for candidate in args.apps:
+            expanded = candidate.expanduser()
+            try:
+                resolved = expanded.resolve(strict=True)
+            except OSError:
+                parser.error(f"application bundle not found: {expanded}")
+            if not resolved.is_dir() or not resolved.name.endswith(".app"):
+                parser.error(f"--app must reference an application bundle: {resolved}")
+            selected.setdefault(str(resolved), resolved)
+        apps = sorted(selected.values(), key=lambda value: str(value).lower())
+    else:
+        apps = discover_apps([root.expanduser() for root in roots])
     if args.limit > 0:
         apps = apps[: args.limit]
     print(f"discovered={len(apps)} roots={','.join(str(root) for root in roots)}", flush=True)

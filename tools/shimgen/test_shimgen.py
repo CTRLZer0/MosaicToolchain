@@ -143,6 +143,34 @@ class ShimgenTests(unittest.TestCase):
         self.assertIn("NotAClassOrData", functions)
         self.assertIn("AlsoNotAClassOrData", functions)
 
+    def test_annotated_manual_functions_are_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            existing = Path(temporary) / "Annotated.c"
+            existing.write_text(
+                '__attribute__((used, visibility("default")))\n'
+                'CFArrayRef ExistingAnnotatedFunction(CFURLRef url, int role) {\n'
+                '    (void)url; (void)role; return 0;\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            _, _, functions = shimgen.existing_symbols([existing])
+
+        self.assertIn("ExistingAnnotatedFunction", functions)
+        self.assertNotIn("__attribute__", functions)
+        self.assertNotIn("visibility", functions)
+
+    def test_existing_sources_are_unioned_across_multiple_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            first = root / "First.c"
+            second = root / "Second.m"
+            first.write_text("int FirstExisting(void) { return 1; }\n", encoding="utf-8")
+            second.write_text("int SecondExisting(void) { return 2; }\n", encoding="utf-8")
+            _, _, functions = shimgen.existing_symbols([first, second])
+
+        self.assertIn("FirstExisting", functions)
+        self.assertIn("SecondExisting", functions)
+
     def test_existing_shim_declarations_are_not_repeated(self) -> None:
         report = {
             "imports": [
@@ -415,6 +443,93 @@ class ShimgenTests(unittest.TestCase):
 
         self.assertFalse(marker.exists())
         self.assertIn("NSLooksLikeAString = NULL;", source)
+
+
+    def test_unknown_nsstring_is_promoted_only_after_opted_in_host_observation(self) -> None:
+        record = {
+            "symbol": "_NSAppearanceNameControlStrip",
+            "provider": "AppKit",
+            "runtimeProvider": "MosaicAppKitCompat",
+            "kind": "function-or-unknown",
+            "status": "required-missing",
+            "semanticProfile": {"requiresContract": True, "risk": "high"},
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            oracle = root / "oracle.py"
+            oracle.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "symbol = sys.argv[2]\n"
+                "print(json.dumps({'schemaVersion': 1, 'symbol': symbol, 'kind': 'nsstring', "
+                "'value': 'NSAppearanceNameControlStrip', 'runtime': 'test macOS', "
+                "'framework': 'AppKit', 'trust': 'host-exact'}))\n",
+                encoding="utf-8",
+            )
+            oracle.chmod(0o755)
+            default_out = root / "default"
+            probed_out = root / "probed"
+            default_result = shimgen.generate({"imports": [record]}, default_out, data_oracle=oracle)
+            probed_result = shimgen.generate(
+                {"imports": [record]}, probed_out, data_oracle=oracle,
+                probe_unknown_nsstring_providers={"MosaicAppKitCompat"})
+            default_source = (default_out / "MosaicAppKitCompat.generated.m").read_text()
+            probed_source = (probed_out / "MosaicAppKitCompat.generated.m").read_text()
+            probed_review = (probed_out / "UNRESOLVED.md").read_text()
+
+        self.assertEqual(default_result, (1, 0, 1))
+        self.assertNotIn("NSAppearanceNameControlStrip =", default_source)
+        self.assertEqual(probed_result, (1, 1, 0))
+        self.assertIn(
+            'NSString* const NSAppearanceNameControlStrip = @"NSAppearanceNameControlStrip";',
+            probed_source,
+        )
+        self.assertNotIn("_NSAppearanceNameControlStrip", probed_review)
+
+    def test_unknown_nsstring_probe_does_not_override_typed_function_abi(self) -> None:
+        record = {
+            "symbol": "_NSLooksConstantButIsFunction",
+            "provider": "AppKit",
+            "runtimeProvider": "MosaicAppKitCompat",
+            "kind": "function-or-unknown",
+            "status": "required-missing",
+            "abi": {"declarationKind": "function", "type": "void (void)", "returnABI": "void"},
+        }
+        self.assertIsNone(shimgen.nsstring_data_oracle_candidate(
+            record, {"MosaicAppKitCompat"}))
+
+    def test_generated_export_manifest_lists_transient_symbols(self) -> None:
+        report = {"imports": [
+            {
+                "symbol": "_OBJC_CLASS_$_NSGenerated",
+                "runtimeProvider": "MosaicAppKitCompat",
+                "kind": "objc-class",
+                "status": "required-missing",
+            },
+            {
+                "symbol": "_NSGeneratedKey",
+                "runtimeProvider": "MosaicAppKitCompat",
+                "kind": "data-or-constant",
+                "status": "required-missing",
+            },
+        ]}
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            shimgen.generate(report, output)
+            import json
+            manifest = json.loads((output / "generated-exports.json").read_text())
+        provider = next(
+            item for item in manifest["providers"]
+            if item["runtimeProvider"] == "MosaicAppKitCompat"
+        )
+        self.assertEqual(
+            set(provider["symbols"]),
+            {
+                "_OBJC_CLASS_$_NSGenerated",
+                "_OBJC_METACLASS_$_NSGenerated",
+                "_NSGeneratedKey",
+            },
+        )
 
 
 

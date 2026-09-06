@@ -33,6 +33,12 @@ int main() {
         return fail("OpenGL framework identity no longer routes to the OpenGL shim");
     }
 
+    if (!routesTo(registry,
+                  "/usr/lib/swift/libswiftCoreGraphics.dylib",
+                  "@rpath/MSCG.framework/MSCG")) {
+        return fail("macOS libswiftCoreGraphics no longer routes to its native-augmented facade");
+    }
+
     for (const std::string_view installName : {
              std::string_view("/Library/Frameworks/Vulkan.framework/Versions/A/Vulkan"),
              std::string_view("@rpath/libvulkan.dylib"),

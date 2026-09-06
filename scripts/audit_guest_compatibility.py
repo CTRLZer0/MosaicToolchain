@@ -11,14 +11,18 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextvars
+import hashlib
 import json
 import mmap
 import os
 import pathlib
 import plistlib
 import re
+import shutil
 import subprocess
 import struct
+import tempfile
 import sys
 from typing import Iterable
 
@@ -141,7 +145,103 @@ DYNAMIC_LOADER_SYMBOLS = {
 }
 
 
+class AnalysisCache:
+    """Cache raw Mach-O tool output, never routing or coverage decisions.
+
+    Content hashes are deliberately recomputed: timestamps alone miss replaced
+    binaries. Tool resolution follows the active Xcode selection on every lookup.
+    Unavailable/corrupt cache storage degrades to a normal scan.
+    """
+    def __init__(self, directory: pathlib.Path | None = None):
+        self.directory = directory
+        self.memory: dict[str, str] = {}
+        self.hits = 0
+        self.misses = 0
+
+    @staticmethod
+    def digest(path: pathlib.Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def key(self, command: list[str]) -> str | None:
+        # Only file-local, read-only extraction commands are eligible. Registry,
+        # SDK discovery, codesign and all other commands always execute afresh.
+        if (len(command) != 5 or command[1] != "-arch" or
+                (command[0], command[3]) not in {
+                    ("dyld_info", "-imports"), ("dyld_info", "-exports"), ("otool", "-l")}):
+            return None
+        try:
+            tool = pathlib.Path(_run_uncached(["xcrun", "--find", command[0]]).strip())
+            launcher = shutil.which(command[0])
+            if launcher is None:
+                return None
+            payload = [1, command, str(pathlib.Path.cwd()), str(tool),
+                       self.digest(tool), launcher, self.digest(pathlib.Path(launcher)),
+                       os.environ.get("DEVELOPER_DIR"),
+                       self.digest(pathlib.Path(command[-1]))]
+            return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
+        except (OSError, RuntimeError):
+            return None
+
+    def execute(self, command: list[str]) -> str:
+        key = self.key(command)
+        if key is None:
+            return _run_uncached(command)
+        if key in self.memory:
+            self.hits += 1
+            return self.memory[key]
+        destination = self.directory / (key + ".json") if self.directory else None
+        if destination:
+            try:
+                record = json.loads(destination.read_text())
+                output = record["output"]
+                if (record["key"] == key and isinstance(output, str) and
+                        record["sha256"] == hashlib.sha256(output.encode()).hexdigest()):
+                    self.memory[key] = output
+                    self.hits += 1
+                    return output
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        self.misses += 1
+        output = _run_uncached(command)  # Failures are never cached.
+        # A concurrent rebuild must not associate new output with old content.
+        if self.key(command) != key:
+            raise RuntimeError(f"image or analysis tool changed during scan: {command[-1]}; retry")
+        self.memory[key] = output
+        if destination:
+            temporary = None
+            try:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(mode="w", dir=destination.parent,
+                                                 delete=False, encoding="utf-8") as stream:
+                    temporary = pathlib.Path(stream.name)
+                    json.dump({"key": key, "output": output,
+                               "sha256": hashlib.sha256(output.encode()).hexdigest()}, stream)
+                temporary.replace(destination)
+            except OSError:
+                pass
+            finally:
+                if temporary is not None:
+                    try:
+                        temporary.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        return output
+
+
+ANALYSIS_CACHE: contextvars.ContextVar[AnalysisCache | None] = contextvars.ContextVar(
+    "mosaic_analysis_cache", default=None)
+
+
 def run(command: list[str]) -> str:
+    cache = ANALYSIS_CACHE.get()
+    return cache.execute(command) if cache is not None else _run_uncached(command)
+
+
+def _run_uncached(command: list[str]) -> str:
     result = subprocess.run(command, check=False, capture_output=True, text=True, errors="replace")
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "command failed: " + " ".join(command))
@@ -421,14 +521,47 @@ def load_registry(path: pathlib.Path | None) -> dict[str, dict[str, object]]:
     return result
 
 
+def load_generated_export_manifest(path: pathlib.Path | None) -> dict[str, set[str]]:
+    """Load exports emitted by shimgen for the previous guest build.
+
+    Pre-generation audits must not treat those transient exports as stable Mosaic
+    coverage, otherwise shimgen can remove the very source that supplied them.
+    """
+    if path is None or not path.exists():
+        return {}
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or payload.get("schemaVersion") != 1:
+        raise ValueError(f"invalid generated export manifest: {path}")
+    providers = payload.get("providers", [])
+    if not isinstance(providers, list):
+        raise ValueError(f"invalid generated export providers: {path}")
+    result: dict[str, set[str]] = collections.defaultdict(set)
+    for item in providers:
+        if not isinstance(item, dict):
+            raise ValueError(f"invalid generated export record: {path}")
+        provider = item.get("runtimeProvider")
+        symbols = item.get("symbols")
+        if not isinstance(provider, str) or not provider or not isinstance(symbols, list):
+            raise ValueError(f"invalid generated export record: {path}")
+        for symbol in symbols:
+            if not isinstance(symbol, str) or not symbol:
+                raise ValueError(f"invalid generated export symbol: {path}")
+            result[provider].add(symbol)
+    return dict(result)
+
+
 def scan_shim_images(
     root: pathlib.Path | None,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     """Scan Mosaic Mach-O exports/re-exports once for later native expansion."""
     if root is None or not root.exists():
         return {}, {}
-    collected: dict[str, set[str]] = collections.defaultdict(set)
-    reexports: dict[str, set[str]] = collections.defaultdict(set)
+    # A build tree contains the top-level framework product plus one embedded
+    # copy per runner. Coverage must describe what *every* runnable slot can
+    # actually resolve. Unioning duplicate facade copies creates false
+    # status=mosaic records whenever only a stale/newer copy owns a symbol.
+    export_instances: dict[str, list[set[str]]] = collections.defaultdict(list)
+    reexport_instances: dict[str, list[set[str]]] = collections.defaultdict(list)
     for path in root.rglob("*"):
         if not path.is_file() or not is_macho(path):
             continue
@@ -438,19 +571,34 @@ def scan_shim_images(
         own_exports = parse_exports(path)
         linked = parse_reexports(path)
         for name in names:
-            collected[name].update(own_exports)
-            reexports[name].update(linked)
-    return dict(collected), dict(reexports)
+            export_instances[name].append(set(own_exports))
+            reexport_instances[name].append(set(linked))
+
+    def common(instances: dict[str, list[set[str]]]) -> dict[str, set[str]]:
+        result: dict[str, set[str]] = {}
+        for name, copies in instances.items():
+            if not copies:
+                continue
+            shared = set(copies[0])
+            for copy in copies[1:]:
+                shared.intersection_update(copy)
+            result[name] = shared
+        return result
+
+    return common(export_instances), common(reexport_instances)
 
 
 def shim_exports(
     root: pathlib.Path | None,
     native_exports: dict[str, set[str]] | None = None,
     scan: tuple[dict[str, set[str]], dict[str, set[str]]] | None = None,
+    ignored_exports: dict[str, set[str]] | None = None,
 ) -> dict[str, set[str]]:
     collected, reexports = scan if scan is not None else scan_shim_images(root)
     collected = {name: set(symbols) for name, symbols in collected.items()}
     reexports = {name: set(dependencies) for name, dependencies in reexports.items()}
+    for provider, symbols in (ignored_exports or {}).items():
+        collected.setdefault(provider, set()).difference_update(symbols)
     changed = True
     while changed:
         changed = False
@@ -544,13 +692,13 @@ def _parse_tapi_stub(stub: pathlib.Path, target: str) -> dict[str, tuple[set[str
                 links.update(_tapi_values(entry, "libraries"))
                 for key in ("symbols", "weak-symbols", "thread-local-symbols"):
                     for symbol in _tapi_values(entry, key):
+                        # Keep linker directives as directives only. In particular,
+                        # $ld$previous$ describes compatibility for clients that are
+                        # being linked now; it does not make the logical symbol part
+                        # of this image's current dyld export trie. Treating it as a
+                        # runtime export produces false native coverage for already
+                        # linked macOS guests (for example Foundation.AffineTransform).
                         symbols.add(symbol)
-                        if symbol.startswith("$ld$previous$"):
-                            fields = symbol.split("$", 8)
-                            if len(fields) == 9 and fields[8].endswith("$"):
-                                logical = fields[8][:-1]
-                                if logical.startswith("_"):
-                                    symbols.add(logical)
                 for class_name in _tapi_values(entry, "objc-classes"):
                     symbols.update({f"_OBJC_CLASS_$_{class_name}",
                                     f"_OBJC_METACLASS_$_{class_name}"})
@@ -723,19 +871,11 @@ def sdk_tapi_exports(
                     links[name].update(values(block, "libraries"))
                     for key in ("symbols", "weak-symbols", "thread-local-symbols"):
                         for symbol in values(block, key):
+                            # Linker compatibility directives are not runtime
+                            # exports. Preserve the directive string for diagnostics,
+                            # but never synthesize its logical symbol into dyld
+                            # coverage for an already-linked guest.
                             own[name].add(symbol)
-                            # TAPI uses $ld$previous$ when an ABI symbol moved
-                            # from another image into the current one. Apple's
-                            # nm exposes both the directive and the logical
-                            # symbol, so mirror that behavior. Do not generalize
-                            # this to $ld$hide$/$ld$add$: those directives have
-                            # different visibility/version semantics.
-                            if symbol.startswith("$ld$previous$"):
-                                fields = symbol.split("$", 8)
-                                if len(fields) == 9 and fields[8].endswith("$"):
-                                    logical = fields[8][:-1]
-                                    if logical.startswith("_"):
-                                        own[name].add(logical)
                     for class_name in values(block, "objc-classes"):
                         own[name].update({f"_OBJC_CLASS_$_{class_name}",
                                           f"_OBJC_METACLASS_$_{class_name}"})
@@ -1316,6 +1456,7 @@ def audit(
     registry_path: pathlib.Path | None = None,
     dependency_map: pathlib.Path | None = None,
     runtime_log: pathlib.Path | None = None,
+    generated_exports_path: pathlib.Path | None = None,
 ) -> dict[str, object]:
     if not guest.exists():
         raise ValueError(f"guest path does not exist: {guest}")
@@ -1398,7 +1539,9 @@ def audit(
 
     native_exports = sdk_tapi_exports(
         sdk_root, providers=native_provider_requests)
-    exports = shim_exports(shim_root, native_exports, scan=shim_scan)
+    ignored_generated_exports = load_generated_export_manifest(generated_exports_path)
+    exports = shim_exports(
+        shim_root, native_exports, scan=shim_scan, ignored_exports=ignored_generated_exports)
 
     records: list[dict[str, object]] = []
     for record in sorted(imports.values(), key=lambda item: (str(item["provider"]), str(item["symbol"]))):
@@ -1458,6 +1601,10 @@ def audit(
         "macosSdkRoot": str(macos_sdk_root) if macos_sdk_root else None,
         "shimRoot": str(shim_root) if shim_root else None,
         "registry": str(registry_path) if registry_path else None,
+        "ignoredGeneratedExportManifest": (
+            str(generated_exports_path) if generated_exports_path else None),
+        "ignoredGeneratedExportCount": sum(
+            len(symbols) for symbols in ignored_generated_exports.values()),
         "scanComplete": not scan_errors and coverage["complete"] is not False,
         "closureCoverage": coverage,
         "dynamicLoadCoverage": dynamic_coverage,
@@ -1533,13 +1680,21 @@ def main() -> int:
         "--runtime-log", type=pathlib.Path,
         help="Run-scoped log used to reconcile observed dlopen/fault-in activity with static candidates",
     )
+    parser.add_argument(
+        "--ignore-generated-exports", type=pathlib.Path,
+        help=("shimgen generated-exports.json from the previous guest build; transient "
+              "exports are excluded from pre-generation Mosaic coverage"),
+    )
     parser.add_argument("--summary", action="store_true", help="Print a compact report")
     parser.add_argument(
         "--strict",
         action="store_true",
         help="Return failure when a required symbol is not covered",
     )
+    parser.add_argument("--cache-dir", type=pathlib.Path,
+                        help="Reuse content-addressed Mach-O analysis across audit runs")
     args = parser.parse_args()
+    cache_token = ANALYSIS_CACHE.set(AnalysisCache(args.cache_dir))
 
     try:
         sdk_root = args.sdk_root or pathlib.Path(
@@ -1548,11 +1703,14 @@ def main() -> int:
         macos_sdk_root = args.macos_sdk_root or pathlib.Path(
             run(["xcrun", "--sdk", "macosx", "--show-sdk-path"]).strip()
         )
-        report = audit(args.guest, args.shim_root, sdk_root, macos_sdk_root, args.registry,
-                       args.dependency_map, args.runtime_log)
+        report = audit(
+            args.guest, args.shim_root, sdk_root, macos_sdk_root, args.registry,
+            args.dependency_map, args.runtime_log, args.ignore_generated_exports)
     except (OSError, RuntimeError, ValueError, plistlib.InvalidFileException) as error:
         print(f"audit_guest_compatibility: {error}", file=sys.stderr)
         return 2
+    finally:
+        ANALYSIS_CACHE.reset(cache_token)
 
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

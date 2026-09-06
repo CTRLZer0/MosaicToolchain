@@ -80,8 +80,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--data-oracle",
         type=Path,
-        help=("optional macOS mosaic-objc-oracle executable; only SDK-certified "
-              "NSString data imports may be promoted from NULL to host-exact values"),
+        help=("optional macOS mosaic-objc-oracle executable; SDK-certified NSString "
+              "data imports may be promoted from NULL to host-exact values"),
+    )
+    parser.add_argument(
+        "--probe-unknown-nsstring-provider",
+        action="append",
+        default=[],
+        help=("runtime provider whose function-or-unknown imports may be isolated-probed "
+              "as NSString data; repeatable and never promotes a failed observation"),
     )
     return parser.parse_args(argv)
 
@@ -174,8 +181,16 @@ def existing_symbols(paths: Iterable[Path]) -> tuple[set[str], set[str], set[str
         r")\s+(?:const\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=",
         re.MULTILINE,
     )
+    # Match a definition from its declaration line instead of starting at an
+    # annotation on the preceding line.  The old unanchored expression could
+    # consume ``__attribute__((used, visibility(...)))`` through the real
+    # function body opener and record ``__attribute__``/``visibility`` rather
+    # than the exported function name.
     function_re = re.compile(
-        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*(?:__attribute__\s*\(\([^{}]*\)\)\s*)*\{",
+        r"^[ \t]*(?!__attribute__\b)"
+        r"(?:[A-Za-z_][A-Za-z0-9_]*[ \t*]+)+"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*"
+        r"(?:__attribute__\s*\(\([^{}]*\)\)\s*)*\{",
         re.MULTILINE,
     )
     asm_label_re = re.compile(r'__asm__\s*\(\s*"([^"\s]+)"\s*\)')
@@ -254,17 +269,34 @@ def _normalized_data_type(type_name: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
 
 
-def nsstring_data_oracle_candidate(record: dict[str, object]) -> tuple[str, str] | None:
-    """Return (component, symbol) only for an SDK-certified NSString data import."""
-    if str(record.get("kind")) != "data-or-constant":
-        return None
+def nsstring_data_oracle_candidate(
+    record: dict[str, object], probe_unknown_providers: set[str] | None = None,
+) -> tuple[str, str] | None:
+    """Return a host-observable NSString data candidate without guessing its ABI.
+
+    Public/SDK-known data is accepted from its declaration.  Unknown imports are
+    considered only for explicitly opted-in runtime providers; the isolated oracle
+    must then prove that the exported slot contains an NSString before generation.
+    """
+    probe_unknown_providers = probe_unknown_providers or set()
+    kind = str(record.get("kind"))
     abi = record.get("abi")
-    if not isinstance(abi, dict) or abi.get("declarationKind") != "data":
+    component = ""
+    if kind == "data-or-constant":
+        if not isinstance(abi, dict) or abi.get("declarationKind") != "data":
+            return None
+        type_names = [str(abi.get("type", "")), str(abi.get("spelledType", ""))]
+        if not any(_normalized_data_type(value) == "NSString *" for value in type_names if value):
+            return None
+        component = str(abi.get("component", ""))
+    elif kind == "function-or-unknown" and runtime_provider(record) in probe_unknown_providers:
+        # A real typed function must never be reinterpreted as data.  This path is
+        # only for imports for which the static audit found no authoritative ABI.
+        if isinstance(abi, dict) and abi.get("declarationKind"):
+            return None
+        component = str(record.get("provider", ""))
+    else:
         return None
-    type_names = [str(abi.get("type", "")), str(abi.get("spelledType", ""))]
-    if not any(_normalized_data_type(value) == "NSString *" for value in type_names if value):
-        return None
-    component = str(abi.get("component", ""))
     symbol = str(record.get("symbol", ""))
     if not component or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", component):
         return None
@@ -275,6 +307,7 @@ def nsstring_data_oracle_candidate(record: dict[str, object]) -> tuple[str, str]
 
 def observe_nsstring_data(
     records: Iterable[dict[str, object]], oracle: Path | None, *, timeout: float = 5.0,
+    probe_unknown_providers: set[str] | None = None,
 ) -> tuple[dict[tuple[str, str], dict[str, object]], list[dict[str, object]]]:
     """Observe exact NSString constants on macOS without making generation depend on success."""
     observations: dict[tuple[str, str], dict[str, object]] = {}
@@ -285,7 +318,7 @@ def observe_nsstring_data(
         raise ValueError(f"data oracle is not a file: {oracle}")
     candidates = sorted({
         candidate for record in records
-        for candidate in [nsstring_data_oracle_candidate(record)]
+        for candidate in [nsstring_data_oracle_candidate(record, probe_unknown_providers)]
         if candidate is not None
     })
     for component, symbol in candidates:
@@ -320,6 +353,42 @@ def observe_nsstring_data(
     return observations, failures
 
 
+
+
+def promote_observed_unknown_nsstring_records(
+    records: Iterable[dict[str, object]],
+    observations: dict[tuple[str, str], dict[str, object]],
+    probe_unknown_providers: set[str] | None = None,
+) -> list[dict[str, object]]:
+    """Promote only host-proven unknown NSString slots to ordinary data records."""
+    promoted: list[dict[str, object]] = []
+    for original in records:
+        record = dict(original)
+        if str(record.get("kind")) == "function-or-unknown":
+            candidate = nsstring_data_oracle_candidate(record, probe_unknown_providers)
+            observation = observations.get(candidate) if candidate is not None else None
+            if observation is not None:
+                component, _ = candidate
+                record["kind"] = "data-or-constant"
+                record["abi"] = {
+                    "component": component,
+                    "declarationKind": "data",
+                    "spelledType": "host-observed NSString * const",
+                    "type": "NSString *const",
+                    "evidence": "host-exact",
+                }
+                profile = dict(record.get("semanticProfile") or {})
+                profile.update({
+                    "behaviorClass": "constant-value",
+                    "ownership": "n/a",
+                    "reason": "macOS runtime proved an NSString data slot and exact value.",
+                    "requiresContract": False,
+                    "risk": "low",
+                })
+                record["semanticProfile"] = profile
+        promoted.append(record)
+    return promoted
+
 def data_observation(
     record: dict[str, object], observations: dict[tuple[str, str], dict[str, object]],
 ) -> dict[str, object] | None:
@@ -353,6 +422,23 @@ def generated_function_records(
             continue
         by_symbol.setdefault(symbol, record)
     return [by_symbol[symbol] for symbol in sorted(by_symbol)]
+
+
+def generated_export_symbols(
+    records: Iterable[dict[str, object]],
+    existing_classes: set[str], existing_data: set[str], existing_functions: set[str],
+) -> list[str]:
+    symbols: set[str] = set()
+    for class_name in generated_class_names(records, existing_classes):
+        symbols.add(f"_OBJC_CLASS_$_{class_name}")
+        symbols.add(f"_OBJC_METACLASS_$_{class_name}")
+    symbols.update(f"_{name}" for name in generated_data_names(records, existing_data))
+    symbols.update(
+        str(record.get("symbol", ""))
+        for record in generated_function_records(records, existing_functions)
+        if str(record.get("symbol", ""))
+    )
+    return sorted(symbols)
 
 
 def function_fallback_policy(record: dict[str, object]) -> tuple[str, str]:
@@ -647,9 +733,13 @@ def generate(
     out_dir: Path,
     existing_sources: Iterable[Path] = (),
     *, include_optional: bool = False, data_oracle: Path | None = None,
+    probe_unknown_nsstring_providers: set[str] | None = None,
 ) -> tuple[int, int, int]:
     records = missing_records(report, include_optional=include_optional)
-    observations, observation_failures = observe_nsstring_data(records, data_oracle)
+    observations, observation_failures = observe_nsstring_data(
+        records, data_oracle, probe_unknown_providers=probe_unknown_nsstring_providers)
+    records = promote_observed_unknown_nsstring_records(
+        records, observations, probe_unknown_nsstring_providers)
     existing_classes, existing_data, existing_functions = existing_symbols(existing_sources)
     grouped: dict[str, list[dict[str, object]]] = collections.defaultdict(list)
     for record in records:
@@ -665,6 +755,7 @@ def generate(
     generated = 0
     semantic_review: list[dict[str, object]] = []
     provider_manifest: list[dict[str, object]] = []
+    generated_export_manifest: list[dict[str, object]] = []
     shims = set(KNOWN_SHIMS)
     shims.update(grouped)
     for shim in sorted(shims):
@@ -674,6 +765,13 @@ def generate(
         source_path = out_dir / source_name(shim)
         source_path.write_text(source, encoding="utf-8")
         function_fallbacks = generated_function_records(shim_records, existing_functions)
+        export_symbols = generated_export_symbols(
+            shim_records, existing_classes, existing_data, existing_functions)
+        if export_symbols:
+            generated_export_manifest.append({
+                "runtimeProvider": shim,
+                "symbols": export_symbols,
+            })
         safe_count = len(generated_class_names(shim_records, existing_classes))
         safe_count += len(generated_data_names(shim_records, existing_data))
         safe_count += len(function_fallbacks)
@@ -723,6 +821,12 @@ def generate(
     (out_dir / "providers.json").write_text(
         json.dumps(provider_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
+    (out_dir / "generated-exports.json").write_text(
+        json.dumps({
+            "schemaVersion": 1,
+            "providers": generated_export_manifest,
+        }, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
     return len(records), generated, len(review)
 
 
@@ -732,7 +836,8 @@ def main(argv: list[str] | None = None) -> int:
         report = {"imports": []} if args.empty else read_report(args.diff)
         total, generated, review = generate(
             report, args.out_dir, args.existing_source, include_optional=args.include_optional,
-            data_oracle=args.data_oracle)
+            data_oracle=args.data_oracle,
+            probe_unknown_nsstring_providers=set(args.probe_unknown_nsstring_provider))
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"mosaic-shimgen: {error}", file=sys.stderr)
         return 2

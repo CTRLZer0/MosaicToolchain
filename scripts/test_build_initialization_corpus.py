@@ -1,5 +1,7 @@
 import importlib.util
 import pathlib
+import plistlib
+import tempfile
 import unittest
 
 MODULE_PATH = pathlib.Path(__file__).with_name("build_initialization_corpus.py")
@@ -39,6 +41,24 @@ class BlockerClassificationTests(unittest.TestCase):
         scoped = corpus.annotate_blocker_scope(blocker, set(), "com.example.wrapper")
         self.assertFalse(scoped["productBlocker"])
         self.assertEqual(scoped["scope"], "corpus-noncanonical-bundle")
+
+
+    def test_script_bundle_executable_is_probe_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = pathlib.Path(temporary) / "Script.app"
+            executable_dir = app / "Contents/MacOS"
+            executable_dir.mkdir(parents=True)
+            (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleIdentifier": "com.example.script",
+                "CFBundleExecutable": "Script",
+            }))
+            (executable_dir / "Script").write_text("#!/usr/bin/env python3\nprint('ok')\n")
+            blocker = corpus.classify_blocker(
+                "mosaic-run: only little-endian 64-bit Mach-O images are supported", app)
+            self.assertEqual(blocker["key"], "script-bundle-executable")
+            scoped = corpus.annotate_blocker_scope(blocker, set(), "com.example.script")
+            self.assertFalse(scoped["productBlocker"])
+            self.assertEqual(scoped["scope"], "corpus-noncanonical-bundle")
 
     def test_crossover_helper_image_limit_is_probe_only(self):
         blocker = corpus.classify_blocker(

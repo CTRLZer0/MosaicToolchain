@@ -19,6 +19,77 @@ audit = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(audit)
 
 
+class AnalysisCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.binary = self.root / "image"
+        self.binary.write_bytes(b"original")
+        self.tool = self.root / "dyld_info"
+        self.tool.write_bytes(b"tool-v1")
+        launcher = patch.object(audit.shutil, "which", return_value=str(self.tool))
+        launcher.start()
+        self.addCleanup(launcher.stop)
+        self.command = ["dyld_info", "-arch", "arm64", "-exports", str(self.binary)]
+        self.executions = 0
+
+    def execute(self, command):
+        if command[0] == "xcrun":
+            return str(self.tool)
+        self.executions += 1
+        return "-exports: " + self.binary.read_text()
+
+    def test_persistent_hits_and_content_invalidation(self):
+        cache_dir = self.root / "cache"
+        with patch.object(audit, "_run_uncached", side_effect=self.execute):
+            first = audit.AnalysisCache(cache_dir)
+            self.assertEqual(first.execute(self.command), "-exports: original")
+            self.assertEqual(first.execute(self.command), "-exports: original")
+            second = audit.AnalysisCache(cache_dir)
+            self.assertEqual(second.execute(self.command), "-exports: original")
+            self.assertEqual(self.executions, 1)
+            stamp = self.binary.stat()
+            self.binary.write_bytes(b"modified")
+            import os
+            os.utime(self.binary, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertEqual(second.execute(self.command), "-exports: modified")
+            self.tool.write_bytes(b"tool-v2")
+            second.execute(self.command)
+            self.assertEqual(self.executions, 3)
+
+    def test_corrupt_storage_and_non_directory_fall_back(self):
+        cache_dir = self.root / "cache"
+        with patch.object(audit, "_run_uncached", side_effect=self.execute):
+            audit.AnalysisCache(cache_dir).execute(self.command)
+            next(cache_dir.glob("*.json")).write_text('{"output": false}')
+            self.assertEqual(audit.AnalysisCache(cache_dir).execute(self.command),
+                             "-exports: original")
+            self.assertEqual(audit.AnalysisCache(self.binary).execute(self.command),
+                             "-exports: original")
+            self.assertEqual(self.executions, 3)
+
+    def test_failures_retry_and_registry_is_never_cached(self):
+        cache = audit.AnalysisCache()
+        with patch.object(audit, "_run_uncached", side_effect=self.execute):
+            with patch.object(cache, "key", return_value="key"):
+                with patch.object(audit, "_run_uncached", side_effect=RuntimeError("bad image")):
+                    with self.assertRaises(RuntimeError):
+                        cache.execute(self.command)
+                self.assertEqual(cache.execute(self.command), "-exports: original")
+            cache.execute(["mosaic-compat", "registry", "--json"])
+            cache.execute(["mosaic-compat", "registry", "--json"])
+            self.assertEqual(self.executions, 3)
+
+    def test_concurrent_rebuild_is_an_error(self):
+        cache = audit.AnalysisCache(self.root / "cache")
+        with patch.object(cache, "key", side_effect=["before", "after"]):
+            with patch.object(audit, "_run_uncached", return_value="new output"):
+                with self.assertRaisesRegex(RuntimeError, "changed during scan"):
+                    cache.execute(self.command)
+        self.assertFalse(cache.memory)
+
+
 class GuestAuditTests(unittest.TestCase):
     def test_arm64e_image_is_scanned_using_its_actual_subtype(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -105,7 +176,7 @@ exports:
             self.assertEqual(exports["SwiftUI"], {"_OwnView", "_ViewProtocol"})
             self.assertNotIn("Unrelated", exports)
 
-    def test_tapi_previous_directive_exposes_migrated_logical_symbol(self) -> None:
+    def test_tapi_previous_directive_is_not_a_runtime_export(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             framework = root / "System/Library/Frameworks/Foundation.framework/Foundation.tbd"
@@ -125,7 +196,7 @@ exports:
 """)
             exports = audit.sdk_tapi_exports(root)
             self.assertIn(directive, exports["Foundation"])
-            self.assertIn(migrated, exports["Foundation"])
+            self.assertNotIn(migrated, exports["Foundation"])
 
     def test_system_dylib_reexports_use_only_linked_arm64_ios_exports(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -496,6 +567,63 @@ Load command 2
             "swift-function",
         )
         self.assertEqual(audit.symbol_kind("_$s7SwiftUI4TextVMn"), "swift-mangled")
+
+
+    def test_duplicate_runtime_facades_require_export_in_every_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            top = root / "MosaicAppKitCompat.framework" / "MosaicAppKitCompat"
+            slot = root / "MosaicAOTSlot0.appex" / "Frameworks" / \
+                "MosaicAppKitCompat.framework" / "MosaicAppKitCompat"
+            top.parent.mkdir(parents=True)
+            slot.parent.mkdir(parents=True)
+            top.write_bytes(b"top")
+            slot.write_bytes(b"slot")
+
+            exports = {
+                top: {"_Stable", "_OnlyTopLevel"},
+                slot: {"_Stable"},
+            }
+            with patch.object(audit, "is_macho", return_value=True), \
+                 patch.object(audit, "parse_exports", side_effect=lambda p: exports[p]), \
+                 patch.object(audit, "parse_reexports", return_value=set()):
+                collected, _ = audit.scan_shim_images(root)
+
+        self.assertEqual(collected["MosaicAppKitCompat"], {"_Stable"})
+        self.assertNotIn("_OnlyTopLevel", collected["MosaicAppKitCompat"])
+
+    def test_generated_exports_are_not_allowed_to_self_promote(self) -> None:
+        scan = (
+            {
+                "MosaicAppKitCompat": {"_Stable", "_Generated"},
+                "Alias": set(),
+            },
+            {"Alias": {"MosaicAppKitCompat"}},
+        )
+        exports = audit.shim_exports(
+            None, scan=scan,
+            ignored_exports={"MosaicAppKitCompat": {"_Generated"}},
+        )
+        self.assertIn("_Stable", exports["MosaicAppKitCompat"])
+        self.assertNotIn("_Generated", exports["MosaicAppKitCompat"])
+        self.assertNotIn("_Generated", exports["Alias"])
+        self.assertEqual(
+            audit.classify("_Generated", "AppKit", False, set(), exports, {}, {}),
+            ("required-missing", "MosaicAppKitCompat"),
+        )
+
+    def test_generated_export_manifest_is_schema_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "generated-exports.json"
+            path.write_text(
+                '{"schemaVersion":1,"providers":[{"runtimeProvider":"MJ",'
+                '"symbols":["__LSGenerated"]}]}',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                audit.load_generated_export_manifest(path),
+                {"MJ": {"__LSGenerated"}},
+            )
 
 
 

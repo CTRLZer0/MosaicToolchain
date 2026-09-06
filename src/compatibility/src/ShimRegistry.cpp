@@ -132,6 +132,9 @@ ShimRegistry ShimRegistry::makeBuiltIn() {
     add("swift-runtime", "libswiftCore", "@rpath/MSR.framework/MSR",
         ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
         "Re-exports Apple iOS libswiftCore and supplies only verified macOS-only stdlib entrypoints through a compact load-command-safe provider identity.");
+    add("swift-runtime", "libswiftCoreGraphics", "@rpath/MSCG.framework/MSCG",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports Apple iOS libswiftCoreGraphics and adds verified macOS-only CoreGraphics Swift overlay APIs.");
     add("security", "Security", "@rpath/MU.framework/MU",
         ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
         "Re-exports Security and provides selected desktop authorization/keychain APIs.");

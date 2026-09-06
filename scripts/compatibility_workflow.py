@@ -79,6 +79,27 @@ def runtime_evidence(path: pathlib.Path | None, guest_images: set[str] | None = 
     semantic_faults = len(re.findall(r"\[MosaicSemantic\] execution fault", text, re.I))
     generated_fallbacks = sorted(set(re.findall(
         r"\[MosaicGeneratedFallback\].*?symbol=([^\s]+)", text)))
+    xpc_failures = []
+    seen_xpc = set()
+    xpc_pattern = re.compile(
+        r"\[MosaicXPC\]\s+lookup\s+kind=(\S+)\s+service=(\S+)\s+"
+        r"resolved=(\S+)\s+result=missing\s+reason=(\S+)")
+    for number, line in enumerate(lines, 1):
+        match = xpc_pattern.search(line)
+        if match is None:
+            continue
+        key = match.groups()
+        if key in seen_xpc:
+            continue
+        seen_xpc.add(key)
+        kind, service, resolved, reason = key
+        xpc_failures.append({
+            "line": number, "kind": kind, "service": service,
+            "resolved": None if resolved == "-" else resolved, "reason": reason,
+            "nextAction": (
+                "Add or promote a trusted ServiceContract/provider route for this service; "
+                "do not expose host launchd unless semantics are verified."),
+        })
     ui_health_acks = len(re.findall(r"ui-health-ack", text, re.I))
     ui_surface = bool(re.search(
         r"__MOSAIC_(?:UI|FRAME|METAL_SURFACE)__|guest frame received|guest Metal surface received",
@@ -95,11 +116,45 @@ def runtime_evidence(path: pathlib.Path | None, guest_images: set[str] | None = 
         "uiHealthAcks": ui_health_acks, "uiSurfaceObserved": ui_surface,
         "semanticMissing": semantic_missing, "semanticFaults": semantic_faults,
         "generatedFallbacks": generated_fallbacks,
+        "xpcFailures": xpc_failures,
+        "missingServices": sorted({failure["service"] for failure in xpc_failures}),
         "dynamicLoads": dynamic,
+        "missingSymbols": sorted(set(re.findall(r"Symbol not found:\s*(\S+)", text))),
         "runtimeGraphImages": int(graph[1]) if graph else None,
         "firstDiagnostic": evidence[0] if evidence else None,
         "evidence": evidence,
     }
+
+
+def reconcile_runtime_symbols(scan: dict, runtime: dict) -> list[dict]:
+    """Connect observed dyld failures to existing work without guessing ABI.
+
+    A log's bare symbol does not uniquely identify its provider. Preserve every
+    matching import and flag ambiguity instead of choosing a route by name.
+    """
+    failures = []
+    for symbol in runtime.get("missingSymbols", []):
+        matches = [row for row in scan.get("imports", []) if row.get("symbol") == symbol]
+        predicted = any(row.get("status") == "required-missing" for row in matches)
+        ambiguous = len({row.get("provider") for row in matches}) > 1
+        if ambiguous:
+            action = "Match the runtime expected library to the audit provider before choosing a fix."
+        elif predicted:
+            action = "Address the existing provider work queue; verify ABI before implementing unknown symbols."
+        elif matches:
+            action = "Check the signed runner's exports and refine the audit using this runtime discrepancy."
+        else:
+            action = "Recover the runtime-loaded image and extend the audited closure before implementing a fix."
+        failures.append({
+            "symbol": symbol, "predictedByAudit": predicted,
+            "providerAmbiguous": ambiguous,
+            "requiresEngineReview": not predicted or ambiguous,
+            "auditMatches": [{key: row.get(key) for key in
+                              ("provider", "runtimeProvider", "status", "kind", "binaries")}
+                             for row in matches],
+            "nextAction": action,
+        })
+    return failures
 
 
 def end_to_end_prediction(scan: dict, runtime: dict) -> dict:
@@ -154,6 +209,9 @@ def end_to_end_prediction(scan: dict, runtime: dict) -> dict:
     if runtime.get("generatedFallbacks"):
         risks.append(f"{len(runtime['generatedFallbacks'])} ABI-only generated fallback(s) were exercised")
         score -= min(15, 3 + len(runtime["generatedFallbacks"]) * 2)
+    if runtime.get("xpcFailures"):
+        blockers.append(f"{len(runtime['xpcFailures'])} unresolved XPC/bootstrap service route(s) observed")
+        score -= min(30, 8 + len(runtime["xpcFailures"]) * 3)
 
     if runtime.get("guestMainObserved") and not blockers:
         score += 5
@@ -286,6 +344,29 @@ def load_apps(manifest: pathlib.Path) -> list[dict]:
     return result
 
 
+def workflow_input(source: pathlib.Path, dependency_map: pathlib.Path | None = None,
+                   runtime_log: pathlib.Path | None = None) -> tuple[list[dict], dict]:
+    """Accept a corpus or a single original guest without manufacturing coverage."""
+    source = source.resolve()
+    if not source.exists():
+        raise ValueError(f"input does not exist: {source}")
+    if source.is_dir() or audit.is_macho(source):
+        identifier = re.sub(r"[^A-Za-z0-9_.-]", "-", source.stem).strip(".-") or "guest"
+        app = {"id": identifier, "guest": source}
+        for key, value in (("dependencyMap", dependency_map), ("runtimeLog", runtime_log)):
+            if value is not None:
+                if not value.is_file():
+                    raise ValueError(f"missing {key}: {value}")
+                app[key] = value.resolve()
+        return [app], {"inputKind": "guest", "inputPath": str(source),
+                       "manifestSHA256": None}
+    if dependency_map is not None or runtime_log is not None:
+        raise ValueError("--dependency-map and --runtime-log apply only to a direct guest; "
+                         "put per-app evidence in the corpus manifest")
+    return load_apps(source), {"inputKind": "corpus", "inputPath": str(source),
+                              "manifestSHA256": fingerprint(source)}
+
+
 def render_summary(report: dict) -> str:
     lines = ["# Compatibility workflow", "",
              "Static audit coverage is not a claim of runtime or UI support.", "",
@@ -319,6 +400,16 @@ def render_summary(report: dict) -> str:
         if first:
             lines.extend(["", f"First diagnostic (log line {first['line']}):", "",
                           "```text", first["text"], "```"])
+        for failure in app["runtime"].get("symbolFailures", []):
+            expected = "already in the strong-gap queue" if failure["predictedByAudit"] else "requires audit review"
+            lines.extend(["", f"Runtime symbol `{failure['symbol']}`: {expected}. "
+                          f"{failure['nextAction']}"])
+        for failure in app["runtime"].get("xpcFailures", []):
+            lines.extend([
+                "",
+                f"Runtime XPC service `{failure['service']}` ({failure['kind']}): "
+                f"{failure['reason']}. {failure['nextAction']}",
+            ])
         if app["signedRunners"]:
             lines.extend(["", "| Runner | Signature valid | Strong missing | Scan complete |",
                           "| --- | --- | --- | --- |"])
@@ -339,7 +430,9 @@ def render_summary(report: dict) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("manifest", type=pathlib.Path)
+    parser.add_argument("manifest", type=pathlib.Path, help="Corpus JSON, guest bundle or Mach-O closure")
+    parser.add_argument("--dependency-map", type=pathlib.Path, help="Planner map for a direct guest")
+    parser.add_argument("--runtime-log", type=pathlib.Path, help="Run-scoped log for a direct guest")
     parser.add_argument("--output", required=True, type=pathlib.Path, help="New artifact directory")
     parser.add_argument("--shim-root", required=True, type=pathlib.Path)
     parser.add_argument("--compat-bin", type=pathlib.Path,
@@ -347,9 +440,13 @@ def main() -> int:
     parser.add_argument("--baseline", type=pathlib.Path, help="Previous workflow.json")
     parser.add_argument("--packaged-host", type=pathlib.Path, help="Verify each signed runner separately")
     parser.add_argument("--generate", action="store_true", help="Generate isolated candidate shims")
+    parser.add_argument("--cache-dir", type=pathlib.Path,
+                        help="Reuse content-addressed Mach-O analysis across workflow runs")
     args = parser.parse_args()
+    analysis_cache = audit.AnalysisCache(args.cache_dir)
+    cache_token = audit.ANALYSIS_CACHE.set(analysis_cache)
     try:
-        apps = load_apps(args.manifest.resolve())
+        apps, input_evidence = workflow_input(args.manifest, args.dependency_map, args.runtime_log)
         baseline = json.loads(args.baseline.read_text()) if args.baseline else {"apps": []}
         previous = {app["id"]: app["audit"] for app in baseline["apps"]}
         # Never overwrite a previous baseline, source directory, or generator output.
@@ -380,6 +477,7 @@ def main() -> int:
             guest_images = ({path.name for path in entry_directory.iterdir() if path.is_file()}
                             if entry_directory.is_dir() else {app["guest"].name})
             runtime = runtime_evidence(app.get("runtimeLog"), guest_images)
+            runtime["symbolFailures"] = reconcile_runtime_symbols(scan, runtime)
             write_json(folder / "audit.json", scan)
             write_json(folder / "missing-images.json", scan["closureCoverage"]["missingImages"])
             write_json(folder / "runtime.json", runtime)
@@ -418,7 +516,7 @@ def main() -> int:
         report = {"schemaVersion": 1, "apps": completed, "priorities": merged["priorities"],
                   "registrySHA256": fingerprint(registry_path),
                   "engineSHA256": fingerprint(args.compat_bin),
-                  "manifestSHA256": fingerprint(args.manifest),
+                  **input_evidence,
                   "limitations": [
                       "Static dynamic-load strings are candidates, not proof that a path executes.",
                       "Reflective/generated paths absent from binaries still require runtime observation.",
@@ -433,6 +531,7 @@ def main() -> int:
                             "--diff", str(args.output / "required-symbols.json"),
                             "--out-dir", str(args.output / "candidate-shims"),
                             "--existing-source", str(ROOT / "src/compatibility/shims/ios")], check=True)
+        print(f"Mach-O analysis cache: {analysis_cache.hits} hits, {analysis_cache.misses} misses")
         print(f"Report: {args.output / 'SUMMARY.md'}")
         if any(not app["audit"]["scanComplete"] or
                not app["audit"]["closureCoverage"]["verified"] for app in completed):
@@ -445,6 +544,9 @@ def main() -> int:
             subprocess.CalledProcessError) as error:
         print(f"compatibility_workflow: {error}", file=sys.stderr)
         return 2
+
+    finally:
+        audit.ANALYSIS_CACHE.reset(cache_token)
 
 
 if __name__ == "__main__":

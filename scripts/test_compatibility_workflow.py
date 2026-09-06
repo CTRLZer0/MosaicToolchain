@@ -15,6 +15,78 @@ def record(symbol="_Shared", provider="MC", status="required-missing"):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_runtime_failure_reuses_static_queue_without_inventing_abi(self):
+        scan = {"imports": [record("_Missing")]}
+        failure = workflow.reconcile_runtime_symbols(scan, {"missingSymbols": ["_Missing"]})[0]
+        self.assertTrue(failure["predictedByAudit"])
+        self.assertFalse(failure["requiresEngineReview"])
+        self.assertEqual(failure["auditMatches"][0]["kind"], "function-or-unknown")
+        for status in ("native", "mosaic", "optional-missing"):
+            failure = workflow.reconcile_runtime_symbols(
+                {"imports": [record("_Missing", status=status)]},
+                {"missingSymbols": ["_Missing"]})[0]
+            self.assertTrue(failure["requiresEngineReview"])
+        failure = workflow.reconcile_runtime_symbols(scan, {"missingSymbols": ["_Dynamic"]})[0]
+        self.assertEqual(failure["auditMatches"], [])
+        self.assertTrue(failure["requiresEngineReview"])
+
+    def test_runtime_symbol_provider_ambiguity_is_preserved(self):
+        other = {**record("_Missing"), "provider": "Other"}
+        failure = workflow.reconcile_runtime_symbols(
+            {"imports": [record("_Missing"), other]}, {"missingSymbols": ["_Missing"]})[0]
+        self.assertTrue(failure["providerAmbiguous"])
+        self.assertTrue(failure["requiresEngineReview"])
+        self.assertEqual(len(failure["auditMatches"]), 2)
+
+    def test_runtime_missing_symbol_extraction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "run.log"
+            log.write_text("dlopen failed: Symbol not found: _Missing\n"
+                           "Symbol not found: _Missing\n")
+            self.assertEqual(workflow.runtime_evidence(log)["missingSymbols"], ["_Missing"])
+
+    def test_runtime_xpc_failure_extraction_is_deduplicated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "run.log"
+            log.write_text(
+                "[MosaicXPC] lookup kind=xpc-mach-service service=com.apple.dt.Xcode.LicenseAgreement "
+                "resolved=com.apple.dt.Xcode.LicenseAgreement result=missing "
+                "reason=no-virtual-endpoint-or-host-contract\n"
+                "[MosaicXPC] lookup kind=xpc-mach-service service=com.apple.dt.Xcode.LicenseAgreement "
+                "resolved=com.apple.dt.Xcode.LicenseAgreement result=missing "
+                "reason=no-virtual-endpoint-or-host-contract\n"
+                "[MosaicXPC] lookup kind=bootstrap service=com.apple.other resolved=- "
+                "result=missing reason=unresolved-name\n"
+            )
+            evidence = workflow.runtime_evidence(log)
+        self.assertEqual(evidence["missingServices"], [
+            "com.apple.dt.Xcode.LicenseAgreement", "com.apple.other"])
+        self.assertEqual(len(evidence["xpcFailures"]), 2)
+        self.assertEqual(evidence["xpcFailures"][0]["kind"], "xpc-mach-service")
+        self.assertIsNone(evidence["xpcFailures"][1]["resolved"])
+
+    def test_direct_guest_preserves_paths_and_optional_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            guest = Path(directory) / "An Editor.app"
+            guest.mkdir()
+            dependency_map = Path(directory) / "dependency-map.plist"
+            dependency_map.write_bytes(b"map")
+            apps, provenance = workflow.workflow_input(guest, dependency_map)
+            self.assertEqual(apps, [{"id": "An-Editor", "guest": guest.resolve(),
+                                     "dependencyMap": dependency_map.resolve()}])
+            self.assertEqual(provenance["inputKind"], "guest")
+            self.assertIsNone(provenance["manifestSHA256"])
+            self.assertNotIn("dependencyMap", workflow.workflow_input(guest)[0][0])
+            with self.assertRaisesRegex(ValueError, "missing runtimeLog"):
+                workflow.workflow_input(guest, runtime_log=guest / "absent")
+
+    def test_corpus_rejects_global_guest_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "corpus.json"
+            source.write_text('{"apps": []}')
+            with self.assertRaisesRegex(ValueError, "only to a direct guest"):
+                workflow.workflow_input(source, dependency_map=source)
+
     def test_prioritizes_shared_work_and_excludes_weak_imports(self):
         apps = [{"id": "a", "audit": {"imports": [record(), record("_Weak", status="optional-missing")]}},
                 {"id": "b", "audit": {"imports": [record(), record("_Other", "MU")]}}]

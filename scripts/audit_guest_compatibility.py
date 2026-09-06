@@ -97,7 +97,7 @@ PROVIDER_TO_SHIM = {
 ALIASES_TO_CANONICAL = {
     "M0": "MC", "M1": "MC", "M2": "MC", "M3": "MC",
     "M4": "MC", "M5": "MC", "M6": "MC", "M7": "MC",
-    "M8": "MC", "M9": "MC", "MA": "MC", "MB": "MC",
+    "M9": "MC", "MA": "MC", "MB": "MC",
     "MD": "MC", "ME": "MC", "MF": "MC", "MG": "MC",
     "MJ": "MC", "MK": "MC", "MU": "MZ", "MV": "MZ",
     "MW": "MZ", "MX": "MZ", "MY": "MZ", "NU": "MZ",

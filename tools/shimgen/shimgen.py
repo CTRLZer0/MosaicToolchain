@@ -41,7 +41,7 @@ SHIM_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 # Xcode projects never need provider-specific source-list edits or missing-file
 # workarounds. Runtime-only aliases are added dynamically from the audit.
 KNOWN_SHIMS = (
-    "CFN", "M2", "MC", "MH", "MHIT", "MI", "MosaicAppKitCompat", "MQ",
+    "CFN", "M2", "M8", "MC", "MH", "MHIT", "MI", "MosaicAppKitCompat", "MQ",
     "MS", "MSUI", "MSys", "MT", "MV", "MVK", "MW", "MWG", "MZ",
 )
 

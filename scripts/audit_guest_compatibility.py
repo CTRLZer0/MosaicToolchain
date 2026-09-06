@@ -70,7 +70,7 @@ PROVIDER_TO_SHIM = {
     "SecurityInterface": "MC",
     "ServiceManagement": "MC",
     "CoreServices": "MC",
-    "libcups": "MC",
+    "libcups": "ME",
     "libsandbox": "MC",
     "libbsm": "MC",
     "AppKit": "MosaicAppKitCompat",

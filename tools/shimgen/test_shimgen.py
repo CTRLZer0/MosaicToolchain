@@ -110,7 +110,7 @@ class ShimgenTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary)
             shimgen.generate({"imports": []}, output)
-            for provider in ("MSys", "MSUI", "M2", "M8", "MVK", "MWG"):
+            for provider in ("MSys", "MSUI", "M2", "M8", "ME", "MVK", "MWG"):
                 source = output / f"{provider}.generated.m"
                 self.assertTrue(source.exists(), provider)
                 self.assertIn("No ABI-safe generated symbols", source.read_text(encoding="utf-8"))

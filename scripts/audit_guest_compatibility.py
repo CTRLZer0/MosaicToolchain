@@ -57,9 +57,9 @@ SDK_AST_TYPEDEF_RE = re.compile(
 # implementation; aliases only re-export that binary.
 PROVIDER_TO_SHIM = {
     "Cocoa": "MC",
-    "ApplicationServices": "MC",
-    "Carbon": "MC",
-    "CoreWLAN": "MC",
+    "ApplicationServices": "M1",
+    "Carbon": "M2",
+    "CoreWLAN": "M3",
     "DiskManagement": "MDM",
     "IconServices": "MIS",
     "OSAnalytics": "MOA",
@@ -70,12 +70,12 @@ PROVIDER_TO_SHIM = {
     "DiskArbitration": "M4",
     "ForceFeedback": "M5",
     "IOBluetooth": "M6",
-    "OpenDirectory": "MC",
+    "OpenDirectory": "M7",
     "OpenGL": "M8",
     "Quartz": "MC",
-    "ScreenCaptureKit": "MC",
-    "SecurityInterface": "MC",
-    "ServiceManagement": "MC",
+    "ScreenCaptureKit": "MA",
+    "SecurityInterface": "MB",
+    "ServiceManagement": "MD",
     "CoreServices": "MC",
     "libcups": "ME",
     "libsandbox": "MC",
@@ -102,10 +102,8 @@ PROVIDER_TO_SHIM = {
 }
 
 ALIASES_TO_CANONICAL = {
-    "M0": "MC", "M1": "MC", "M2": "MC", "M3": "MC",
-    "M7": "MC",
-    "M9": "MC", "MA": "MC", "MB": "MC",
-    "MD": "MC", "MF": "MC", "MG": "MC",
+    "M0": "MC",
+    "M9": "MC", "MF": "MC", "MG": "MC",
     "MJ": "MC", "MK": "MC", "MU": "MZ", "MV": "MZ",
     "MW": "MZ", "MX": "MZ", "MY": "MZ", "NU": "MZ",
     "NV": "MZ", "NW": "MZ", "NX": "MZ",

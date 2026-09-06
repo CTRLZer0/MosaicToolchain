@@ -61,10 +61,10 @@ PROVIDER_TO_SHIM = {
     "Carbon": "MC",
     "CoreWLAN": "MC",
     "DiskArbitration": "M4",
-    "ForceFeedback": "MC",
-    "IOBluetooth": "MC",
+    "ForceFeedback": "M5",
+    "IOBluetooth": "M6",
     "OpenDirectory": "MC",
-    "OpenGL": "MC",
+    "OpenGL": "M8",
     "Quartz": "MC",
     "ScreenCaptureKit": "MC",
     "SecurityInterface": "MC",
@@ -96,7 +96,7 @@ PROVIDER_TO_SHIM = {
 
 ALIASES_TO_CANONICAL = {
     "M0": "MC", "M1": "MC", "M2": "MC", "M3": "MC",
-    "M5": "MC", "M6": "MC", "M7": "MC",
+    "M7": "MC",
     "M9": "MC", "MA": "MC", "MB": "MC",
     "MD": "MC", "MF": "MC", "MG": "MC",
     "MJ": "MC", "MK": "MC", "MU": "MZ", "MV": "MZ",

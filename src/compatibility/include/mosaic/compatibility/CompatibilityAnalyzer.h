@@ -18,6 +18,7 @@
 
 #include <mosaic/compatibility/CompatibilityProfile.h>
 #include <mosaic/compatibility/DependencyInspector.h>
+#include <mosaic/compatibility/ProcessSemantics.h>
 #include <mosaic/compatibility/SwiftRuntimeInspector.h>
 #include <mosaic/core/Status.h>
 #include <mosaic/loader/MachOLoader.h>
@@ -36,6 +37,7 @@ struct CompatibilityReport {
     std::vector<std::string> dependencies;
     std::vector<DependencyRecord> dependencyRecords;
     SwiftRuntimeProfile swiftRuntime;
+    ProcessSemanticsProfile processSemantics;
     bool hasEntryPoint = false;
     bool hasCodeSignature = false;
 
@@ -61,6 +63,7 @@ private:
     loader::MachOLoader loader_;
     DependencyInspector dependencyInspector_;
     SwiftRuntimeInspector swiftRuntimeInspector_;
+    ProcessSemanticsInspector processSemanticsInspector_;
 };
 
 }  // namespace mosaic::compatibility

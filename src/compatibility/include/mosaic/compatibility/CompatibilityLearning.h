@@ -64,6 +64,7 @@ enum class CompatibilitySuggestionKind : uint8_t {
     SelectorSurface,
     SemanticContract,
     FallbackReplacement,
+    ProcessBackend,
     StabilityInvestigation,
 };
 

@@ -602,6 +602,7 @@ const char* compatibilitySuggestionKindName(CompatibilitySuggestionKind kind) no
         case CompatibilitySuggestionKind::SelectorSurface: return "selector-surface";
         case CompatibilitySuggestionKind::SemanticContract: return "semantic-contract";
         case CompatibilitySuggestionKind::FallbackReplacement: return "fallback-replacement";
+        case CompatibilitySuggestionKind::ProcessBackend: return "process-backend";
         case CompatibilitySuggestionKind::StabilityInvestigation: return "stability-investigation";
     }
     return "stability-investigation";

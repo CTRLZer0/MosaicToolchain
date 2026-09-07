@@ -429,6 +429,31 @@ void CompatibilityEngine::appendStaticSuggestions(
                 break;
         }
     }
+    if (report.processSemantics.usesProcessPrimitives()) {
+        CompatibilitySuggestion suggestion;
+        suggestion.kind = CompatibilitySuggestionKind::ProcessBackend;
+        suggestion.component = "process";
+        suggestion.subject = processExecutionStrategyName(report.processSemantics.strategy);
+        suggestion.evidenceCount = report.processSemantics.importedProcessSymbols.size();
+        suggestion.automatic = report.processSemantics.strategy == ProcessExecutionStrategy::Brokered;
+        switch (report.processSemantics.strategy) {
+            case ProcessExecutionStrategy::Brokered:
+                suggestion.confidence = 0.94;
+                suggestion.rationale = "Static Mach-O imports can be serviced through the reusable command-broker/process-worker path.";
+                break;
+            case ProcessExecutionStrategy::ForkExecRewrite:
+                suggestion.confidence = 0.86;
+                suggestion.rationale = "Static imports indicate a likely fork/exec/wait handoff. Prefer an AOT/control-flow rewrite into the generic process broker instead of an application-specific fork shim.";
+                break;
+            case ProcessExecutionStrategy::GuestProcessClone:
+                suggestion.confidence = 0.78;
+                suggestion.rationale = "fork/vfork usage is not statically reducible to spawn; use an explicit guest process-state clone backend when this path is exercised.";
+                break;
+            case ProcessExecutionStrategy::None:
+                break;
+        }
+        suggestions.push_back(std::move(suggestion));
+    }
     std::sort(suggestions.begin(), suggestions.end(), suggestionLess);
 }
 
@@ -477,6 +502,23 @@ CompatibilityPrediction CompatibilityEngine::predict(
         }
     }
 
+    switch (report.processSemantics.strategy) {
+        case ProcessExecutionStrategy::None:
+            break;
+        case ProcessExecutionStrategy::Brokered:
+            prediction.risks.emplace_back("application uses brokerable subprocess primitives");
+            score -= 2;
+            break;
+        case ProcessExecutionStrategy::ForkExecRewrite:
+            prediction.risks.emplace_back("fork/exec usage requires the process rewrite pass");
+            score -= 6;
+            break;
+        case ProcessExecutionStrategy::GuestProcessClone:
+            prediction.risks.emplace_back("application may require guest process-state cloning");
+            score -= 12;
+            break;
+    }
+
     uint64_t runtimeSignals = 0;
     for (const auto& entry : knowledge) {
         runtimeSignals = runtimeSignals > std::numeric_limits<uint64_t>::max() - entry.hits
@@ -518,6 +560,7 @@ CompatibilityPrediction CompatibilityEngine::predict(
     double confidence = 0.35;
     if (!report.dependencyRecords.empty()) confidence += 0.10;
     if (report.hasEntryPoint) confidence += 0.10;
+    if (!report.processSemantics.importedProcessSymbols.empty()) confidence += 0.05;
     if (runtimeSignals != 0) {
         confidence += std::min(0.28, std::log2(static_cast<double>(runtimeSignals) + 1.0) * 0.055);
     }

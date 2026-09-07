@@ -57,6 +57,7 @@ core::Status CompatibilityAnalyzer::analyze(const std::string& bundlePath,
     report.hasEntryPoint = image.entryPointOffset.has_value();
     report.hasCodeSignature = image.codeSignature.has_value();
     report.swiftRuntime = swiftRuntimeInspector_.inspect(image);
+    report.processSemantics = processSemanticsInspector_.inspect(image);
     for (const auto& dependency : image.dependencies) {
         const auto name = frameworkName(dependency);
         if (std::find(report.dependencies.begin(), report.dependencies.end(), name) ==
@@ -87,6 +88,16 @@ core::Status CompatibilityAnalyzer::analyze(const std::string& bundlePath,
     if (!report.swiftRuntime.privateFrameworkDependencies.empty()) {
         report.findings.push_back(
             "SwiftUI-related private framework dependencies require explicit compatibility contracts.");
+    }
+    if (report.processSemantics.strategy == ProcessExecutionStrategy::ForkExecRewrite) {
+        report.findings.push_back(
+            "Process engine: fork/vfork usage is a candidate for broker-backed fork->exec rewriting.");
+    } else if (report.processSemantics.strategy == ProcessExecutionStrategy::GuestProcessClone) {
+        report.findings.push_back(
+            "Process engine: transparent fork semantics require a guest process-clone backend.");
+    } else if (report.processSemantics.strategy == ProcessExecutionStrategy::Brokered) {
+        report.findings.push_back(
+            "Process engine: subprocess operations can be routed through the Mosaic command broker.");
     }
 
     if (image.architecture == loader::Architecture::X86_64) {
@@ -161,6 +172,15 @@ std::string CompatibilityReport::toMarkdown() const {
     }
     for (const auto& framework : swiftRuntime.privateFrameworkDependencies) {
         report << "  - private dependency: `" << framework << "`\n";
+    }
+    report << "\n## Process semantics\n\n";
+    report << "- Strategy: `" << processExecutionStrategyName(processSemantics.strategy) << "`\n";
+    report << "- Broker virtualizable: " << (processSemantics.brokerVirtualizable ? "yes" : "no") << "\n";
+    report << "- Likely fork/exec pattern: " << (processSemantics.forkExecPatternLikely ? "yes" : "no") << "\n";
+    report << "- Requires guest address-space clone: " << (processSemantics.requiresAddressSpaceClone ? "yes" : "no") << "\n";
+    report << "- Rationale: " << processSemantics.rationale << "\n";
+    for (const auto& symbol : processSemantics.importedProcessSymbols) {
+        report << "  - import: `" << symbol << "`\n";
     }
     report << "\n## Mach-O\n\n";
     report << "- LC_MAIN entry point: " << (hasEntryPoint ? "yes" : "no") << "\n";

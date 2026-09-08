@@ -20,6 +20,30 @@ SPEC.loader.exec_module(audit)
 
 
 class AnalysisCacheTests(unittest.TestCase):
+    def test_dylib_name_does_not_imply_ios_availability(self):
+        for provider in ("libcurl", "libcurl.4", "libDesktopOnly"):
+            self.assertEqual(audit.classify("_curl_easy_init", provider, False,
+                                           set(), {}, {}, {}),
+                             ("required-missing", None))
+
+    def test_curl_uses_registry_provider_and_actual_exports(self):
+        registry = {"libcurl.4": {"implementation": "MosaicReimplementation",
+                                 "runtimeProvider": "MCu"}}
+        self.assertEqual(audit.classify("_curl_easy_init", "libcurl.4", False,
+                                       set(), {"MCu": {"_curl_easy_init"}}, {}, registry),
+                         ("mosaic", "MCu"))
+        self.assertEqual(audit.classify("_curl_missing", "libcurl.4", False,
+                                       set(), {"MCu": {"_curl_easy_init"}}, {}, registry),
+                         ("required-missing", "MCu"))
+        self.assertEqual(audit.classify("_curl_missing", "libcurl.4", True,
+                                       set(), {}, {}, registry),
+                         ("optional-missing", "MCu"))
+
+    def test_non_system_dylib_requires_matching_sdk_export(self):
+        self.assertEqual(audit.classify("_native", "libSomething", False,
+                                       set(), {}, {"libSomething": {"_native"}}, {}),
+                         ("native", None))
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)

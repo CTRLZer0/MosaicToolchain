@@ -137,6 +137,20 @@ int main() {
             "dependency records retain routing strategy and maturity metadata");
 
     const auto registryPolicy = compatibility::ShimRegistry::makeDefault();
+    const auto* videoToolbox = registryPolicy.resolve("VideoToolbox");
+    require(videoToolbox != nullptr &&
+                videoToolbox->implementation == compatibility::ShimImplementation::NativeAugmented &&
+                videoToolbox->runtimeInstallName == "@rpath/MVT.framework/MVT",
+            "VideoToolbox keeps native codecs behind the desktop-registration facade");
+    const auto openCLReplacement = registryPolicy.replacementForInstallName(
+        "/System/Library/Frameworks/OpenCL.framework/Versions/A/OpenCL");
+    require(openCLReplacement.has_value() && *openCLReplacement == "@rpath/MCL.framework/MCL",
+            "OpenCL routes to the ICD loader so clients can detect absent compute devices");
+    for (const auto installName : {"/usr/lib/libcurl.4.dylib", "/usr/lib/libcurl.dylib"}) {
+        const auto replacement = registryPolicy.replacementForInstallName(installName);
+        require(replacement.has_value() && *replacement == "@rpath/MCu.framework/MCu",
+                "libcurl routes to the packaged upstream iOS provider");
+    }
     const auto shim = registryPolicy.resolve("OpenGL");
     require(shim != nullptr && shim->category == "graphics" &&
                 shim->implementation == compatibility::ShimImplementation::MosaicReimplementation &&

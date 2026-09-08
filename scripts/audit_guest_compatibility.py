@@ -1344,7 +1344,7 @@ def classify(
         return "linker-weak", None
     if symbol in guest_export_symbols:
         return "guest", None
-    if provider in SYSTEM_PROVIDERS or (provider.startswith("lib") and not provider.startswith("libswift")):
+    if provider in SYSTEM_PROVIDERS:
         return "native", None
     if provider.startswith("libswift") and symbol in native_exports.get(provider, set()):
         return "native", None
@@ -1529,7 +1529,7 @@ def audit(
         provider = str(record["provider"])
         if symbol in guest_export_symbols:
             continue
-        if provider in SYSTEM_PROVIDERS or (provider.startswith("lib") and not provider.startswith("libswift")):
+        if provider in SYSTEM_PROVIDERS:
             continue
         native_provider_requests.add(NATIVE_PROVIDER_ALIASES.get(provider, provider))
         descriptor = registry.get(provider)

@@ -114,6 +114,9 @@ ShimRegistry ShimRegistry::makeBuiltIn() {
 
     // Native augmentation is the preferred shim shape: re-export the iOS
     // framework and add only the typed macOS symbols that are genuinely absent.
+    add("media", "VideoToolbox", "@rpath/MVT.framework/MVT",
+        ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
+        "Re-exports native iOS codecs; desktop professional workflow registration is a no-op because macOS Media Extensions are unavailable.");
     add("foundation", "CoreFoundation", "@rpath/MS.framework/MS",
         ShimImplementation::NativeAugmented, ShimMaturity::FunctionalSubset,
         "Re-exports CoreFoundation and adds typed macOS-only symbols.");
@@ -185,6 +188,14 @@ ShimRegistry ShimRegistry::makeBuiltIn() {
         "Re-exports libSystem and layers Mosaic process, DNS, socket-policy and dynamic-loading compatibility.");
 
     // Mosaic-owned implementations.
+    add("graphics", "OpenCL", "@rpath/MCL.framework/MCL",
+        ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
+        "Khronos OpenCL ICD loader; reports no platforms when no signed compute provider is installed, allowing CPU fallback.");
+    for (const auto component : {"libcurl", "libcurl.4"}) {
+        add("network", component, "@rpath/MCu.framework/MCu",
+            ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
+            "Upstream libcurl built for iOS with native Secure Transport TLS; desktop protocols depend on the configured build features.");
+    }
     add("appkit", "AppKit", "@rpath/MosaicAppKitCompat.framework/MosaicAppKitCompat",
         ShimImplementation::MosaicReimplementation, ShimMaturity::FunctionalSubset,
         "AppKit surface translated through Mosaic and native UIKit presentation.");

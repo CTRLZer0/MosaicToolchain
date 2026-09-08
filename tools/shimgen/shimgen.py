@@ -611,7 +611,7 @@ def semantic_review_manifest(records: list[dict[str, object]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def data_declaration(name: str) -> str:
+def data_declaration(name: str, abi_type: str = "") -> str:
     """Return a loader-safe declaration matching common Apple constant ABIs.
 
     Objective-C Foundation constants are declared as NSString * const even
@@ -620,6 +620,8 @@ def data_declaration(name: str) -> str:
     remains ABI-compatible for macOS-only NSString constants not declared by
     the host SDK.
     """
+    if abi_type in {"double", "const double", "float", "const float"}:
+        return f"{abi_type} {name}"
     if name.startswith("NS"):
         return f"NSString* const {name}"
     if name.startswith(("kAX", "kCF", "kMD", "kOD", "kSec", "kTIS")):
@@ -664,16 +666,19 @@ def source_for(
         lines.append("/* Pointer-sized data exports; host-exact values require SDK ABI + oracle evidence. */")
         for record in data_records:
             name = source_identifier(str(record.get("symbol", ""))) or ""
+            abi_type = str(record.get("abi", {}).get("type", ""))
             observation = data_observation(record, observations)
             initializer = (objc_string_literal(str(observation["value"]))
                            if observation is not None else "NULL")
+            if abi_type in {"double", "const double", "float", "const float"}:
+                initializer = "0.0"
             if observation is not None:
                 lines.append(
                     f"/* host-exact {observation.get('runtime', 'macOS')} "
                     f"component={observation.get('component', '')} */")
             lines.append(
                 f'__attribute__((used, visibility("default"))) '
-                f"{data_declaration(name)} = {initializer};"
+                f"{data_declaration(name, abi_type)} = {initializer};"
             )
         lines.append("")
     if functions:

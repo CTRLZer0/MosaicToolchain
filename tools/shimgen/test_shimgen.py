@@ -17,6 +17,14 @@ SPEC.loader.exec_module(shimgen)
 
 
 class ShimgenTests(unittest.TestCase):
+    def test_sdk_scalar_data_is_not_declared_as_nsstring(self) -> None:
+        source = shimgen.source_for("MosaicAppKitCompat", [{
+            "symbol": "_NSAppKitVersionNumber", "kind": "data-or-constant",
+            "abi": {"declarationKind": "data", "type": "const double"},
+        }])
+        self.assertIn("const double NSAppKitVersionNumber = 0.0;", source)
+        self.assertNotIn("NSString* const NSAppKitVersionNumber", source)
+
     def test_darwin_identifiers_strip_only_macho_prefix(self) -> None:
         self.assertEqual(shimgen.source_identifier("_kTISPropertyLocalizedName"), "kTISPropertyLocalizedName")
         self.assertEqual(shimgen.source_identifier("__NSAppendToKillRing"), "_NSAppendToKillRing")

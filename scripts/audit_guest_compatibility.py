@@ -732,17 +732,40 @@ def _parse_tapi_stub(stub: pathlib.Path, target: str) -> dict[str, tuple[set[str
     return parsed
 
 
+def _versioned_dylib_aliases(provider: str) -> tuple[str, ...]:
+    """Return safe less-specific aliases for versioned ``lib*.dylib`` names.
+
+    Apple SDK stubs often retain ABI versions (``libxml2.2``,
+    ``libncurses.5.4``) while Mach-O imports can use a compatibility install
+    name with fewer version components. Only numeric components and the
+    conventional single-letter compatibility version are stripped.
+    """
+    parts = provider.split(".")
+    aliases: list[str] = []
+    while len(parts) > 1 and re.fullmatch(r"(?:[0-9]+|[A-Z])", parts[-1]):
+        parts.pop()
+        aliases.append(".".join(parts))
+    return tuple(aliases)
+
+
 def _tapi_stub_index(sdk_root: pathlib.Path, include_frameworks: bool) -> dict[str, list[pathlib.Path]]:
-    """Index TAPI filenames without reading their contents."""
+    """Index TAPI filenames, including only unambiguous version aliases."""
     roots = [sdk_root / "usr/lib"]
     if include_frameworks:
         roots.append(sdk_root / "System/Library")
-    index: dict[str, list[pathlib.Path]] = collections.defaultdict(list)
+    exact: dict[str, list[pathlib.Path]] = collections.defaultdict(list)
+    aliases: dict[str, set[pathlib.Path]] = collections.defaultdict(set)
     for root in roots:
         if not root.exists():
             continue
         for stub in root.rglob("*.tbd"):
-            index[stub.stem].append(stub)
+            exact[stub.stem].append(stub)
+            for alias in _versioned_dylib_aliases(stub.stem):
+                aliases[alias].add(stub)
+    index = {name: list(stubs) for name, stubs in exact.items()}
+    for alias, stubs in aliases.items():
+        if alias not in index and len(stubs) == 1:
+            index[alias] = [next(iter(stubs))]
     return index
 
 
@@ -782,7 +805,10 @@ def _sdk_tapi_exports_lazy(
             links[install_name].update(dependencies)
             provider = runtime_provider_name(install_name)
             provider_installs[provider].add(install_name)
-            provider_installs[provider.removesuffix(".dylib")].add(install_name)
+            logical_provider = provider.removesuffix(".dylib")
+            provider_installs[logical_provider].add(install_name)
+            for alias in _versioned_dylib_aliases(logical_provider):
+                provider_installs[alias].add(install_name)
 
     def register_provider(provider: str) -> None:
         normalized = provider.removesuffix(".dylib")
@@ -837,7 +863,10 @@ def _sdk_tapi_exports_lazy(
         symbols = resolved(install_name, set())
         provider = runtime_provider_name(install_name)
         result[provider].update(symbols)
-        result[provider.removesuffix(".dylib")].update(symbols)
+        logical_provider = provider.removesuffix(".dylib")
+        result[logical_provider].update(symbols)
+        for alias in _versioned_dylib_aliases(logical_provider):
+            result[alias].update(symbols)
     return dict(result)
 
 

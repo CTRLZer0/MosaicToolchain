@@ -224,6 +224,46 @@ exports:
             self.assertEqual(exports["SwiftUI"], {"_OwnView", "_ViewProtocol"})
             self.assertNotIn("Unrelated", exports)
 
+    def test_lazy_tapi_resolver_matches_unambiguous_versioned_dylib_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lib = root / "usr/lib"
+            lib.mkdir(parents=True)
+            for filename, install_name, symbol in (
+                ("libxml2.2.tbd", "/usr/lib/libxml2.2.dylib", "_xmlReadMemory"),
+                ("libncurses.5.4.tbd", "/usr/lib/libncurses.5.4.dylib", "_initscr"),
+            ):
+                (lib / filename).write_text(f"""--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '{install_name}'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ {symbol} ]
+""")
+            exports = audit.sdk_tapi_exports(
+                root, include_frameworks=False, providers={"libxml2", "libncurses.5"})
+            self.assertEqual(exports["libxml2"], {"_xmlReadMemory"})
+            self.assertEqual(exports["libncurses.5"], {"_initscr"})
+
+    def test_lazy_tapi_resolver_rejects_ambiguous_version_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lib = root / "usr/lib"
+            lib.mkdir(parents=True)
+            for version in ("1", "2"):
+                (lib / f"libexample.{version}.tbd").write_text(f"""--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/usr/lib/libexample.{version}.dylib'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _example{version} ]
+""")
+            exports = audit.sdk_tapi_exports(
+                root, include_frameworks=False, providers={"libexample"})
+            self.assertNotIn("libexample", exports)
+
     def test_tapi_previous_directive_is_not_a_runtime_export(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

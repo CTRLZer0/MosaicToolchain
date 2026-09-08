@@ -20,6 +20,30 @@ SPEC.loader.exec_module(audit)
 
 
 class AnalysisCacheTests(unittest.TestCase):
+    def test_routed_provider_does_not_borrow_discarded_guest_exports(self):
+        registry = {"libvulkan": {"implementation": "MosaicReimplementation",
+                                 "runtimeProvider": "MVK"}}
+        symbol = "_vkAllocateCommandBuffers"
+        self.assertEqual(audit.classify(symbol, "libvulkan", False, {symbol}, {}, {}, registry),
+                         ("required-missing", "MVK"))
+        self.assertEqual(audit.classify(symbol, "libvulkan", False, {symbol},
+                                       {"MVK": {symbol}}, {}, registry), ("mosaic", "MVK"))
+    def test_executable_anchor_check_includes_dependency_rpaths_not_identity(self):
+        paths = audit.executable_anchor_paths("""
+          cmd LC_ID_DYLIB
+         name @executable_path/libidentity.dylib (offset 24)
+          cmd LC_LOAD_DYLIB
+         name @executable_path/../Frameworks/libmath.dylib (offset 24)
+          cmd LC_RPATH
+         path @executable_path (offset 12)
+          cmd LC_LOAD_WEAK_DYLIB
+         name @loader_path/liboptional.dylib (offset 24)
+        """)
+        self.assertEqual(paths, [
+            {"command": "LC_LOAD_DYLIB", "path": "@executable_path/../Frameworks/libmath.dylib"},
+            {"command": "LC_RPATH", "path": "@executable_path"},
+        ])
+
     def test_dylib_name_does_not_imply_ios_availability(self):
         for provider in ("libcurl", "libcurl.4", "libDesktopOnly"):
             self.assertEqual(audit.classify("_curl_easy_init", provider, False,

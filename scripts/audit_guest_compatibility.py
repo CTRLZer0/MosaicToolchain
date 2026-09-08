@@ -468,6 +468,25 @@ def parse_imports(path: pathlib.Path) -> list[dict[str, object]]:
     return imports
 
 
+def executable_anchor_paths(output: str) -> list[dict[str, str]]:
+    """Find process-executable anchors that cannot survive guest dlopen unchanged."""
+    commands = {"LC_RPATH", "LC_LOAD_DYLIB", "LC_LOAD_WEAK_DYLIB",
+                "LC_REEXPORT_DYLIB", "LC_LOAD_UPWARD_DYLIB", "LC_LAZY_LOAD_DYLIB"}
+    current = ""
+    paths = []
+    for line in output.splitlines():
+        command = re.fullmatch(r"\s*cmd (LC_\w+)\s*", line)
+        if command:
+            current = command.group(1)
+            continue
+        value = re.fullmatch(r"\s*(?:name|path) (.+) \(offset \d+\)\s*", line)
+        if value and current in commands:
+            path = value.group(1)
+            if path == "@executable_path" or path.startswith("@executable_path/"):
+                paths.append({"command": current, "path": path})
+    return paths
+
+
 def parse_exports(path: pathlib.Path) -> set[str]:
     # The dyld export trie is authoritative even when a stripped symbol table
     # or rewritten platform commands cannot be consumed by nm.
@@ -1331,6 +1350,25 @@ def target_shim(provider: str) -> str | None:
     return PROVIDER_TO_SHIM.get(provider)
 
 
+def load_provider_export_manifest(path: pathlib.Path | None) -> dict[str, set[str]]:
+    if path is None:
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schemaVersion") != 1:
+        raise ValueError("provider export manifest must use schemaVersion=1")
+    providers = data.get("providers")
+    if not isinstance(providers, dict):
+        raise ValueError("provider export manifest needs a providers object")
+    result: dict[str, set[str]] = {}
+    for provider, symbols in providers.items():
+        if not isinstance(provider, str) or not provider or not isinstance(symbols, list):
+            raise ValueError("invalid provider export manifest entry")
+        if any(not isinstance(symbol, str) or not symbol.startswith("_") for symbol in symbols):
+            raise ValueError(f"invalid exported symbol list for {provider}")
+        result[provider] = set(symbols)
+    return result
+
+
 def classify(
     symbol: str,
     provider: str,
@@ -1342,7 +1380,9 @@ def classify(
 ) -> tuple[str, str | None]:
     if provider == "<weak-def-coalesce>":
         return "linker-weak", None
-    if symbol in guest_export_symbols:
+    # A registry route replaces the original provider during preparation. Its
+    # bundled desktop exports cannot satisfy the rewritten two-level import.
+    if symbol in guest_export_symbols and provider not in registry:
         return "guest", None
     if provider in SYSTEM_PROVIDERS:
         return "native", None
@@ -1462,6 +1502,8 @@ def audit(
     dependency_map: pathlib.Path | None = None,
     runtime_log: pathlib.Path | None = None,
     generated_exports_path: pathlib.Path | None = None,
+    prepared: bool = False,
+    provider_export_manifest: pathlib.Path | None = None,
 ) -> dict[str, object]:
     if not guest.exists():
         raise ValueError(f"guest path does not exist: {guest}")
@@ -1487,11 +1529,16 @@ def audit(
     if registry_path is not None and not registry:
         raise ValueError("the supplied runtime registry is empty")
     imports: dict[tuple[str, str], dict[str, object]] = {}
+    executable_anchors: list[dict[str, str]] = []
     dynamic_loader_callers: set[str] = set()
 
     for binary in binaries:
         try:
             binary_imports = parse_imports(binary)
+            anchors = executable_anchor_paths(run([
+                "otool", "-arch", macho_architecture(binary), "-l", str(binary)]))
+            executable_anchors.extend(dict(anchor, binary=relative_path(binary, guest))
+                                      for anchor in anchors)
         except (OSError, RuntimeError, ValueError) as error:
             scan_errors.append({"binary": relative_path(binary, guest), "error": str(error)})
             continue
@@ -1527,7 +1574,7 @@ def audit(
     for record in imports.values():
         symbol = str(record["symbol"])
         provider = str(record["provider"])
-        if symbol in guest_export_symbols:
+        if symbol in guest_export_symbols and provider not in registry:
             continue
         if provider in SYSTEM_PROVIDERS:
             continue
@@ -1547,6 +1594,9 @@ def audit(
     ignored_generated_exports = load_generated_export_manifest(generated_exports_path)
     exports = shim_exports(
         shim_root, native_exports, scan=shim_scan, ignored_exports=ignored_generated_exports)
+    provider_contract_exports = load_provider_export_manifest(provider_export_manifest)
+    for runtime_provider, symbols in provider_contract_exports.items():
+        exports.setdefault(runtime_provider, set()).update(symbols)
 
     records: list[dict[str, object]] = []
     for record in sorted(imports.values(), key=lambda item: (str(item["provider"]), str(item["symbol"]))):
@@ -1610,8 +1660,13 @@ def audit(
             str(generated_exports_path) if generated_exports_path else None),
         "ignoredGeneratedExportCount": sum(
             len(symbols) for symbols in ignored_generated_exports.values()),
+        "providerExportManifest": str(provider_export_manifest) if provider_export_manifest else None,
+        "providerContractExportCount": sum(len(symbols) for symbols in provider_contract_exports.values()),
         "scanComplete": not scan_errors and coverage["complete"] is not False,
         "closureCoverage": coverage,
+        "executableAnchorRewrites": executable_anchors,
+        "preparedClosure": prepared,
+        "loadPathsReady": not executable_anchors if prepared else None,
         "dynamicLoadCoverage": dynamic_coverage,
         "runtimeLog": str(runtime_log) if runtime_log else None,
         "scanErrors": scan_errors,
@@ -1641,6 +1696,10 @@ def print_summary(report: dict[str, object]) -> None:
         print(f"  scan error: {error['binary']}: {error['error']}")
     print(f"  required missing: {report['requiredMissing']}")
     print(f"  optional missing: {report['optionalMissing']}")
+    if report.get("executableAnchorRewrites"):
+        print(f"  executable anchors requiring preparation: {len(report['executableAnchorRewrites'])}")
+        if report.get("preparedClosure"):
+            print("  load paths NOT ready: prepared images still reference the Mosaic process executable")
     print("  statuses: " + ", ".join(f"{key}={value}" for key, value in summary.items()))
     grouped: dict[str, list[str]] = collections.defaultdict(list)
     for record in report["imports"]:
@@ -1690,7 +1749,14 @@ def main() -> int:
         help=("shimgen generated-exports.json from the previous guest build; transient "
               "exports are excluded from pre-generation Mosaic coverage"),
     )
+    parser.add_argument(
+        "--provider-export-manifest", type=pathlib.Path,
+        help=("Verified exports supplied by concrete packaged provider artifacts; "
+              "prevents shim generation from shadowing real facade backends"),
+    )
     parser.add_argument("--summary", action="store_true", help="Print a compact report")
+    parser.add_argument("--prepared", action="store_true",
+                        help="Check that a prepared closure has no remaining process-executable anchors")
     parser.add_argument(
         "--strict",
         action="store_true",
@@ -1710,7 +1776,8 @@ def main() -> int:
         )
         report = audit(
             args.guest, args.shim_root, sdk_root, macos_sdk_root, args.registry,
-            args.dependency_map, args.runtime_log, args.ignore_generated_exports)
+            args.dependency_map, args.runtime_log, args.ignore_generated_exports, args.prepared,
+            args.provider_export_manifest)
     except (OSError, RuntimeError, ValueError, plistlib.InvalidFileException) as error:
         print(f"audit_guest_compatibility: {error}", file=sys.stderr)
         return 2
@@ -1724,7 +1791,8 @@ def main() -> int:
         print_summary(report)
     if not report["scanComplete"]:
         return 2
-    return 1 if args.strict and report["requiredMissing"] else 0
+    return 1 if (report.get("loadPathsReady") is False or
+                 (args.strict and report["requiredMissing"])) else 0
 
 
 if __name__ == "__main__":

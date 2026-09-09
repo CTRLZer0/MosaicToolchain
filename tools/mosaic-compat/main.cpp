@@ -9,6 +9,7 @@
  * - 2026-08-30: initial engine-first CLI.
  */
 #include <mosaic/compatibility/CompatibilityEngine.h>
+#include <mosaic/compatibility/GuestClosureInspector.h>
 #include <mosaic/compatibility/SupportProject.h>
 
 #include <algorithm>
@@ -42,6 +43,7 @@ void usage() {
         << "  mosaic-compat init-model predict <runtime.log> --models FILE [--app-id ID] [--headless] [--limit N] [--json]\n"
         << "  mosaic-compat init-model inspect <models.db> [--json]\n"
         << "  mosaic-compat registry [--json]\n"
+        << "  mosaic-compat closure <App.app|Mach-O> [--json] [--seed-list FILE]\n"
         << "  mosaic-compat benchmark <App.app> [--iterations N] [--pack-dir DIR] [--profiles DIR]\n"
         << "  mosaic-compat build <project.mosaicproj> -o <pack.mosaicpack>\n"
         << "  mosaic-compat project init <project.mosaicproj> --name NAME --id IDENTIFIER [--version V] [--min-mosaic V]\n"
@@ -99,6 +101,154 @@ void appendJsonEscaped(std::ostream& out, std::string_view value) {
         }
     }
     out << '"';
+}
+
+
+std::string_view architectureName(mosaic::loader::Architecture architecture) {
+    switch (architecture) {
+        case mosaic::loader::Architecture::Arm64: return "arm64";
+        case mosaic::loader::Architecture::Arm64e: return "arm64e";
+        case mosaic::loader::Architecture::X86_64: return "x86_64";
+    }
+    return "unknown";
+}
+
+std::string_view imageTypeName(mosaic::loader::ImageType type) {
+    switch (type) {
+        case mosaic::loader::ImageType::Executable: return "executable";
+        case mosaic::loader::ImageType::DynamicLibrary: return "dylib";
+        case mosaic::loader::ImageType::Bundle: return "bundle";
+        case mosaic::loader::ImageType::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
+void printClosureJson(const mc::GuestClosureReport& report) {
+    std::cout << "{\"schemaVersion\":1,\"rootPath\":";
+    appendJsonEscaped(std::cout, report.rootPath);
+    std::cout << ",\"visitedFiles\":" << report.visitedFiles
+              << ",\"seedImages\":" << report.seedImages
+              << ",\"expandedImages\":" << report.expandedImages
+              << ",\"images\":[";
+    for (size_t imageIndex = 0; imageIndex < report.images.size(); ++imageIndex) {
+        if (imageIndex != 0) std::cout << ',';
+        const auto& image = report.images[imageIndex];
+        std::cout << "{\"path\":";
+        appendJsonEscaped(std::cout, image.path);
+        std::cout << ",\"installName\":";
+        appendJsonEscaped(std::cout, image.installName);
+        std::cout << ",\"architecture\":";
+        appendJsonEscaped(std::cout, architectureName(image.architecture));
+        std::cout << ",\"imageType\":";
+        appendJsonEscaped(std::cout, imageTypeName(image.type));
+        std::cout << ",\"fixupDiscoveryComplete\":"
+                  << (image.fixupDiscoveryComplete ? "true" : "false")
+                  << ",\"dependencies\":[";
+        for (size_t i = 0; i < image.dependencies.size(); ++i) {
+            if (i != 0) std::cout << ',';
+            appendJsonEscaped(std::cout, image.dependencies[i]);
+        }
+        std::cout << "],\"runPaths\":[";
+        for (size_t i = 0; i < image.runPaths.size(); ++i) {
+            if (i != 0) std::cout << ',';
+            appendJsonEscaped(std::cout, image.runPaths[i]);
+        }
+        std::cout << "],\"imports\":[";
+        for (size_t i = 0; i < image.imports.size(); ++i) {
+            if (i != 0) std::cout << ',';
+            const auto& imported = image.imports[i];
+            std::cout << "{\"name\":";
+            appendJsonEscaped(std::cout, imported.name);
+            std::cout << ",\"providerInstallName\":";
+            appendJsonEscaped(std::cout, imported.providerInstallName);
+            std::cout << ",\"libraryOrdinal\":" << imported.libraryOrdinal
+                      << ",\"addend\":" << imported.addend
+                      << ",\"weakImport\":" << (imported.weakImport ? "true" : "false")
+                      << '}';
+        }
+        std::cout << "],\"exports\":[";
+        for (size_t i = 0; i < image.exports.size(); ++i) {
+            if (i != 0) std::cout << ',';
+            const auto& exported = image.exports[i];
+            std::cout << "{\"name\":";
+            appendJsonEscaped(std::cout, exported.name);
+            std::cout << ",\"importName\":";
+            appendJsonEscaped(std::cout, exported.importName);
+            std::cout << ",\"imageOffset\":" << exported.imageOffset
+                      << ",\"flags\":" << exported.flags
+                      << ",\"resolverOffset\":" << exported.resolverOffset
+                      << ",\"reexportOrdinal\":" << exported.reexportOrdinal << '}';
+        }
+        std::cout << "]}";
+    }
+    std::cout << "],\"failures\":[";
+    for (size_t i = 0; i < report.failures.size(); ++i) {
+        if (i != 0) std::cout << ',';
+        std::cout << "{\"path\":";
+        appendJsonEscaped(std::cout, report.failures[i].path);
+        std::cout << ",\"message\":";
+        appendJsonEscaped(std::cout, report.failures[i].message);
+        std::cout << '}';
+    }
+    std::cout << "]}\n";
+}
+
+int commandClosure(const Args& args) {
+    if (args.size() < 3) {
+        usage();
+        return 2;
+    }
+    mc::GuestClosureInspector inspector;
+    mc::GuestClosureReport report;
+    std::vector<std::string> seeds;
+    const auto seedList = optionValue(args, "--seed-list");
+    if (seedList.has_value()) {
+        std::ifstream stream(*seedList);
+        if (!stream) {
+            std::cerr << "error: could not open seed list: " << *seedList << '\n';
+            return 2;
+        }
+        std::string line;
+        while (std::getline(stream, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty() && line.front() != '#') seeds.push_back(line);
+        }
+        if (seeds.empty()) {
+            std::cerr << "error: seed list contains no paths\n";
+            return 2;
+        }
+    }
+    const auto status = seedList.has_value()
+        ? inspector.inspectSeeded(args[2], seeds, report)
+        : inspector.inspect(args[2], report);
+    if (!status) {
+        std::cerr << "error: " << status.message << '\n';
+        return 1;
+    }
+    if (hasFlag(args, "--json")) {
+        printClosureJson(report);
+        return report.failures.empty() ? 0 : 3;
+    }
+    std::size_t importCount = 0;
+    std::size_t exportCount = 0;
+    std::size_t incompleteImages = 0;
+    for (const auto& image : report.images) {
+        importCount += image.imports.size();
+        exportCount += image.exports.size();
+        incompleteImages += image.fixupDiscoveryComplete ? 0U : 1U;
+    }
+    std::cout << "images=" << report.images.size()
+              << " imports=" << importCount
+              << " exports=" << exportCount
+              << " visited-files=" << report.visitedFiles
+              << " seed-images=" << report.seedImages
+              << " expanded-images=" << report.expandedImages
+              << " incomplete-images=" << incompleteImages
+              << " failures=" << report.failures.size() << '\n';
+    for (const auto& failure : report.failures) {
+        std::cerr << failure.path << ": " << failure.message << '\n';
+    }
+    return report.failures.empty() ? 0 : 3;
 }
 
 mc::CompatibilityEngineOptions engineOptions(const Args& args) {
@@ -889,6 +1039,7 @@ int main(int argc, char** argv) {
     if (args[1] == "knowledge") return commandKnowledge(args);
     if (args[1] == "init-model") return commandInitModel(args);
     if (args[1] == "registry") return commandRegistry(args);
+    if (args[1] == "closure") return commandClosure(args);
     if (args[1] == "benchmark") return commandBenchmark(args);
     if (args[1] == "build") return commandBuild(args);
     if (args[1] == "project") return commandProject(args);

@@ -49,7 +49,7 @@ public:
         prepared_ = available_;
         return prepared_;
     }
-    bool enableForProcess(pid_t) override { return prepared_; }
+    bool enableForProcess(mosaic::platform::ProcessId) override { return prepared_; }
     mosaic::exec::JITCapabilities capabilities() override {
         mosaic::exec::JITCapabilities result;
         result.jitEnabled = kind_ == mosaic::exec::ProviderKind::DebugJIT && prepared_;

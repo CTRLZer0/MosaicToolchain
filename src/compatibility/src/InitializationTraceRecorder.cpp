@@ -276,6 +276,23 @@ bool InitializationTraceRecorder::ingestLogLine(std::string_view line) {
         return observe(InitializationEventKind::Fallback, provider, symbol);
     }
 
+    const auto windowsSelectorMarker =
+        findInsensitive(line, "objc_msgSend unhandled Windows host selector ");
+    if (windowsSelectorMarker != std::string_view::npos) {
+        constexpr std::string_view marker = "objc_msgSend unhandled Windows host selector ";
+        std::string_view remainder = line.substr(windowsSelectorMarker + marker.size());
+        const size_t separator = findInsensitive(remainder, " for ");
+        std::string selector = trim(remainder.substr(0, separator));
+        std::string component = separator == std::string_view::npos
+            ? std::string("objc") : trim(remainder.substr(separator + 5));
+        if (selector.empty()) selector = trim(line);
+        if (component.empty()) component = "objc";
+        (void)observe(InitializationEventKind::SemanticUse, component,
+                      "missing:" + selector);
+        return observe(InitializationEventKind::Failure, component,
+                       "selector:" + selector);
+    }
+
     if (findInsensitive(line, "[mosaicsemantic]") != std::string_view::npos) {
         const bool executed = findInsensitive(line, "executed contract") != std::string_view::npos;
         const bool missing = findInsensitive(line, "missing semantic contract") != std::string_view::npos;

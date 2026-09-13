@@ -317,6 +317,22 @@ bool CompatibilityKnowledgeBase::ingestLogLine(std::string_view originalLine) {
         }
     }
 
+    const auto windowsSelectorMarker =
+        findInsensitive(originalLine, "objc_msgSend unhandled Windows host selector ");
+    if (windowsSelectorMarker != std::string_view::npos) {
+        constexpr std::string_view marker = "objc_msgSend unhandled Windows host selector ";
+        std::string_view remainder = originalLine.substr(windowsSelectorMarker + marker.size());
+        const size_t separator = findInsensitive(remainder, " for ");
+        std::string selector = trimCopy(remainder.substr(0, separator));
+        std::string component = separator == std::string_view::npos
+            ? std::string("objc") : trimCopy(remainder.substr(separator + 5));
+        if (selector.empty()) selector = trimCopy(originalLine);
+        if (component.empty()) component = "objc";
+        observe({RuntimeObservationKind::MissingSelector, std::move(component),
+                 std::move(selector), trimCopy(originalLine), 1});
+        return true;
+    }
+
     const auto selectorMarker = findInsensitive(originalLine, "unrecognized selector");
     if (selectorMarker != std::string_view::npos) {
         std::string component;

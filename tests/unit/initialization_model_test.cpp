@@ -132,6 +132,22 @@ int main() {
         return fail("semantic success trace was not normalized into a semantic-use node");
     }
 
+    mc::InitializationTraceRecorder windowsSelectorRecorder;
+    windowsSelectorRecorder.begin("com.example.Win32Selector");
+    if (!windowsSelectorRecorder.ingestLogLine(
+            "mosaic-run: guest service dispatch failed: objc_msgSend unhandled Windows host selector processInfo for NSProcessInfo")) {
+        return fail("Windows host selector failure was not traced");
+    }
+    const auto windowsSelectorRun = windowsSelectorRecorder.snapshot();
+    if (windowsSelectorRun.events.size() != 3 ||
+        windowsSelectorRun.events[1].kind != mc::InitializationEventKind::SemanticUse ||
+        windowsSelectorRun.events[1].component != "NSProcessInfo" ||
+        windowsSelectorRun.events[1].subject != "missing:processInfo" ||
+        windowsSelectorRun.events[2].kind != mc::InitializationEventKind::Failure ||
+        windowsSelectorRun.events[2].subject != "selector:processInfo") {
+        return fail("Windows selector failure was not normalized into semantic/failure evidence");
+    }
+
     mc::InitializationTraceRecorder spacedLoadRecorder;
     spacedLoadRecorder.begin("com.example.SpacedLoad");
     if (!spacedLoadRecorder.ingestLogLine(

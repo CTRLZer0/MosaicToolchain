@@ -36,6 +36,10 @@ int main() {
             "[MosaicSemantic] execution fault -[NSBar setValue:] reason=verified contract could not execute")) {
         return fail("semantic execution fault was not recognized");
     }
+    if (!knowledge.ingestLogLine(
+            "mosaic-run: guest service dispatch failed: objc_msgSend unhandled Windows host selector processInfo for NSProcessInfo")) {
+        return fail("Windows host selector failure was not recognized");
+    }
     const std::string dependencyChunk =
         "Error loading required libraries: Library not loaded: @rpath/XcodeKit.framework/Versions/A/XcodeKit\n"
         "  Referenced from: /Guest.app/Contents/Frameworks/libIDEApplicationLoader.dylib\n"
@@ -52,13 +56,13 @@ int main() {
             "[MosaicGeneratedFallback] provider=MJ symbol=_QueryThing semantic=unverified")) {
         return fail("generated fallback evidence was not recognized");
     }
-    if (knowledge.entries().size() != 6 || knowledge.totalEvidence() != 7) {
+    if (knowledge.entries().size() != 7 || knowledge.totalEvidence() != 8) {
         return fail("evidence was not aggregated by semantic kind");
     }
 
     auto registry = ShimRegistry::makeDefault();
     const auto suggestions = knowledge.suggestions(registry);
-    if (suggestions.size() != 5 || suggestions.front().automatic) {
+    if (suggestions.size() != 6 || suggestions.front().automatic) {
         return fail("ranked suggestions are missing or unexpectedly automatic");
     }
     bool sawSelector = false;
@@ -67,6 +71,7 @@ int main() {
     bool sawCanonicalDependency = false;
     bool sawDynamicLoad = false;
     bool sawGeneratedFallback = false;
+    bool sawWindowsSelector = false;
     for (const auto& suggestion : suggestions) {
         if (suggestion.kind == CompatibilitySuggestionKind::SelectorSurface &&
             suggestion.subject == "getValues:forParameter:" && suggestion.evidenceCount == 2) {
@@ -79,6 +84,11 @@ int main() {
         if (suggestion.kind == CompatibilitySuggestionKind::SemanticContract &&
             suggestion.component == "NSBar" && suggestion.subject == "setValue:") {
             sawSemanticFault = true;
+        }
+        if (suggestion.kind == CompatibilitySuggestionKind::SelectorSurface &&
+            suggestion.component == "NSProcessInfo" &&
+            suggestion.subject == "processInfo") {
+            sawWindowsSelector = true;
         }
         if (suggestion.kind == CompatibilitySuggestionKind::DependencyProvider &&
             suggestion.component == "XcodeKit" &&
@@ -98,7 +108,8 @@ int main() {
         }
     }
     if (!sawSelector || !sawSemanticMissing || !sawSemanticFault ||
-        !sawCanonicalDependency || !sawDynamicLoad || !sawGeneratedFallback) {
+        !sawCanonicalDependency || !sawDynamicLoad || !sawGeneratedFallback ||
+        !sawWindowsSelector) {
         return fail("semantic, selector, dependency, and dynamic-load evidence were not classified independently");
     }
 

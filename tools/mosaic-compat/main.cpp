@@ -106,6 +106,8 @@ void appendJsonEscaped(std::ostream& out, std::string_view value) {
 
 std::string_view architectureName(mosaic::loader::Architecture architecture) {
     switch (architecture) {
+        case mosaic::loader::Architecture::Armv7: return "armv7";
+        case mosaic::loader::Architecture::Armv7s: return "armv7s";
         case mosaic::loader::Architecture::Arm64: return "arm64";
         case mosaic::loader::Architecture::Arm64e: return "arm64e";
         case mosaic::loader::Architecture::X86_64: return "x86_64";

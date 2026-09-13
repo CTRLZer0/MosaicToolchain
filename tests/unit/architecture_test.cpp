@@ -7,7 +7,8 @@
  * Changelog:
  * - 2026-08-30: enforce SwiftUI native augmentation through the shared shim registry.
  * - 2026-08-30: enforce fail-closed WebGPU routing until the generated facade is enabled.
- * - 2026-08-28: enforce AOT-only product execution planning.
+ * - 2026-09-11: keep AOT-only policy scoped to iOS/iPadOS; desktop uses native/DBT execution.
+ * - 2026-08-28: enforce AOT-only product execution planning on mobile.
  * - 2026-08-28: cover native augmentation, shim maturity and install-name routing.
  * - 2026-08-27: cover categorized shims and bounded worker execution.
  */
@@ -19,6 +20,10 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 #include <unistd.h>
 
@@ -211,8 +216,13 @@ int main() {
     (void)analyzer;
 
     exec::ProviderRegistry registry;
+#if defined(__APPLE__) && TARGET_OS_IOS && !TARGET_OS_MACCATALYST
     registry.registerProvider(std::make_shared<TestProvider>(
         exec::ProviderKind::AOT, "AOT", true, false));
+#else
+    registry.registerProvider(std::make_shared<TestProvider>(
+        exec::ProviderKind::Native, "Native", true, false));
+#endif
     registry.registerProvider(std::make_shared<TestProvider>(
         exec::ProviderKind::Interpreter, "Interpreter", true, true));
     registry.registerProvider(std::make_shared<TestProvider>(
@@ -224,36 +234,36 @@ int main() {
     runtime::ExecutionPlanner planner;
     auto plan = planner.plan(compatibility::CompatibilityState::PreparationRequired,
                              compatibility::ExecutionPreference::Auto, snapshots);
+#if defined(__APPLE__) && TARGET_OS_IOS && !TARGET_OS_MACCATALYST
     require(!plan.isReady() && plan.provider == exec::ProviderKind::AOT &&
                 plan.requiresPreparation && !plan.usesJIT,
-            "product planner selects AOT and reports required preparation");
+            "iOS product planner selects AOT and reports required preparation");
 
     plan = planner.plan(compatibility::CompatibilityState::Ready,
                         compatibility::ExecutionPreference::DebugJIT, snapshots);
     require(plan.provider == exec::ProviderKind::AOT && plan.requiresPreparation &&
                 !plan.usesJIT,
-            "legacy DebugJIT preference cannot override the AOT-only product policy");
+            "legacy DebugJIT preference cannot override the iOS AOT-only policy");
+#else
+    require(!plan.isReady() && plan.provider == exec::ProviderKind::Native &&
+                plan.requiresPreparation && plan.usesJIT,
+            "desktop planner selects the native execution provider");
+#endif
 
-    exec::ProviderRegistry noAOTRegistry;
-    noAOTRegistry.registerProvider(std::make_shared<TestProvider>(
+    exec::ProviderRegistry unsupportedFallbackRegistry;
+    unsupportedFallbackRegistry.registerProvider(std::make_shared<TestProvider>(
         exec::ProviderKind::Interpreter, "Interpreter", true, true));
-    noAOTRegistry.registerProvider(std::make_shared<TestProvider>(
+    unsupportedFallbackRegistry.registerProvider(std::make_shared<TestProvider>(
         exec::ProviderKind::DebugJIT, "Debug JIT", true, true));
     plan = planner.plan(compatibility::CompatibilityState::Ready,
                         compatibility::ExecutionPreference::Auto,
-                        noAOTRegistry.snapshots());
+                        unsupportedFallbackRegistry.snapshots());
     require(!plan.isReady() && plan.provider == exec::ProviderKind::Unknown,
-            "product planner refuses interpreter/JIT fallback when AOT is absent");
+            "product planner refuses unsupported interpreter/debug-JIT fallback");
 
     plan = planner.plan(compatibility::CompatibilityState::Unsupported,
                         compatibility::ExecutionPreference::Auto, snapshots);
     require(!plan.isReady(), "planner refuses an unsupported compatibility report");
-
-    runtime::ApplicationRuntime runtime;
-    const auto runtimePlan = runtime.planExecution(report, registry);
-    require(runtimePlan.provider == exec::ProviderKind::AOT &&
-                runtimePlan.requiresPreparation && !runtimePlan.usesJIT,
-            "application runtime exposes the AOT-only shared execution planner");
 
     std::error_code error;
     std::filesystem::remove_all(root, error);

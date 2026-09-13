@@ -20,6 +20,8 @@ namespace {
 
 std::string architectureName(loader::Architecture architecture) {
     switch (architecture) {
+        case loader::Architecture::Armv7: return "ARMv7";
+        case loader::Architecture::Armv7s: return "ARMv7s";
         case loader::Architecture::Arm64: return "ARM64";
         case loader::Architecture::Arm64e: return "ARM64e";
         case loader::Architecture::X86_64: return "x86_64";

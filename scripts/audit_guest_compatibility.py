@@ -416,16 +416,33 @@ def dynamic_load_coverage(
     }
 
 
+def _apple_architecture_name(cpu: int, subtype: int) -> str | None:
+    base_subtype = subtype & 0x00ffffff
+    if cpu == 0x0100000c:
+        return "arm64e" if base_subtype == 2 else "arm64"
+    if cpu == 12:
+        if base_subtype == 9:
+            return "armv7"
+        if base_subtype == 11:
+            return "armv7s"
+    return None
+
+
 def macho_architecture(path: pathlib.Path) -> str:
-    """Match the runtime's first ARM64 slice, including the arm64e subtype."""
+    """Return the exact Apple architecture consumed by the guest runtime."""
     try:
         with path.open("rb") as stream:
             header = stream.read(32)
             if len(header) < 12:
                 return "arm64"
-            if header[:4] == b"\xcf\xfa\xed\xfe":
-                cpu, subtype = struct.unpack_from("<II", header, 4)
-                return "arm64e" if cpu == 0x100000c and subtype & 0xffffff == 2 else "arm64"
+            if header[:4] in {b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe",
+                              b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce"}:
+                endian = "<" if header[:1] in {b"\xcf", b"\xce"} else ">"
+                cpu, subtype = struct.unpack_from(endian + "II", header, 4)
+                architecture = _apple_architecture_name(cpu, subtype)
+                if architecture is not None:
+                    return architecture
+                raise ValueError(f"unsupported Mach-O CPU type/subtype {cpu:#x}/{subtype:#x}: {path}")
             if header[:4] in {b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf",
                                b"\xbe\xba\xfe\xca", b"\xbf\xba\xfe\xca"}:
                 endian = ">" if header[0] == 0xca else "<"
@@ -434,13 +451,19 @@ def macho_architecture(path: pathlib.Path) -> str:
                     raise ValueError(f"invalid fat Mach-O architecture count: {path}")
                 width = 32 if header[:4] in {b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"} else 20
                 stream.seek(8)
+                candidates: list[str] = []
                 for _ in range(count):
                     item = stream.read(width)
                     if len(item) != width:
                         raise ValueError(f"truncated fat Mach-O architecture table: {path}")
                     cpu, subtype = struct.unpack_from(endian + "II", item)
-                    if cpu == 0x100000c:
-                        return "arm64e" if subtype & 0xffffff == 2 else "arm64"
+                    architecture = _apple_architecture_name(cpu, subtype)
+                    if architecture is not None:
+                        candidates.append(architecture)
+                for preferred in ("arm64e", "arm64", "armv7s", "armv7"):
+                    if preferred in candidates:
+                        return preferred
+                raise ValueError(f"fat Mach-O has no supported Mosaic architecture: {path}")
     except OSError:
         pass  # The platform tool reports the actionable missing/unreadable file.
     return "arm64"
@@ -1406,6 +1429,7 @@ def classify(
     exports: dict[str, set[str]],
     native_exports: dict[str, set[str]],
     registry: dict[str, dict[str, object]],
+    allow_native_sdk_coverage: bool = True,
 ) -> tuple[str, str | None]:
     if provider == "<weak-def-coalesce>":
         return "linker-weak", None
@@ -1413,9 +1437,10 @@ def classify(
     # bundled desktop exports cannot satisfy the rewritten two-level import.
     if symbol in guest_export_symbols and provider not in registry:
         return "guest", None
-    if provider in SYSTEM_PROVIDERS:
+    if allow_native_sdk_coverage and provider in SYSTEM_PROVIDERS:
         return "native", None
-    if provider.startswith("libswift") and symbol in native_exports.get(provider, set()):
+    if (allow_native_sdk_coverage and provider.startswith("libswift") and
+            symbol in native_exports.get(provider, set())):
         return "native", None
     if symbol in exports.get(provider, set()):
         return "mosaic", provider
@@ -1427,7 +1452,7 @@ def classify(
         runtime_name = str(descriptor.get("runtimeProvider", "")) or runtime_provider_name(
             str(descriptor.get("runtimeInstallName", ""))
         )
-        if implementation == "nativeforwarded":
+        if implementation == "nativeforwarded" and allow_native_sdk_coverage:
             return "native-forwarded", runtime_name or provider
         if runtime_name:
             registry_shim = runtime_name
@@ -1439,7 +1464,8 @@ def classify(
             # provider, so preserve that relationship during symbol coverage.
             # This is deliberately registry-scoped: never borrow exports from
             # an unrelated host framework or from Mosaic-owned/fallback shims.
-            if implementation == "nativeaugmented" and provider == runtime_name:
+            if (allow_native_sdk_coverage and implementation == "nativeaugmented" and
+                    provider == runtime_name):
                 component = str(descriptor.get("component", ""))
                 native_component = NATIVE_PROVIDER_ALIASES.get(component, component)
                 if component and symbol in native_exports.get(native_component, set()):
@@ -1454,7 +1480,8 @@ def classify(
     if shim is not None and symbol in exports.get(shim, set()):
         return "mosaic", shim
     native_provider = NATIVE_PROVIDER_ALIASES.get(provider, provider)
-    if symbol in native_exports.get(native_provider, set()):
+    if (allow_native_sdk_coverage and
+            symbol in native_exports.get(native_provider, set())):
         return "native", None
     return ("optional-missing" if weak else "required-missing"), shim
 
@@ -1533,7 +1560,10 @@ def audit(
     generated_exports_path: pathlib.Path | None = None,
     prepared: bool = False,
     provider_export_manifest: pathlib.Path | None = None,
+    native_coverage: str = "sdk",
 ) -> dict[str, object]:
+    if native_coverage not in {"sdk", "provider-only"}:
+        raise ValueError(f"invalid native coverage policy: {native_coverage}")
     if not guest.exists():
         raise ValueError(f"guest path does not exist: {guest}")
     if not (sdk_root / "System/Library/Frameworks").is_dir():
@@ -1639,6 +1669,7 @@ def audit(
             exports,
             native_exports,
             registry,
+            allow_native_sdk_coverage=native_coverage == "sdk",
         )
         record["status"] = status
         # `runtimeProvider` is the authoritative Dependency Engine identity. Keep
@@ -1691,6 +1722,7 @@ def audit(
             len(symbols) for symbols in ignored_generated_exports.values()),
         "providerExportManifest": str(provider_export_manifest) if provider_export_manifest else None,
         "providerContractExportCount": sum(len(symbols) for symbols in provider_contract_exports.values()),
+        "nativeCoverage": native_coverage,
         "scanComplete": not scan_errors and coverage["complete"] is not False,
         "closureCoverage": coverage,
         "executableAnchorRewrites": executable_anchors,

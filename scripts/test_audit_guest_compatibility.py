@@ -149,6 +149,25 @@ class GuestAuditTests(unittest.TestCase):
                 audit.parse_imports(binary)
             self.assertEqual(run.call_args[0][0][2], "arm64e")
 
+    def test_armv7_images_are_scanned_using_their_actual_subtype(self) -> None:
+        for subtype, expected in ((9, "armv7"), (11, "armv7s")):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as directory:
+                binary = Path(directory) / "image"
+                binary.write_bytes(struct.pack("<IIIIIII", 0xfeedface, 12, subtype, 2, 0, 0, 0))
+                self.assertEqual(audit.macho_architecture(binary), expected)
+                with patch.object(audit, "run", return_value="    -imports:\n") as run:
+                    audit.parse_imports(binary)
+                self.assertEqual(run.call_args[0][0][2], expected)
+
+    def test_fat_macho_prefers_supported_arm_slices_deterministically(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "fat"
+            header = struct.pack(">II", 0xcafebabe, 2)
+            armv7 = struct.pack(">IIIII", 12, 9, 0x1000, 0x100, 2)
+            arm64 = struct.pack(">IIIII", 0x100000c, 0, 0x2000, 0x100, 2)
+            binary.write_bytes(header + armv7 + arm64)
+            self.assertEqual(audit.macho_architecture(binary), "arm64")
+
     def test_export_trie_ignores_annotations_and_accepts_reexported_symbols(self) -> None:
         output = """image [arm64]:
     -exports:

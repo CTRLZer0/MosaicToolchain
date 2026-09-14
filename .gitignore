@@ -1,0 +1,10 @@
+.DS_Store
+.build/
+build/
+cmake-build-*/
+DerivedData/
+*.xcuserstate
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+__pycache__/
+*.pyc

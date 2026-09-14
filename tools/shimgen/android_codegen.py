@@ -19,7 +19,7 @@ HEADER = """/*
 """
 VALID_DESCRIPTOR = re.compile(r"^L[A-Za-z0-9_/$]+;$")
 VALID_METHOD = re.compile(r"^(?:<init>|[A-Za-z_$][A-Za-z0-9_$]*)$")
-SUPPORTED = {"constructor", "void-noop", "float-field-constructor", "property-get", "property-set", "interpolator"}
+SUPPORTED = {"constructor", "void-noop", "float-field-constructor", "property-get", "property-set", "interpolator", "static-math"}
 
 def q(value: str) -> str:
     return json.dumps(value)
@@ -101,6 +101,42 @@ def emit_method(m: dict) -> list[str]:
             result_kind='DexValueKind::ObjectReference' if kind == 'object' else 'DexValueKind::Int32'
             lines += [f'        objectState->instanceFields[{q(storage_key)}] = {{{result_kind}, {value}}};',
                       '        result.kind = DexValueKind::Void; handled = true; return core::Status::ok();']
+    elif recipe == "static-math":
+        kind = str(m.get("kind", ""))
+        if kind == "round-double":
+            lines += [
+                '        if (request.argumentWords.size() != 2)',
+                '            return invalid("generated Math.round(double) received invalid arguments");',
+                '        const uint64_t raw = static_cast<uint64_t>(request.argumentWords[0]) |',
+                '            (static_cast<uint64_t>(request.argumentWords[1]) << 32u);',
+                '        const double value = std::bit_cast<double>(raw);',
+                '        int64_t rounded = 0;',
+                '        if (std::isnan(value)) rounded = 0;',
+                '        else if (value <= static_cast<double>(std::numeric_limits<int64_t>::min()))',
+                '            rounded = std::numeric_limits<int64_t>::min();',
+                '        else if (value >= static_cast<double>(std::numeric_limits<int64_t>::max()))',
+                '            rounded = std::numeric_limits<int64_t>::max();',
+                '        else rounded = static_cast<int64_t>(std::floor(value + 0.5));',
+                '        result = {DexValueKind::Wide64, static_cast<uint64_t>(rounded)};',
+                '        handled = true; return core::Status::ok();',
+            ]
+        elif kind == "round-float":
+            lines += [
+                '        if (request.argumentWords.size() != 1)',
+                '            return invalid("generated Math.round(float) received invalid arguments");',
+                '        const float value = std::bit_cast<float>(request.argumentWords[0]);',
+                '        int32_t rounded = 0;',
+                '        if (std::isnan(value)) rounded = 0;',
+                '        else if (value <= static_cast<float>(std::numeric_limits<int32_t>::min()))',
+                '            rounded = std::numeric_limits<int32_t>::min();',
+                '        else if (value >= static_cast<float>(std::numeric_limits<int32_t>::max()))',
+                '            rounded = std::numeric_limits<int32_t>::max();',
+                '        else rounded = static_cast<int32_t>(std::floor(value + 0.5f));',
+                '        result = {DexValueKind::Int32, static_cast<uint32_t>(rounded)};',
+                '        handled = true; return core::Status::ok();',
+            ]
+        else:
+            raise ValueError(f"unsupported static-math kind {kind!r}")
     elif recipe == "float-field-constructor":
         field=str(m.get("field","factor")); default=float(m.get("default",1.0))
         lines += ['        if (request.argumentWords.size() != 2 || request.argumentWords[0] == 0)',
@@ -142,7 +178,7 @@ def emit_method(m: dict) -> list[str]:
 def generate(spec: dict) -> str:
     methods=validate(spec)
     lines=[HEADER, '#include <mosaicandroid/execution/AndroidExecution.h>',
-           '#include "execution/core/AndroidExecutionInternal.h"', '#include <bit>', '#include <cmath>', '',
+           '#include "execution/core/AndroidExecutionInternal.h"', '#include <bit>', '#include <cmath>', '#include <limits>', '',
            'namespace mosaic::android {', 'using namespace execution_detail;', '',
            'core::Status AndroidExecutionContext::dispatchGeneratedAndroidFrameworkSemantics(',
            '    const DexMethodReference& reference, const DexInvokeRequest& request,',

@@ -38,6 +38,31 @@ class AndroidCodegenTests(unittest.TestCase):
         self.assertIn("std::pow", source)
         self.assertNotIn("1f;", source)
 
+    def test_generates_java_round_semantics(self) -> None:
+        source = android_codegen.generate({
+            "schemaVersion": 1,
+            "methods": [
+                {
+                    "class": "Ljava/lang/Math;",
+                    "name": "round",
+                    "prototype": "(D)J",
+                    "recipe": "static-math",
+                    "kind": "round-double",
+                },
+                {
+                    "class": "Ljava/lang/Math;",
+                    "name": "round",
+                    "prototype": "(F)I",
+                    "recipe": "static-math",
+                    "kind": "round-float",
+                },
+            ],
+        })
+        self.assertIn("std::isnan(value)", source)
+        self.assertIn("std::floor(value + 0.5)", source)
+        self.assertIn("DexValueKind::Wide64", source)
+        self.assertIn("numeric_limits<int64_t>", source)
+
     def test_rejects_unknown_recipe(self) -> None:
         with self.assertRaisesRegex(ValueError, "unsupported recipe"):
             android_codegen.generate({

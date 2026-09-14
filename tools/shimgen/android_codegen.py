@@ -103,6 +103,23 @@ def emit_method(m: dict) -> list[str]:
                       '        result.kind = DexValueKind::Void; handled = true; return core::Status::ok();']
     elif recipe == "static-math":
         kind = str(m.get("kind", ""))
+        op = str(m.get("operation", ""))
+        unary_double = {
+            "abs": "std::fabs(value)", "acos": "std::acos(value)",
+            "asin": "std::asin(value)", "atan": "std::atan(value)",
+            "cbrt": "std::cbrt(value)", "ceil": "std::ceil(value)",
+            "cos": "std::cos(value)", "exp": "std::exp(value)",
+            "floor": "std::floor(value)", "log": "std::log(value)",
+            "log10": "std::log10(value)", "log1p": "std::log1p(value)",
+            "sin": "std::sin(value)", "sqrt": "std::sqrt(value)",
+            "tan": "std::tan(value)",
+            "to-degrees": "value * (180.0 / 3.141592653589793238462643383279502884)",
+            "to-radians": "value * (3.141592653589793238462643383279502884 / 180.0)",
+        }
+        binary_double = {
+            "atan2": "std::atan2(left, right)", "hypot": "std::hypot(left, right)",
+            "pow": "std::pow(left, right)", "next-after": "std::nextafter(left, right)",
+        }
         if kind == "round-double":
             lines += [
                 '        if (request.argumentWords.size() != 2)',
@@ -135,8 +152,146 @@ def emit_method(m: dict) -> list[str]:
                 '        result = {DexValueKind::Int32, static_cast<uint32_t>(rounded)};',
                 '        handled = true; return core::Status::ok();',
             ]
+        elif kind == "unary-double" and op in unary_double:
+            lines += [
+                '        if (request.argumentWords.size() != 2)',
+                '            return invalid("generated unary double math received invalid arguments");',
+                '        const uint64_t raw = static_cast<uint64_t>(request.argumentWords[0]) |',
+                '            (static_cast<uint64_t>(request.argumentWords[1]) << 32u);',
+                '        const double value = std::bit_cast<double>(raw);',
+                f'        const double output = {unary_double[op]};',
+                '        result = {DexValueKind::Wide64, std::bit_cast<uint64_t>(output)};',
+                '        handled = true; return core::Status::ok();',
+            ]
+        elif kind == "signum-double":
+            lines += [
+                '        if (request.argumentWords.size() != 2)',
+                '            return invalid("generated Math.signum(double) received invalid arguments");',
+                '        const uint64_t raw = static_cast<uint64_t>(request.argumentWords[0]) |',
+                '            (static_cast<uint64_t>(request.argumentWords[1]) << 32u);',
+                '        const double value = std::bit_cast<double>(raw);',
+                '        const double output = (std::isnan(value) || value == 0.0) ? value : (value > 0.0 ? 1.0 : -1.0);',
+                '        result = {DexValueKind::Wide64, std::bit_cast<uint64_t>(output)};',
+                '        handled = true; return core::Status::ok();',
+            ]
+        elif kind == "binary-double" and op in binary_double:
+            lines += [
+                '        if (request.argumentWords.size() != 4)',
+                '            return invalid("generated binary double math received invalid arguments");',
+                '        const uint64_t leftRaw = static_cast<uint64_t>(request.argumentWords[0]) |',
+                '            (static_cast<uint64_t>(request.argumentWords[1]) << 32u);',
+                '        const uint64_t rightRaw = static_cast<uint64_t>(request.argumentWords[2]) |',
+                '            (static_cast<uint64_t>(request.argumentWords[3]) << 32u);',
+                '        const double left = std::bit_cast<double>(leftRaw);',
+                '        const double right = std::bit_cast<double>(rightRaw);',
+                f'        const double output = {binary_double[op]};',
+                '        result = {DexValueKind::Wide64, std::bit_cast<uint64_t>(output)};',
+                '        handled = true; return core::Status::ok();',
+            ]
+        elif kind in {"max-double", "min-double"}:
+            prefer_max = kind == "max-double"
+            cmp = ">" if prefer_max else "<"
+            zero = "+0.0" if prefer_max else "-0.0"
+            lines += [
+                '        if (request.argumentWords.size() != 4)',
+                '            return invalid("generated double min/max received invalid arguments");',
+                '        const uint64_t leftRaw = static_cast<uint64_t>(request.argumentWords[0]) |',
+                '            (static_cast<uint64_t>(request.argumentWords[1]) << 32u);',
+                '        const uint64_t rightRaw = static_cast<uint64_t>(request.argumentWords[2]) |',
+                '            (static_cast<uint64_t>(request.argumentWords[3]) << 32u);',
+                '        const double left = std::bit_cast<double>(leftRaw);',
+                '        const double right = std::bit_cast<double>(rightRaw);',
+                '        double output;',
+                '        if (std::isnan(left)) output = left;',
+                '        else if (std::isnan(right)) output = right;',
+                f'        else if (left {cmp} right) output = left;',
+                f'        else if (right {cmp} left) output = right;',
+                f'        else if (left == 0.0 && right == 0.0) output = {zero};',
+                '        else output = left;',
+                '        result = {DexValueKind::Wide64, std::bit_cast<uint64_t>(output)};',
+                '        handled = true; return core::Status::ok();',
+            ]
+        elif kind == "abs-float" or kind == "signum-float":
+            lines += [
+                '        if (request.argumentWords.size() != 1)',
+                '            return invalid("generated unary float math received invalid arguments");',
+                '        const float value = std::bit_cast<float>(request.argumentWords[0]);',
+            ]
+            if kind == "abs-float":
+                lines += ['        const float output = std::fabs(value);']
+            else:
+                lines += ['        const float output = (std::isnan(value) || value == 0.0f) ? value : (value > 0.0f ? 1.0f : -1.0f);']
+            lines += [
+                '        result = {DexValueKind::Int32, std::bit_cast<uint32_t>(output)};',
+                '        handled = true; return core::Status::ok();',
+            ]
+        elif kind in {"max-float", "min-float"}:
+            prefer_max = kind == "max-float"
+            cmp = ">" if prefer_max else "<"
+            zero = "+0.0f" if prefer_max else "-0.0f"
+            lines += [
+                '        if (request.argumentWords.size() != 2)',
+                '            return invalid("generated float min/max received invalid arguments");',
+                '        const float left = std::bit_cast<float>(request.argumentWords[0]);',
+                '        const float right = std::bit_cast<float>(request.argumentWords[1]);',
+                '        float output;',
+                '        if (std::isnan(left)) output = left;',
+                '        else if (std::isnan(right)) output = right;',
+                f'        else if (left {cmp} right) output = left;',
+                f'        else if (right {cmp} left) output = right;',
+                f'        else if (left == 0.0f && right == 0.0f) output = {zero};',
+                '        else output = left;',
+                '        result = {DexValueKind::Int32, std::bit_cast<uint32_t>(output)};',
+                '        handled = true; return core::Status::ok();',
+            ]
+        elif kind == "abs-int":
+            lines += [
+                '        if (request.argumentWords.size() != 1)',
+                '            return invalid("generated Math.abs(int) received invalid arguments");',
+                '        const int32_t value = static_cast<int32_t>(request.argumentWords[0]);',
+                '        const int32_t output = value == std::numeric_limits<int32_t>::min() ? value : (value < 0 ? -value : value);',
+                '        result = {DexValueKind::Int32, static_cast<uint32_t>(output)};',
+                '        handled = true; return core::Status::ok();',
+            ]
+        elif kind in {"max-int", "min-int"}:
+            fn = "std::max" if kind == "max-int" else "std::min"
+            lines += [
+                '        if (request.argumentWords.size() != 2)',
+                '            return invalid("generated int min/max received invalid arguments");',
+                '        const int32_t left = static_cast<int32_t>(request.argumentWords[0]);',
+                '        const int32_t right = static_cast<int32_t>(request.argumentWords[1]);',
+                f'        const int32_t output = {fn}(left, right);',
+                '        result = {DexValueKind::Int32, static_cast<uint32_t>(output)};',
+                '        handled = true; return core::Status::ok();',
+            ]
+        elif kind == "abs-long":
+            lines += [
+                '        if (request.argumentWords.size() != 2)',
+                '            return invalid("generated Math.abs(long) received invalid arguments");',
+                '        const uint64_t raw = static_cast<uint64_t>(request.argumentWords[0]) |',
+                '            (static_cast<uint64_t>(request.argumentWords[1]) << 32u);',
+                '        const int64_t value = std::bit_cast<int64_t>(raw);',
+                '        const int64_t output = value == std::numeric_limits<int64_t>::min() ? value : (value < 0 ? -value : value);',
+                '        result = {DexValueKind::Wide64, std::bit_cast<uint64_t>(output)};',
+                '        handled = true; return core::Status::ok();',
+            ]
+        elif kind in {"max-long", "min-long"}:
+            fn = "std::max" if kind == "max-long" else "std::min"
+            lines += [
+                '        if (request.argumentWords.size() != 4)',
+                '            return invalid("generated long min/max received invalid arguments");',
+                '        const uint64_t leftRaw = static_cast<uint64_t>(request.argumentWords[0]) |',
+                '            (static_cast<uint64_t>(request.argumentWords[1]) << 32u);',
+                '        const uint64_t rightRaw = static_cast<uint64_t>(request.argumentWords[2]) |',
+                '            (static_cast<uint64_t>(request.argumentWords[3]) << 32u);',
+                '        const int64_t left = std::bit_cast<int64_t>(leftRaw);',
+                '        const int64_t right = std::bit_cast<int64_t>(rightRaw);',
+                f'        const int64_t output = {fn}(left, right);',
+                '        result = {DexValueKind::Wide64, std::bit_cast<uint64_t>(output)};',
+                '        handled = true; return core::Status::ok();',
+            ]
         else:
-            raise ValueError(f"unsupported static-math kind {kind!r}")
+            raise ValueError(f"unsupported static-math kind/operation {kind!r}/{op!r}")
     elif recipe == "float-field-constructor":
         field=str(m.get("field","factor")); default=float(m.get("default",1.0))
         lines += ['        if (request.argumentWords.size() != 2 || request.argumentWords[0] == 0)',
@@ -178,7 +333,7 @@ def emit_method(m: dict) -> list[str]:
 def generate(spec: dict) -> str:
     methods=validate(spec)
     lines=[HEADER, '#include <mosaicandroid/execution/AndroidExecution.h>',
-           '#include "execution/core/AndroidExecutionInternal.h"', '#include <bit>', '#include <cmath>', '#include <limits>', '',
+           '#include "execution/core/AndroidExecutionInternal.h"', '#include <algorithm>', '#include <bit>', '#include <cmath>', '#include <limits>', '',
            'namespace mosaic::android {', 'using namespace execution_detail;', '',
            'core::Status AndroidExecutionContext::dispatchGeneratedAndroidFrameworkSemantics(',
            '    const DexMethodReference& reference, const DexInvokeRequest& request,',

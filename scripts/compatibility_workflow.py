@@ -13,6 +13,7 @@ import argparse
 import collections
 import hashlib
 import json
+import os
 import pathlib
 import plistlib
 import re
@@ -21,7 +22,8 @@ import sys
 
 import audit_guest_compatibility as audit
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
+TOOLCHAIN_ROOT = pathlib.Path(__file__).resolve().parents[1]
+MOSAIC_ROOT = pathlib.Path(os.environ.get("MOSAIC_ROOT", TOOLCHAIN_ROOT)).resolve()
 
 
 def write_json(path: pathlib.Path, value: object) -> None:
@@ -436,7 +438,7 @@ def main() -> int:
     parser.add_argument("--output", required=True, type=pathlib.Path, help="New artifact directory")
     parser.add_argument("--shim-root", required=True, type=pathlib.Path)
     parser.add_argument("--compat-bin", type=pathlib.Path,
-                        default=ROOT / "build-host-tools/tools/mosaic-compat/mosaic-compat")
+                        default=MOSAIC_ROOT / "build-host-tools/tools/mosaic-compat/mosaic-compat")
     parser.add_argument("--baseline", type=pathlib.Path, help="Previous workflow.json")
     parser.add_argument("--packaged-host", type=pathlib.Path, help="Verify each signed runner separately")
     parser.add_argument("--generate", action="store_true", help="Generate isolated candidate shims")
@@ -527,10 +529,10 @@ def main() -> int:
         write_json(args.output / "workflow.json", report)
         (args.output / "SUMMARY.md").write_text(render_summary(report))
         if args.generate:
-            subprocess.run([sys.executable, str(ROOT / "tools/shimgen/shimgen.py"),
+            subprocess.run([sys.executable, str(TOOLCHAIN_ROOT / "tools/shimgen/shimgen.py"),
                             "--diff", str(args.output / "required-symbols.json"),
                             "--out-dir", str(args.output / "candidate-shims"),
-                            "--existing-source", str(ROOT / "src/compatibility/shims/ios")], check=True)
+                            "--existing-source", str(MOSAIC_ROOT / "src/compatibility/shims/ios")], check=True)
         print(f"Mach-O analysis cache: {analysis_cache.hits} hits, {analysis_cache.misses} misses")
         print(f"Report: {args.output / 'SUMMARY.md'}")
         if any(not app["audit"]["scanComplete"] or

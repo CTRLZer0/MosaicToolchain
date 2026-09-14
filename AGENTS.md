@@ -12,9 +12,9 @@ Keep Mach-O, ELF, PE/COFF and Android/DEX implementation files separate. ARM32 i
 
 ## Migration safety
 
-The original Mosaic sources intentionally remain in `CTRLZer0/Mosaic` during migration. Do not delete them, replace them with a submodule/package, or change Mosaic's build to consume this repository unless that integration has been explicitly approved.
+Mosaic now consumes this repository as a pinned `third_party/MosaicToolchain` dependency. Keep public engine behavior stable for Mosaic consumers, preserve the legacy CLI/build paths, and validate host plus iOS embedding before changing shared compatibility APIs.
 
-When importing an in-progress Mosaic fix during the migration window, preserve the exact working-tree change and identify the Mosaic base commit in the commit message when useful.
+When importing an in-progress Mosaic fix, preserve the exact working-tree change and identify the Mosaic base commit in the commit message when useful.
 
 ## Validation
 

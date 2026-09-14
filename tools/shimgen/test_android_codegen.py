@@ -63,6 +63,22 @@ class AndroidCodegenTests(unittest.TestCase):
         self.assertIn("DexValueKind::Wide64", source)
         self.assertIn("numeric_limits<int64_t>", source)
 
+    def test_generates_static_enum_fields(self) -> None:
+        source = android_codegen.generate({
+            "schemaVersion": 1,
+            "methods": [],
+            "staticFields": [{
+                "class": "Landroid/widget/ImageView$ScaleType;",
+                "name": "MATRIX",
+                "type": "Landroid/widget/ImageView$ScaleType;",
+                "recipe": "enum-object",
+                "ordinal": 0,
+            }],
+        })
+        self.assertIn("readGeneratedAndroidStaticField", source)
+        self.assertIn('state->stringValue = "MATRIX"', source)
+        self.assertIn("state->intValue = 0", source)
+
     def test_rejects_unknown_recipe(self) -> None:
         with self.assertRaisesRegex(ValueError, "unsupported recipe"):
             android_codegen.generate({

@@ -49,6 +49,23 @@ def validate(spec: dict) -> list[dict]:
         seen.add(key); out.append(raw)
     return out
 
+def validate_static_fields(spec: dict) -> list[dict]:
+    fields = spec.get("staticFields", [])
+    if not isinstance(fields, list):
+        raise ValueError("Android codegen staticFields must be an array")
+    seen=set(); out=[]
+    for index, raw in enumerate(fields):
+        if not isinstance(raw, dict): raise ValueError(f"static field {index} must be an object")
+        cls,name,typ,recipe=(str(raw.get(k,"")) for k in ("class","name","type","recipe"))
+        if not VALID_DESCRIPTOR.fullmatch(cls): raise ValueError(f"static field {index} has invalid class descriptor")
+        if not VALID_METHOD.fullmatch(name): raise ValueError(f"static field {index} has invalid field name")
+        if not VALID_DESCRIPTOR.fullmatch(typ): raise ValueError(f"static field {index} has invalid type descriptor")
+        if recipe != "enum-object": raise ValueError(f"static field {index} uses unsupported recipe {recipe!r}")
+        key=(cls,name,typ)
+        if key in seen: raise ValueError(f"duplicate Android generated static field {key}")
+        seen.add(key); out.append(raw)
+    return out
+
 def emit_method(m: dict) -> list[str]:
     cls,name,proto,recipe=(str(m[k]) for k in ("class","name","prototype","recipe"))
     lines=[f'    if (reference.classDescriptor == {q(cls)} && reference.name == {q(name)} &&',
@@ -332,6 +349,7 @@ def emit_method(m: dict) -> list[str]:
 
 def generate(spec: dict) -> str:
     methods=validate(spec)
+    static_fields=validate_static_fields(spec)
     lines=[HEADER, '#include <mosaicandroid/execution/AndroidExecution.h>',
            '#include "execution/core/AndroidExecutionInternal.h"', '#include <algorithm>', '#include <bit>', '#include <cmath>', '#include <limits>', '',
            'namespace mosaic::android {', 'using namespace execution_detail;', '',
@@ -339,6 +357,27 @@ def generate(spec: dict) -> str:
            '    const DexMethodReference& reference, const DexInvokeRequest& request,',
            '    DexResult& result, bool& handled) {', '    handled = false;']
     for method in methods: lines.extend(emit_method(method))
+    lines += ['    return core::Status::ok();', '}', '',
+              'core::Status AndroidExecutionContext::readGeneratedAndroidStaticField(',
+              '    const DexFieldReference& reference, DexResult& out, bool& handled) {',
+              '    handled = false;']
+    for field in static_fields:
+        cls=str(field['class']); name=str(field['name']); typ=str(field['type'])
+        ordinal=int(field.get('ordinal',0))
+        lines += [
+            f'    if (reference.classDescriptor == {q(cls)} && reference.name == {q(name)} &&',
+            f'        reference.typeDescriptor == {q(typ)}) {{',
+            '        AndroidObjectHandle value = 0;',
+            '        auto status = allocateObject(reference.classDescriptor, value);',
+            '        if (!status) return status;',
+            '        auto* state = mutableObject(value);',
+            '        if (state == nullptr) return invalid("generated enum static field allocation lost state");',
+            f'        state->stringValue = {q(name)};',
+            f'        state->intValue = {ordinal};',
+            '        out = {DexValueKind::ObjectReference, value};',
+            '        handled = true; return core::Status::ok();',
+            '    }',
+        ]
     lines += ['    return core::Status::ok();', '}', '', '}  // namespace mosaic::android', '']
     return '\n'.join(lines)
 
@@ -352,6 +391,6 @@ def main() -> int:
         text=generate(spec); args.output.parent.mkdir(parents=True,exist_ok=True); args.output.write_text(text,encoding='utf-8')
     except (OSError,ValueError,json.JSONDecodeError) as e:
         print(f'mosaic-android-codegen: {e}', file=__import__('sys').stderr); return 2
-    print(f'generated {len(spec.get("methods",[]))} Android framework methods -> {args.output}')
+    print(f'generated {len(spec.get("methods",[]))} Android framework methods and {len(spec.get("staticFields",[]))} static fields -> {args.output}')
     return 0
 if __name__ == '__main__': raise SystemExit(main())

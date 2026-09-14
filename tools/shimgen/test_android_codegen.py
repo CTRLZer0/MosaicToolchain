@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import importlib.util
+import unittest
+from pathlib import Path
+
+MODULE_PATH = Path(__file__).with_name("android_codegen.py")
+SPEC = importlib.util.spec_from_file_location("mosaic_android_codegen", MODULE_PATH)
+assert SPEC is not None and SPEC.loader is not None
+android_codegen = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(android_codegen)
+
+
+class AndroidCodegenTests(unittest.TestCase):
+    def test_generates_compile_oriented_interpolator_semantics(self) -> None:
+        source = android_codegen.generate({
+            "schemaVersion": 1,
+            "methods": [
+                {
+                    "class": "Landroid/view/animation/DecelerateInterpolator;",
+                    "name": "<init>",
+                    "prototype": "()V",
+                    "recipe": "constructor",
+                },
+                {
+                    "class": "Landroid/view/animation/DecelerateInterpolator;",
+                    "name": "getInterpolation",
+                    "prototype": "(F)F",
+                    "recipe": "interpolator",
+                    "kind": "decelerate",
+                    "defaultFactor": 1.0,
+                },
+            ],
+        })
+        self.assertIn("dispatchGeneratedAndroidFrameworkSemantics", source)
+        self.assertIn("float factor = 1.0f;", source)
+        self.assertIn("std::pow", source)
+        self.assertNotIn("1f;", source)
+
+    def test_rejects_unknown_recipe(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unsupported recipe"):
+            android_codegen.generate({
+                "schemaVersion": 1,
+                "methods": [{
+                    "class": "Landroid/view/View;",
+                    "name": "mystery",
+                    "prototype": "()V",
+                    "recipe": "guess",
+                }],
+            })
+
+    def test_rejects_duplicate_signature(self) -> None:
+        method = {
+            "class": "Landroid/view/animation/LinearInterpolator;",
+            "name": "<init>",
+            "prototype": "()V",
+            "recipe": "constructor",
+        }
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            android_codegen.generate({"schemaVersion": 1, "methods": [method, dict(method)]})
+
+
+if __name__ == "__main__":
+    unittest.main()

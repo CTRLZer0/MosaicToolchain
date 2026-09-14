@@ -28,6 +28,23 @@ def escape_field(value: str) -> str:
             .replace("\r", "\\r"))
 
 
+def unescape_field(value: str) -> str:
+    output: list[str] = []
+    index = 0
+    escapes = {"\\": "\\", "t": "\t", "n": "\n", "r": "\r"}
+    while index < len(value):
+        if value[index] != "\\":
+            output.append(value[index])
+            index += 1
+            continue
+        index += 1
+        if index >= len(value) or value[index] not in escapes:
+            raise ValueError("Objective-C ABI field contains an invalid escape")
+        output.append(escapes[value[index]])
+        index += 1
+    return "".join(output)
+
+
 def _validate(record: ABIRecord) -> None:
     if not record.class_name or not record.selector or not record.encoding:
         raise ValueError("Objective-C ABI catalog record is incomplete")
@@ -61,6 +78,42 @@ def encode(records: list[ABIRecord]) -> str:
     if len(text.encode("utf-8")) > MAX_BYTES:
         raise ValueError("Objective-C ABI catalog exceeds byte safety limit")
     return text
+
+
+def decode(text: str) -> list[ABIRecord]:
+    if len(text.encode("utf-8")) > MAX_BYTES:
+        raise ValueError("Objective-C ABI catalog exceeds byte safety limit")
+    lines = text.splitlines()
+    if not lines or lines[0] != HEADER:
+        raise ValueError("Objective-C ABI catalog has an unsupported header")
+    records: list[ABIRecord] = []
+    unique: dict[tuple[bool, str, str], ABIRecord] = {}
+    for line in lines[1:]:
+        if not line:
+            raise ValueError("Objective-C ABI catalog contains an empty record")
+        fields = line.split("\t")
+        if len(fields) != 4 or fields[0] not in ("C", "I"):
+            raise ValueError("Objective-C ABI catalog record is invalid")
+        record = ABIRecord(
+            fields[0] == "C", unescape_field(fields[1]),
+            unescape_field(fields[2]), unescape_field(fields[3]))
+        _validate(record)
+        key = (record.class_method, record.class_name, record.selector)
+        previous = unique.get(key)
+        if previous is not None and previous.encoding != record.encoding:
+            raise ValueError(
+                f"conflicting Objective-C ABI encodings for {record.class_name} {record.selector}")
+        unique[key] = record
+        if len(unique) > MAX_RECORDS:
+            raise ValueError("Objective-C ABI catalog exceeds record safety limit")
+    records.extend(sorted(unique.values()))
+    return records
+
+
+def read(path: pathlib.Path) -> list[ABIRecord]:
+    if path.stat().st_size > MAX_BYTES:
+        raise ValueError("Objective-C ABI catalog exceeds byte safety limit")
+    return decode(path.read_text(encoding="utf-8"))
 
 
 def write(path: pathlib.Path, records: list[ABIRecord]) -> None:

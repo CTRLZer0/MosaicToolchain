@@ -10,6 +10,7 @@ from typing import Callable
 
 import audit_guest_compatibility as audit
 from objc_abi_catalog import ABIRecord, write
+import objc_abi_store as abi_store
 from objc_abi_oracle import ClangARM32Oracle
 
 OBJC_PREFIXES = ("_OBJC_CLASS_$_", "_OBJC_METACLASS_$_")
@@ -82,18 +83,65 @@ def is_arm32_guest(guest: pathlib.Path) -> bool:
     return bool(guest_architectures(guest) & ARM32_ARCHITECTURES)
 
 
+def _unresolved_for_class(class_name: str, values: list[str]) -> list[str]:
+    prefix = class_name + " "
+    return [value for value in values if value.startswith(prefix)]
+
+
 def generate(report: dict[str, object], sdk: pathlib.Path,
              registry: dict[str, dict[str, object]], output: pathlib.Path,
-             oracle_factory: Callable[..., ClangARM32Oracle] = ClangARM32Oracle) -> dict[str, object]:
+             oracle_factory: Callable[..., ClangARM32Oracle] = ClangARM32Oracle,
+             *, cache: pathlib.Path | None = None,
+             environment_factory: Callable[..., abi_store.ABIEnvironment] =
+                 abi_store.fingerprint_environment) -> dict[str, object]:
     classes = objective_c_classes(report)
     headers = sdk_headers(report, sdk, registry)
-    unresolved = list(classes)
+    target = "armv7-apple-ios10.0"
     records: list[ABIRecord] = []
-    if classes and headers:
+    unresolved: list[str] = []
+    unresolved_methods: list[str] = []
+    hits = 0
+    misses = len(classes)
+    environment_key: str | None = None
+    knowledge_store: abi_store.ObjCABIKnowledgeStore | None = None
+    cached: dict[str, abi_store.CachedClassABI] = {}
+
+    if cache is not None:
+        environment = environment_factory(sdk, headers, target)
+        environment_key = environment.key
+        knowledge_store = abi_store.ObjCABIKnowledgeStore(cache, environment)
+        cached = knowledge_store.lookup_many(classes)
+        hits = len(cached)
+        misses = len(classes) - hits
+        for value in cached.values():
+            records.extend(value.records)
+            if value.unresolved:
+                unresolved.append(value.class_name)
+            unresolved_methods.extend(value.unresolved_methods)
+
+    missing = [class_name for class_name in classes if class_name not in cached]
+    generated_records: list[ABIRecord] = []
+    generated_unresolved = list(missing)
+    generated_unresolved_methods: list[str] = []
+    if missing and headers:
         oracle = oracle_factory(sdk, headers)
-        records, unresolved, unresolved_methods = oracle.encode_classes(classes)
-    else:
-        unresolved_methods = []
+        generated_records, generated_unresolved, generated_unresolved_methods =             oracle.encode_classes(missing)
+    records.extend(generated_records)
+    unresolved.extend(generated_unresolved)
+    unresolved_methods.extend(generated_unresolved_methods)
+
+    if knowledge_store is not None and missing:
+        by_class: dict[str, list[ABIRecord]] = {name: [] for name in missing}
+        for record in generated_records:
+            by_class.setdefault(record.class_name, []).append(record)
+        unresolved_set = set(generated_unresolved)
+        entries = {
+            class_name: (by_class.get(class_name, []), class_name in unresolved_set,
+                         _unresolved_for_class(class_name, generated_unresolved_methods))
+            for class_name in missing
+        }
+        knowledge_store.put_many(entries)
+
     write(output, records)
     return {
         "catalog": str(output),
@@ -101,9 +149,16 @@ def generate(report: dict[str, object], sdk: pathlib.Path,
         "recordCount": len(records),
         "headerCount": len(headers),
         "headers": [str(path) for path in headers],
-        "unresolvedClasses": sorted(unresolved),
-        "unresolvedMethods": sorted(unresolved_methods),
-        "target": "armv7-apple-ios10.0",
+        "unresolvedClasses": sorted(set(unresolved)),
+        "unresolvedMethods": sorted(set(unresolved_methods)),
+        "target": target,
+        "cache": {
+            "enabled": cache is not None,
+            "environment": environment_key,
+            "hits": hits,
+            "misses": misses,
+            "reusePercent": round((100.0 * hits / len(classes)), 2) if classes else 100.0,
+        },
     }
 
 
@@ -117,11 +172,17 @@ def main() -> int:
     parser.add_argument("--sdk", required=True, type=pathlib.Path)
     parser.add_argument("--registry", type=pathlib.Path)
     parser.add_argument("-o", "--output", required=True, type=pathlib.Path)
+    parser.add_argument("--cache", type=pathlib.Path,
+                        default=pathlib.Path.home() / ".cache/mosaic/abi",
+                        help="reusable content-addressed ABI cache")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="disable reusable ABI cache")
     args = parser.parse_args()
     report = json.loads(args.audit.read_text(encoding="utf-8"))
     if not isinstance(report, dict):
         raise ValueError("audit report root must be a JSON object")
-    summary = generate(report, args.sdk, _load_registry(args.registry), args.output)
+    summary = generate(report, args.sdk, _load_registry(args.registry), args.output,
+                       cache=None if args.no_cache else args.cache)
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0 if not summary["unresolvedClasses"] else 1
 

@@ -1,0 +1,87 @@
+{
+  "contracts": {
+    "__divdi3": {
+      "parameterABI": [
+        "integer",
+        "integer"
+      ],
+      "provenance": "compiler-rt-armv7-abi",
+      "recipe": "compiler-div-i64",
+      "returnABI": "integer",
+      "type": "long long (long long, long long)",
+      "variadic": false
+    },
+    "__divsi3": {
+      "parameterABI": [
+        "integer",
+        "integer"
+      ],
+      "provenance": "compiler-rt-armv7-abi",
+      "recipe": "compiler-div-i32",
+      "returnABI": "integer",
+      "type": "int (int, int)",
+      "variadic": false
+    },
+    "__memcpy_chk": {
+      "parameterABI": [
+        "pointer",
+        "pointer",
+        "integer",
+        "integer"
+      ],
+      "provenance": "clang-armv7-builtin",
+      "recipe": "guest-memory-copy-checked",
+      "returnABI": "pointer",
+      "type": "void *(void *, const void *, unsigned long, unsigned long)",
+      "variadic": false
+    },
+    "__memset_chk": {
+      "parameterABI": [
+        "pointer",
+        "integer",
+        "integer",
+        "integer"
+      ],
+      "provenance": "clang-armv7-builtin",
+      "recipe": "guest-memory-set-checked",
+      "returnABI": "pointer",
+      "type": "void *(void *, int, unsigned long, unsigned long)",
+      "variadic": false
+    },
+    "__udivdi3": {
+      "parameterABI": [
+        "integer",
+        "integer"
+      ],
+      "provenance": "compiler-rt-armv7-abi",
+      "recipe": "compiler-udiv-u64",
+      "returnABI": "integer",
+      "type": "unsigned long long (unsigned long long, unsigned long long)",
+      "variadic": false
+    },
+    "__udivsi3": {
+      "parameterABI": [
+        "integer",
+        "integer"
+      ],
+      "provenance": "compiler-rt-armv7-abi",
+      "recipe": "compiler-udiv-u32",
+      "returnABI": "integer",
+      "type": "unsigned int (unsigned int, unsigned int)",
+      "variadic": false
+    },
+    "__umodsi3": {
+      "parameterABI": [
+        "integer",
+        "integer"
+      ],
+      "provenance": "compiler-rt-armv7-abi",
+      "recipe": "compiler-umod-u32",
+      "returnABI": "integer",
+      "type": "unsigned int (unsigned int, unsigned int)",
+      "variadic": false
+    }
+  },
+  "schemaVersion": 1,
+  "targetFamily": "armv7-apple-ios"
+}

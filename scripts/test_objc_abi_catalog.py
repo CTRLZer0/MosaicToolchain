@@ -8,16 +8,19 @@ import unittest
 
 import generate_objc_abi_catalog as generator
 import objc_abi_catalog as catalog
+import objc_abi_store as store
 
 
 class FakeOracle:
     seen_headers: list[pathlib.Path] = []
+    encoded_batches: list[list[str]] = []
 
     def __init__(self, sdk: pathlib.Path, headers: list[pathlib.Path]) -> None:
         del sdk
         self.__class__.seen_headers = list(headers)
 
     def encode_classes(self, classes: list[str]):
+        self.__class__.encoded_batches.append(list(classes))
         records = [catalog.ABIRecord(False, name, "value", "@8@0:4")
                    for name in classes if name != "Missing"]
         return records, [name for name in classes if name == "Missing"], []
@@ -83,6 +86,44 @@ class CatalogAuthoringTests(unittest.TestCase):
             catalog.encode([first, catalog.ABIRecord(False, "UIView", "setValue:\t", "v8@0:4")])
         with self.assertRaisesRegex(ValueError, "class name exceeds"):
             catalog.encode([catalog.ABIRecord(False, "X" * 257, "value", "@8@0:4")])
+
+    def test_codec_decodes_round_trip_and_rejects_bad_escapes(self):
+        records = [
+            catalog.ABIRecord(False, "UIView", "setValue:\t", "v12@0:4@8"),
+            catalog.ABIRecord(True, "UIView", "new", "@8@0:4"),
+        ]
+        self.assertEqual(catalog.decode(catalog.encode(records)), sorted(records))
+        with self.assertRaisesRegex(ValueError, "invalid escape"):
+            catalog.decode(catalog.HEADER + "\nI\tUIView\tbad\\x\t@8@0:4\n")
+
+    def test_generation_reuses_class_shards_across_requests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            sdk = root / "SDK"
+            header = sdk / "System/Library/Frameworks/UIKit.framework/Headers/UIKit.h"
+            header.parent.mkdir(parents=True)
+            header.write_text("// fixture\n")
+            cache = root / "cache"
+            environment = store.environment_from_components(
+                "armv7-apple-ios10.0", "clang fixture", [("sdk/UIKit.h", "1" * 64)])
+            environment_factory = lambda *_: environment
+            report = {"imports": [
+                {"symbol": "_OBJC_CLASS_$_UIView", "provider": "UIKit"},
+                {"symbol": "_OBJC_CLASS_$_UILabel", "provider": "UIKit"},
+            ]}
+            FakeOracle.encoded_batches = []
+            first = generator.generate(
+                report, sdk, {}, root / "first.mosaicabi", FakeOracle,
+                cache=cache, environment_factory=environment_factory)
+            second = generator.generate(
+                report, sdk, {}, root / "second.mosaicabi", FakeOracle,
+                cache=cache, environment_factory=environment_factory)
+            self.assertEqual(first["cache"]["hits"], 0)
+            self.assertEqual(second["cache"]["hits"], 2)
+            self.assertEqual(second["cache"]["misses"], 0)
+            self.assertEqual(FakeOracle.encoded_batches, [["UILabel", "UIView"]])
+            self.assertEqual((root / "first.mosaicabi").read_bytes(),
+                             (root / "second.mosaicabi").read_bytes())
 
     def test_arm32_guest_detection_is_header_only_and_exact(self):
         with tempfile.TemporaryDirectory() as directory:

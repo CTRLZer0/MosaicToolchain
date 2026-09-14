@@ -4,11 +4,10 @@
  */
 #include <mosaic/compatibility/GuestClosureInspector.h>
 
-#include <mosaic/loader/MachODependencyGraph.h>
-#include <mosaic/loader/MachO32Exports.h>
 #include <mosaic/loader/MachO32Imports.h>
-#include <mosaic/loader/MachO32Inspector.h>
+#include <mosaic/loader/MachODependencyGraph.h>
 #include <mosaic/loader/MachOFixupDiscovery.h>
+#include <mosaic/loader/MachOImageInspector.h>
 #include <mosaic/loader/MappedImage.h>
 #include <mosaic/platform/Path.h>
 #include <mosaic/process/ApplicationBundle.h>
@@ -79,24 +78,10 @@ core::Status inspectOne(const std::filesystem::path& path,
                         loader::ImageInfo* inspectedInfo = nullptr) {
     loader::MachOLoader loader;
     loader::ImageInfo info;
-    auto status = loader.inspectImage(path.string(), info);
+    auto status = loader::MachOImageInspector().inspectImage(path.string(), info);
     if (!status) {
-        // The primary loader intentionally targets modern 64-bit Mach-O. The
-        // Dependency Engine is architecture-neutral, so retry historical iOS
-        // images through the bounded ARM32 inspector instead of discarding the
-        // image from the closure.
-        status = loader::MachO32Inspector().inspectImage(path.string(), info);
-        if (!status) {
-            report.failures.push_back({path.string(), status.message});
-            return core::Status::ok();
-        }
-    }
-
-    if (loader::is32BitArchitecture(info.architecture)) {
-        status = loader::MachO32Exports::decode(path.string(), info);
-        if (!status) {
-            report.failures.push_back({path.string(), status.message});
-        }
+        report.failures.push_back({path.string(), status.message});
+        return core::Status::ok();
     }
 
     if (inspectedInfo != nullptr) *inspectedInfo = info;

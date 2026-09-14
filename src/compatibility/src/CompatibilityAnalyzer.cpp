@@ -11,10 +11,6 @@
 #include <mosaic/compatibility/CompatibilityAnalyzer.h>
 
 #include <algorithm>
-
-#include <mosaic/loader/MachO32Imports.h>
-#include <mosaic/loader/MachO32Inspector.h>
-#include <filesystem>
 #include <sstream>
 
 namespace mosaic::compatibility {
@@ -52,16 +48,9 @@ core::Status CompatibilityAnalyzer::analyze(const std::string& bundlePath,
     if (!status) return status;
 
     loader::ImageInfo image;
-    status = loader_.inspectImage(application.executablePath, image);
-    if (!status) {
-        status = loader::MachO32Inspector().inspectImage(application.executablePath, image);
-        if (!status) return status;
-        std::vector<loader::ImportedSymbol> imports;
-        status = loader::MachO32Imports::decode(application.executablePath, image, imports);
-        if (!status) return status;
-        image.importedSymbols.reserve(imports.size());
-        for (const auto& imported : imports) image.importedSymbols.push_back(imported.name);
-    }
+    status = imageInspector_.inspectImage(application.executablePath, image);
+    if (!status)
+        return status;
 
     CompatibilityReport report;
     report.identity = {application.bundleIdentifier, application.executableName,

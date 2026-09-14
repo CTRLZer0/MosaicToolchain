@@ -177,15 +177,15 @@ mosaic-compat pack apply-dir ./packs
 
 ## Native macOS application
 
-The XcodeGen project is in `macos/`.
+The XcodeGen project is in `studio/`.
 
 ```sh
-cd macos
+cd studio
 xcodegen generate
 open MosaicCompatibilityStudio.xcodeproj
 ```
 
-The application is SwiftUI/AppKit and shares `apple/MosaicShared` with the iOS target. Its Objective-C++ bridge calls the C++ project codec, pack encoder, compiled baseline registry and learning engine directly.
+The application is SwiftUI/AppKit and shares `studio/Shared` with the iOS target. Its Objective-C++ bridge calls the C++ project codec, pack encoder, compiled baseline registry and learning engine directly.
 
 The current UI provides:
 
@@ -202,7 +202,7 @@ The Intelligence window deliberately does not apply candidates automatically. It
 
 ## Shared Apple infrastructure
 
-`ios/project.yml` and `macos/project.yml` both compile `apple/MosaicShared`. Platform-specific navigation, file pickers, window management and runtime integration stay in their respective targets. Shared authoring and suggestion presentation models plus semantic UI components live in the shared directory.
+`studio/project.yml` compiles `studio/Shared`; Mosaic may consume the same models again after the external dependency migration is approved. Platform-specific navigation, file pickers, window management and runtime integration stay in their respective targets. Shared authoring and suggestion presentation models plus semantic UI components live in the shared directory.
 
 The deeper compatibility engine is C++, not Swift. This boundary prevents the desktop tool from becoming a parallel application architecture and makes a future on-device Compatibility Intelligence view primarily a presentation port.
 

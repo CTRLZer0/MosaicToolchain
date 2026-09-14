@@ -15,7 +15,7 @@ targets:
     platform: macOS
     sources:
       - path: CompatibilityStudio
-      - path: ../apple/MosaicShared
+      - path: Shared
       - path: ../src/compatibility/src/AtomicFile.cpp
       - path: ../src/compatibility/src/TextValidation.cpp
       - path: ../src/compatibility/src/SupportPack.cpp

@@ -21,7 +21,7 @@
 #include <mosaic/compatibility/ProcessSemantics.h>
 #include <mosaic/compatibility/SwiftRuntimeInspector.h>
 #include <mosaic/core/Status.h>
-#include <mosaic/loader/MachOLoader.h>
+#include <mosaic/loader/MachOImageInspector.h>
 #include <mosaic/process/ApplicationBundle.h>
 
 namespace mosaic::compatibility {
@@ -60,7 +60,7 @@ public:
 private:
     const CompatibilityDatabase* database_ = nullptr;
     process::ApplicationBundle bundleInspector_;
-    loader::MachOLoader loader_;
+    loader::MachOImageInspector imageInspector_;
     DependencyInspector dependencyInspector_;
     SwiftRuntimeInspector swiftRuntimeInspector_;
     ProcessSemanticsInspector processSemanticsInspector_;

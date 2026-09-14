@@ -5,6 +5,9 @@
 #include <mosaic/compatibility/GuestClosureInspector.h>
 
 #include <mosaic/loader/MachODependencyGraph.h>
+#include <mosaic/loader/MachO32Exports.h>
+#include <mosaic/loader/MachO32Imports.h>
+#include <mosaic/loader/MachO32Inspector.h>
 #include <mosaic/loader/MachOFixupDiscovery.h>
 #include <mosaic/loader/MappedImage.h>
 #include <mosaic/platform/Path.h>
@@ -78,8 +81,22 @@ core::Status inspectOne(const std::filesystem::path& path,
     loader::ImageInfo info;
     auto status = loader.inspectImage(path.string(), info);
     if (!status) {
-        report.failures.push_back({path.string(), status.message});
-        return core::Status::ok();
+        // The primary loader intentionally targets modern 64-bit Mach-O. The
+        // Dependency Engine is architecture-neutral, so retry historical iOS
+        // images through the bounded ARM32 inspector instead of discarding the
+        // image from the closure.
+        status = loader::MachO32Inspector().inspectImage(path.string(), info);
+        if (!status) {
+            report.failures.push_back({path.string(), status.message});
+            return core::Status::ok();
+        }
+    }
+
+    if (loader::is32BitArchitecture(info.architecture)) {
+        status = loader::MachO32Exports::decode(path.string(), info);
+        if (!status) {
+            report.failures.push_back({path.string(), status.message});
+        }
     }
 
     if (inspectedInfo != nullptr) *inspectedInfo = info;
@@ -93,7 +110,19 @@ core::Status inspectOne(const std::filesystem::path& path,
     image.runPaths = info.runPaths;
     image.exports = info.exports;
 
-    if (info.chainedFixups.has_value() || info.dyldInfo.has_value()) {
+    if (loader::is32BitArchitecture(info.architecture)) {
+        std::vector<loader::ImportedSymbol> imports;
+        status = loader::MachO32Imports::decode(path.string(), info, imports);
+        if (!status) {
+            report.failures.push_back({path.string(), status.message});
+            appendFallbackImports(info, image);
+        } else {
+            loader::ChainedFixupsInfo fixups;
+            fixups.imports = std::move(imports);
+            appendDetailedImports(info, fixups, image);
+            image.fixupDiscoveryComplete = true;
+        }
+    } else if (info.chainedFixups.has_value() || info.dyldInfo.has_value()) {
         loader::MappedImage mapped;
         status = loader.materializeImage(path.string(), 0, mapped);
         if (!status) {

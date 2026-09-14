@@ -46,9 +46,17 @@ ctest --test-dir .build/core --output-on-failure
 python3 -m pytest -q \
   scripts/test_audit_guest_compatibility.py \
   scripts/test_compatibility_workflow.py \
+  scripts/test_objc_abi_catalog.py \
+  scripts/test_objc_abi_oracle.py \
   scripts/test_build_initialization_corpus.py \
   tools/shimgen/test_shimgen.py
 ```
+
+For armv7/armv7s guests, `compatibility_workflow.py` also authors an
+`objc-abi.mosaicabi` artifact. The authoring step asks Clang to emit exact
+Objective-C method encodings for the active iPhoneOS SDK and never guesses
+pointer-sized Apple typedefs from the host ABI. It is an analysis-time step;
+the portable dependency parser itself does not invoke Xcode or subprocesses.
 
 ## Build Mosaic Compatibility Studio
 
@@ -67,7 +75,7 @@ Studio consumes the compatibility sources in this repository; it no longer needs
 
 ## Mosaic integration
 
-Mosaic is intentionally **not** switched to this repository yet. During migration the original sources remain in Mosaic, and Mosaic continues to build exactly as before. Once the standalone backend boundary is mature, Mosaic can consume this repository as a third-party dependency in a separate, explicitly approved integration step.
+Mosaic consumes this repository as the pinned `third_party/MosaicToolchain` dependency. Dependency/compatibility engine changes belong here; Mosaic keeps only runtime adapters and consumer integration. Update the pinned revision only after standalone Toolchain validation and Mosaic regression tests agree on behavior.
 
 ## License
 

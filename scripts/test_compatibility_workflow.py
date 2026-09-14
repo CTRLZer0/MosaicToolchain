@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import compatibility_workflow as workflow
 
@@ -15,6 +16,35 @@ def record(symbol="_Shared", provider="MC", status="required-missing"):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_arm32_workflow_authors_objective_c_abi_catalog(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            guest = root / "Guest.app"
+            guest.mkdir()
+            folder = root / "out"
+            folder.mkdir()
+            summary = {"recordCount": 7, "unresolvedClasses": [], "unresolvedMethods": []}
+            with mock.patch.object(workflow.objc_abi, "is_arm32_guest", return_value=True), \
+                 mock.patch.object(workflow.objc_abi, "generate", return_value=summary) as generate:
+                result = workflow.generate_objective_c_abi_artifact(
+                    guest, {"imports": []}, root / "SDK", {}, folder)
+            self.assertEqual(result, summary)
+            generate.assert_called_once()
+            self.assertEqual(json.loads((folder / "objc-abi.json").read_text()), summary)
+
+    def test_non_arm32_workflow_does_not_author_objective_c_abi_catalog(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root / "out"
+            folder.mkdir()
+            with mock.patch.object(workflow.objc_abi, "is_arm32_guest", return_value=False), \
+                 mock.patch.object(workflow.objc_abi, "generate") as generate:
+                result = workflow.generate_objective_c_abi_artifact(
+                    root / "Guest.app", {"imports": []}, root / "SDK", {}, folder)
+            self.assertIsNone(result)
+            generate.assert_not_called()
+            self.assertFalse((folder / "objc-abi.json").exists())
+
     def test_runtime_failure_reuses_static_queue_without_inventing_abi(self):
         scan = {"imports": [record("_Missing")]}
         failure = workflow.reconcile_runtime_symbols(scan, {"missingSymbols": ["_Missing"]})[0]

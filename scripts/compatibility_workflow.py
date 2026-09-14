@@ -21,6 +21,7 @@ import subprocess
 import sys
 
 import audit_guest_compatibility as audit
+import generate_objc_abi_catalog as objc_abi
 
 TOOLCHAIN_ROOT = pathlib.Path(__file__).resolve().parents[1]
 MOSAIC_ROOT = pathlib.Path(os.environ.get("MOSAIC_ROOT", TOOLCHAIN_ROOT)).resolve()
@@ -29,6 +30,18 @@ MOSAIC_ROOT = pathlib.Path(os.environ.get("MOSAIC_ROOT", TOOLCHAIN_ROOT)).resolv
 def write_json(path: pathlib.Path, value: object) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
+
+
+
+def generate_objective_c_abi_artifact(guest: pathlib.Path, scan: dict[str, object],
+                                      sdk: pathlib.Path,
+                                      registry: dict[str, dict[str, object]],
+                                      folder: pathlib.Path) -> dict[str, object] | None:
+    if not objc_abi.is_arm32_guest(guest):
+        return None
+    summary = objc_abi.generate(scan, sdk, registry, folder / "objc-abi.mosaicabi")
+    write_json(folder / "objc-abi.json", summary)
+    return summary
 
 def fingerprint(path: pathlib.Path) -> str:
     digest = hashlib.sha256()
@@ -398,6 +411,14 @@ def render_summary(report: dict) -> str:
             delta = app["delta"]
             lines.append(f"Strong gaps: {delta['before']} → {delta['after']}; "
                          f"comparable complete scans: {delta['comparable']}.")
+        objc_abi_summary = app.get("objectiveCABI")
+        if objc_abi_summary:
+            unresolved = len(objc_abi_summary.get("unresolvedClasses", [])) + \
+                len(objc_abi_summary.get("unresolvedMethods", []))
+            lines.append(
+                f"ARM32 Objective-C ABI: {objc_abi_summary.get('recordCount', 0)} exact Clang "
+                f"encodings across {objc_abi_summary.get('classCount', 0)} classes; "
+                f"unresolved: {unresolved}.")
         first = app["runtime"].get("firstDiagnostic")
         if first:
             lines.extend(["", f"First diagnostic (log line {first['line']}):", "",
@@ -455,7 +476,8 @@ def main() -> int:
         args.output.mkdir(parents=True, exist_ok=False)
         registry_path = args.output / "registry.json"
         registry_path.write_text(audit.run([str(args.compat_bin), "registry", "--json"]))
-        if not audit.load_registry(registry_path):
+        registry = audit.load_registry(registry_path)
+        if not registry:
             raise ValueError("Dependency Engine exported an empty registry")
         sdk = pathlib.Path(audit.run(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"]).strip())
         macos = pathlib.Path(audit.run(["xcrun", "--sdk", "macosx", "--show-sdk-path"]).strip())
@@ -483,6 +505,8 @@ def main() -> int:
             write_json(folder / "audit.json", scan)
             write_json(folder / "missing-images.json", scan["closureCoverage"]["missingImages"])
             write_json(folder / "runtime.json", runtime)
+            objc_abi_summary = generate_objective_c_abi_artifact(
+                app["guest"], scan, sdk, registry, folder)
             identity = {key: app.get(key) for key in ("bundleId", "version", "build")}
             for plist in (app["guest"] / "Contents/Info.plist", app["guest"] / "Info.plist"):
                 if plist.is_file():
@@ -495,6 +519,7 @@ def main() -> int:
             prediction = end_to_end_prediction(scan, runtime)
             entry = {"id": app["id"], "identity": identity, "audit": scan, "runtime": runtime,
                      "prediction": prediction, "signedRunners": [],
+                     "objectiveCABI": objc_abi_summary,
                      "deviceValidation": "not-performed-by-this-command"}
             if app.get("dependencyMap"):
                 entry["dependencyMapSHA256"] = fingerprint(app["dependencyMap"])

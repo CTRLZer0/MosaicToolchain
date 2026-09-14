@@ -7,6 +7,11 @@ add_library(mosaic_dependency_engine
     src/core/src/Status.cpp
     src/dependency/src/Engine.cpp
     src/dependency/src/HeaderProbeBackend.cpp
+    src/dependency/src/MachOBackend.cpp
+    src/dependency/src/macho/DyldBindDecoder.cpp
+    src/dependency/src/macho/ExportTrie.cpp
+    src/dependency/src/macho/MachOFile.cpp
+    src/dependency/src/macho/MachOParser.cpp
 )
 add_library(Mosaic::DependencyEngine ALIAS mosaic_dependency_engine)
 target_compile_features(mosaic_dependency_engine PUBLIC cxx_std_20)
@@ -25,4 +30,8 @@ if(MOSAIC_TOOLCHAIN_BUILD_TESTS)
     add_executable(mosaic_dependency_engine_test tests/dependency/engine_test.cpp)
     target_link_libraries(mosaic_dependency_engine_test PRIVATE Mosaic::DependencyEngine)
     add_test(NAME dependency.engine COMMAND mosaic_dependency_engine_test)
+
+    add_executable(mosaic_dependency_macho_test tests/dependency/macho_backend_test.cpp)
+    target_link_libraries(mosaic_dependency_macho_test PRIVATE Mosaic::DependencyEngine)
+    add_test(NAME dependency.macho COMMAND mosaic_dependency_macho_test)
 endif()

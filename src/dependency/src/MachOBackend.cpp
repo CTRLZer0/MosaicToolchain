@@ -1,0 +1,269 @@
+#include <mosaic/dependency/Builtins.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <filesystem>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "macho/MachOParser.h"
+
+namespace mosaic::dependency {
+namespace {
+
+bool hasPrefix(std::string_view value, std::string_view prefix) {
+  return value.size() >= prefix.size() &&
+         value.compare(0U, prefix.size(), prefix) == 0;
+}
+
+bool isSystemInstallName(std::string_view value) {
+  return hasPrefix(value, "/System/Library/") || hasPrefix(value, "/usr/lib/");
+}
+
+std::string tailAfterPrefix(std::string_view value, std::string_view prefix) {
+  if (!hasPrefix(value, prefix))
+    return {};
+  std::size_t cursor = prefix.size();
+  while (cursor < value.size() && value[cursor] == '/')
+    ++cursor;
+  return std::string(value.substr(cursor));
+}
+
+std::optional<std::filesystem::path>
+canonicalFile(const std::filesystem::path &value) {
+  std::error_code error;
+  if (!std::filesystem::is_regular_file(value, error) || error)
+    return std::nullopt;
+  auto canonical = std::filesystem::weakly_canonical(value, error);
+  if (error)
+    canonical = value.lexically_normal();
+  return canonical;
+}
+
+struct DependencyResolution {
+  bool external = false;
+  std::optional<std::filesystem::path> path;
+};
+
+std::optional<std::filesystem::path>
+resolveRunPath(std::string_view value, const macho::ParsedImage &importer,
+               const std::filesystem::path &executableDirectory) {
+  const auto loaderDirectory = importer.path.parent_path();
+  if (hasPrefix(value, "@loader_path")) {
+    return loaderDirectory / tailAfterPrefix(value, "@loader_path");
+  }
+  if (hasPrefix(value, "@executable_path")) {
+    return executableDirectory / tailAfterPrefix(value, "@executable_path");
+  }
+  if (!value.empty() && value.front() == '/')
+    return std::filesystem::path(value);
+  if (!value.empty() && value.front() != '@')
+    return loaderDirectory / std::string(value);
+  return std::nullopt;
+}
+
+DependencyResolution
+resolveDependency(const macho::ParsedImage &importer,
+                  std::string_view dependency,
+                  const std::filesystem::path &executableDirectory) {
+  if (isSystemInstallName(dependency))
+    return {true, std::nullopt};
+
+  std::vector<std::filesystem::path> candidates;
+  const auto loaderDirectory = importer.path.parent_path();
+  if (hasPrefix(dependency, "@loader_path")) {
+    candidates.push_back(loaderDirectory /
+                         tailAfterPrefix(dependency, "@loader_path"));
+  } else if (hasPrefix(dependency, "@executable_path")) {
+    candidates.push_back(executableDirectory /
+                         tailAfterPrefix(dependency, "@executable_path"));
+  } else if (hasPrefix(dependency, "@rpath")) {
+    const std::string suffix = tailAfterPrefix(dependency, "@rpath");
+    bool hasSystemCandidate = false;
+    for (const auto &runPath : importer.runPaths) {
+      const auto base = resolveRunPath(runPath, importer, executableDirectory);
+      if (!base.has_value())
+        continue;
+      const auto candidate = *base / suffix;
+      hasSystemCandidate =
+          hasSystemCandidate || isSystemInstallName(candidate.string());
+      candidates.push_back(candidate);
+    }
+    for (const auto &candidate : candidates) {
+      const auto resolved = canonicalFile(candidate);
+      if (resolved.has_value())
+        return {false, resolved};
+    }
+    if (hasSystemCandidate)
+      return {true, std::nullopt};
+    return {false, std::nullopt};
+  } else if (!dependency.empty() && dependency.front() == '/') {
+    candidates.emplace_back(dependency);
+  } else if (!dependency.empty() && dependency.front() != '@') {
+    candidates.push_back(loaderDirectory / std::string(dependency));
+  }
+
+  for (const auto &candidate : candidates) {
+    const auto resolved = canonicalFile(candidate);
+    if (resolved.has_value())
+      return {false, resolved};
+  }
+  return {false, std::nullopt};
+}
+
+Image normalize(const macho::ParsedImage &parsed) {
+  Image image;
+  image.path = parsed.path;
+  image.identity = parsed.identity;
+  image.target = parsed.target;
+  image.imports = parsed.imports;
+  image.exports = parsed.exports;
+  image.dependencies.reserve(parsed.dependencies.size());
+  for (const auto &dependency : parsed.dependencies) {
+    image.dependencies.push_back({dependency.name, dependency.weak});
+  }
+  return image;
+}
+
+bool looksLikeMachO(std::span<const std::byte> prefix) {
+  if (prefix.size() < 4U)
+    return false;
+  const auto byte = [&](std::size_t index) {
+    return std::to_integer<unsigned char>(prefix[index]);
+  };
+  const std::array<std::array<unsigned char, 4>, 8> magics{{
+      {{0xceU, 0xfaU, 0xedU, 0xfeU}},
+      {{0xcfU, 0xfaU, 0xedU, 0xfeU}},
+      {{0xfeU, 0xedU, 0xfaU, 0xceU}},
+      {{0xfeU, 0xedU, 0xfaU, 0xcfU}},
+      {{0xcaU, 0xfeU, 0xbaU, 0xbeU}},
+      {{0xcaU, 0xfeU, 0xbaU, 0xbfU}},
+      {{0xbeU, 0xbaU, 0xfeU, 0xcaU}},
+      {{0xbfU, 0xbaU, 0xfeU, 0xcaU}},
+  }};
+  return std::any_of(magics.begin(), magics.end(), [&](const auto &magic) {
+    return byte(0U) == magic[0] && byte(1U) == magic[1] &&
+           byte(2U) == magic[2] && byte(3U) == magic[3];
+  });
+}
+
+class MachOBackend final : public Backend {
+public:
+  std::string_view id() const noexcept override { return "macho"; }
+
+  BackendCapabilities capabilities() const override {
+    return {{BinaryFormat::MachO},
+            {Platform::MacOS, Platform::IOS},
+            {Architecture::Armv7, Architecture::Armv7s, Architecture::Arm64,
+             Architecture::Arm64e, Architecture::X86, Architecture::X86_64},
+            true,
+            true,
+            true};
+  }
+
+  int probe(const InspectionRequest &,
+            std::span<const std::byte> prefix) const noexcept override {
+    return looksLikeMachO(prefix) ? 100 : 0;
+  }
+
+  core::Status inspect(const InspectionRequest &request,
+                       InspectionReport &report) const override {
+    if (request.maximumImages == 0U) {
+      return core::Status::error(
+          core::StatusCode::InvalidArgument,
+          "Mach-O inspection maximumImages must be greater than zero");
+    }
+    const auto root = canonicalFile(request.root);
+    if (!root.has_value()) {
+      return core::Status::error(
+          core::StatusCode::NotFound,
+          "Mach-O inspection root is not a regular file");
+    }
+
+    macho::ParsedImage rootImage;
+    auto status = macho::parse(*root, {}, rootImage);
+    if (!status)
+      return status;
+    const Architecture rootArchitecture = rootImage.target.architecture;
+    const Platform rootPlatform = rootImage.target.platform;
+    const auto executableDirectory = root->parent_path();
+
+    InspectionReport inspected;
+    inspected.backend = std::string(id());
+    inspected.root = *root;
+    std::vector<macho::ParsedImage> parsedImages;
+    parsedImages.push_back(std::move(rootImage));
+    inspected.images.push_back(normalize(parsedImages.front()));
+    if (!parsedImages.front().importsComplete) {
+      inspected.failures.push_back(
+          {parsedImages.front().path, parsedImages.front().importDiagnostic});
+    }
+
+    std::map<std::filesystem::path, std::size_t> indexes;
+    indexes.emplace(*root, 0U);
+    for (std::size_t next = 0U;
+         request.expandClosure && next < parsedImages.size(); ++next) {
+      const auto dependencies = parsedImages[next].dependencies;
+      for (const auto &dependency : dependencies) {
+        const auto resolution = resolveDependency(
+            parsedImages[next], dependency.name, executableDirectory);
+        if (resolution.external)
+          continue;
+        if (!resolution.path.has_value()) {
+          if (!dependency.weak) {
+            inspected.failures.push_back(
+                {parsedImages[next].path,
+                 "required Mach-O dependency could not be resolved: " +
+                     dependency.name});
+          }
+          continue;
+        }
+        if (indexes.contains(*resolution.path))
+          continue;
+        if (parsedImages.size() >= request.maximumImages) {
+          return core::Status::error(
+              core::StatusCode::ResourceExhausted,
+              "Mach-O dependency closure exceeds maximumImages");
+        }
+
+        macho::ParsedImage child;
+        status = macho::parse(*resolution.path, {rootArchitecture}, child);
+        if (!status) {
+          inspected.failures.push_back({*resolution.path, status.message});
+          continue;
+        }
+        if (rootPlatform != Platform::Unknown &&
+            child.target.platform != Platform::Unknown &&
+            child.target.platform != rootPlatform) {
+          inspected.failures.push_back(
+              {*resolution.path, "Mach-O dependency platform is incompatible "
+                                 "with the root image"});
+          continue;
+        }
+        const std::size_t index = parsedImages.size();
+        indexes.emplace(*resolution.path, index);
+        parsedImages.push_back(std::move(child));
+        inspected.images.push_back(normalize(parsedImages.back()));
+        if (!parsedImages.back().importsComplete) {
+          inspected.failures.push_back(
+              {parsedImages.back().path, parsedImages.back().importDiagnostic});
+        }
+      }
+    }
+
+    report = std::move(inspected);
+    return core::Status::ok();
+  }
+};
+
+} // namespace
+
+std::unique_ptr<Backend> makeMachOBackend() {
+  return std::make_unique<MachOBackend>();
+}
+
+} // namespace mosaic::dependency

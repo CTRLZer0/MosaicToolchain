@@ -27,7 +27,9 @@ Format-specific details should stay behind the backend unless a portable semanti
 
 ### Mach-O
 
-Migrate `GuestClosureInspector` from direct `mosaic::loader` ownership into a backend. Reuse the existing dependency graph, chained-fixup/import and export-trie knowledge while replacing loader-owned public types with the normalized model. This backend must cover armv7/armv7s as first-class architectures rather than as special cases.
+`macho` is the authoritative in-process backend for Mach-O. It performs bounded thin/FAT inspection, selects dependency slices in the root architecture family, resolves local `@loader_path`/`@executable_path`/`@rpath` closure edges, decodes classic dyld imports and export tries, and supplements symbols from `LC_SYMTAB`. armv7/armv7s are first-class architectures alongside modern 64-bit slices.
+
+System install names remain external closure edges rather than being resolved against the host filesystem. Images that use import formats not yet decoded by the backend, such as chained fixups, are still inspected but carry an explicit failure record instead of being reported as fully covered.
 
 ### ELF
 

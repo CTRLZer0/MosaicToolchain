@@ -1,0 +1,358 @@
+#include <mosaic/dependency/Engine.h>
+
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace md = mosaic::dependency;
+
+namespace {
+
+void appendLE32(std::vector<std::uint8_t> &bytes, std::uint32_t value) {
+  for (unsigned shift = 0; shift < 32U; shift += 8U)
+    bytes.push_back(static_cast<std::uint8_t>(value >> shift));
+}
+
+void appendLE64(std::vector<std::uint8_t> &bytes, std::uint64_t value) {
+  for (unsigned shift = 0; shift < 64U; shift += 8U)
+    bytes.push_back(static_cast<std::uint8_t>(value >> shift));
+}
+
+void appendBE32(std::vector<std::uint8_t> &bytes, std::uint32_t value) {
+  for (int shift = 24; shift >= 0; shift -= 8)
+    bytes.push_back(static_cast<std::uint8_t>(value >> shift));
+}
+
+void writeLE32(std::vector<std::uint8_t> &bytes, std::size_t offset,
+               std::uint32_t value) {
+  for (unsigned index = 0; index < 4U; ++index)
+    bytes[offset + index] = static_cast<std::uint8_t>(value >> (index * 8U));
+}
+
+std::uint32_t align4(std::uint32_t value) { return (value + 3U) & ~3U; }
+
+std::vector<std::uint8_t> dylibCommand(std::uint32_t command,
+                                       const std::string &name) {
+  const std::uint32_t size =
+      align4(24U + static_cast<std::uint32_t>(name.size()) + 1U);
+  std::vector<std::uint8_t> bytes;
+  appendLE32(bytes, command);
+  appendLE32(bytes, size);
+  appendLE32(bytes, 24U);
+  appendLE32(bytes, 0U);
+  appendLE32(bytes, 0U);
+  appendLE32(bytes, 0U);
+  bytes.insert(bytes.end(), name.begin(), name.end());
+  bytes.push_back(0U);
+  bytes.resize(size, 0U);
+  return bytes;
+}
+
+std::vector<std::uint8_t> rpathCommand(const std::string &path) {
+  const std::uint32_t size =
+      align4(12U + static_cast<std::uint32_t>(path.size()) + 1U);
+  std::vector<std::uint8_t> bytes;
+  appendLE32(bytes, 0x8000001cU);
+  appendLE32(bytes, size);
+  appendLE32(bytes, 12U);
+  bytes.insert(bytes.end(), path.begin(), path.end());
+  bytes.push_back(0U);
+  bytes.resize(size, 0U);
+  return bytes;
+}
+
+void appendSegment32(std::vector<std::uint8_t> &commands) {
+  appendLE32(commands, 0x1U);
+  appendLE32(commands, 56U);
+  commands.resize(commands.size() + 16U, 0U);
+  appendLE32(commands, 0x1000U);
+  appendLE32(commands, 0x4000U);
+  appendLE32(commands, 0U);
+  appendLE32(commands, 0U); // patched file size
+  appendLE32(commands, 7U);
+  appendLE32(commands, 5U);
+  appendLE32(commands, 0U);
+  appendLE32(commands, 0U);
+}
+
+void appendSegment64(std::vector<std::uint8_t> &commands) {
+  appendLE32(commands, 0x19U);
+  appendLE32(commands, 72U);
+  commands.resize(commands.size() + 16U, 0U);
+  appendLE64(commands, 0x100000000ULL);
+  appendLE64(commands, 0x4000U);
+  appendLE64(commands, 0U);
+  appendLE64(commands, 0U); // patched file size
+  appendLE32(commands, 7U);
+  appendLE32(commands, 5U);
+  appendLE32(commands, 0U);
+  appendLE32(commands, 0U);
+}
+
+void appendIOSVersion(std::vector<std::uint8_t> &commands) {
+  appendLE32(commands, 0x25U);
+  appendLE32(commands, 16U);
+  appendLE32(commands, 0x000a0000U);
+  appendLE32(commands, 0x000a0304U);
+}
+
+std::vector<std::uint8_t> simpleThin(std::uint32_t cpu, std::uint32_t subtype,
+                                     bool is64) {
+  std::vector<std::uint8_t> commands;
+  if (is64)
+    appendSegment64(commands);
+  else
+    appendSegment32(commands);
+  appendIOSVersion(commands);
+
+  std::vector<std::uint8_t> image;
+  appendLE32(image, is64 ? 0xfeedfacfU : 0xfeedfaceU);
+  appendLE32(image, cpu);
+  appendLE32(image, subtype);
+  appendLE32(image, 6U);
+  appendLE32(image, 2U);
+  appendLE32(image, static_cast<std::uint32_t>(commands.size()));
+  appendLE32(image, 0U);
+  if (is64)
+    appendLE32(image, 0U);
+  image.insert(image.end(), commands.begin(), commands.end());
+  const std::size_t headerSize = is64 ? 32U : 28U;
+  if (is64) {
+    const std::uint64_t size = image.size();
+    for (unsigned index = 0; index < 8U; ++index)
+      image[headerSize + 48U + index] =
+          static_cast<std::uint8_t>(size >> (index * 8U));
+  } else {
+    writeLE32(image, headerSize + 36U,
+              static_cast<std::uint32_t>(image.size()));
+  }
+  return image;
+}
+
+std::vector<std::uint8_t> exportTrie() {
+  const std::string edge = "_rootExport";
+  const std::uint8_t childOffset =
+      static_cast<std::uint8_t>(2U + edge.size() + 2U);
+  std::vector<std::uint8_t> trie{0U, 1U};
+  trie.insert(trie.end(), edge.begin(), edge.end());
+  trie.push_back(0U);
+  trie.push_back(childOffset);
+  trie.insert(trie.end(), {2U, 0U, 0U, 0U});
+  return trie;
+}
+
+std::vector<std::uint8_t> armv7Root() {
+  std::vector<std::uint8_t> commands;
+  appendSegment32(commands);
+  appendIOSVersion(commands);
+  for (const auto &command :
+       {dylibCommand(0xcU, "/System/Library/Frameworks/UIKit.framework/UIKit"),
+        dylibCommand(0xcU, "@rpath/libChild.dylib"),
+        rpathCommand("@loader_path/Frameworks")}) {
+    commands.insert(commands.end(), command.begin(), command.end());
+  }
+  const std::size_t dyldOffset = commands.size();
+  appendLE32(commands, 0x80000022U);
+  appendLE32(commands, 48U);
+  for (int index = 0; index < 10; ++index)
+    appendLE32(commands, 0U);
+
+  std::vector<std::uint8_t> bind{0x11U, 0x40U};
+  const std::string symbol = "_UIApplicationMain";
+  bind.insert(bind.end(), symbol.begin(), symbol.end());
+  bind.insert(bind.end(), {0U, 0x51U, 0x70U, 0U, 0x90U, 0U});
+  const auto trie = exportTrie();
+
+  std::vector<std::uint8_t> image;
+  appendLE32(image, 0xfeedfaceU);
+  appendLE32(image, 12U);
+  appendLE32(image, 9U);
+  appendLE32(image, 2U);
+  appendLE32(image, 6U);
+  appendLE32(image, static_cast<std::uint32_t>(commands.size()));
+  appendLE32(image, 0U);
+  image.insert(image.end(), commands.begin(), commands.end());
+  const std::uint32_t bindOffset = static_cast<std::uint32_t>(image.size());
+  image.insert(image.end(), bind.begin(), bind.end());
+  const std::uint32_t exportOffset = static_cast<std::uint32_t>(image.size());
+  image.insert(image.end(), trie.begin(), trie.end());
+
+  writeLE32(image, 28U + 36U, static_cast<std::uint32_t>(image.size()));
+  writeLE32(image, 28U + dyldOffset + 16U, bindOffset);
+  writeLE32(image, 28U + dyldOffset + 20U,
+            static_cast<std::uint32_t>(bind.size()));
+  writeLE32(image, 28U + dyldOffset + 40U, exportOffset);
+  writeLE32(image, 28U + dyldOffset + 44U,
+            static_cast<std::uint32_t>(trie.size()));
+  return image;
+}
+
+std::vector<std::uint8_t> armv7ChainedFixups() {
+  std::vector<std::uint8_t> commands;
+  appendSegment32(commands);
+  appendIOSVersion(commands);
+  const std::size_t chainedCommand = commands.size();
+  appendLE32(commands, 0x80000034U);
+  appendLE32(commands, 16U);
+  appendLE32(commands, 0U); // patched data offset
+  appendLE32(commands, 1U);
+
+  std::vector<std::uint8_t> image;
+  appendLE32(image, 0xfeedfaceU);
+  appendLE32(image, 12U);
+  appendLE32(image, 9U);
+  appendLE32(image, 2U);
+  appendLE32(image, 3U);
+  appendLE32(image, static_cast<std::uint32_t>(commands.size()));
+  appendLE32(image, 0U);
+  image.insert(image.end(), commands.begin(), commands.end());
+  const std::uint32_t dataOffset = static_cast<std::uint32_t>(image.size());
+  image.push_back(0U);
+  writeLE32(image, 28U + 36U, static_cast<std::uint32_t>(image.size()));
+  writeLE32(image, 28U + chainedCommand + 8U, dataOffset);
+  return image;
+}
+
+std::vector<std::uint8_t> fatChild() {
+  const auto arm64 = simpleThin(0x0100000cU, 0U, true);
+  const auto armv7 = simpleThin(12U, 9U, false);
+  const std::uint32_t arm64Offset = 0x100U;
+  const std::uint32_t armv7Offset =
+      align4(arm64Offset + static_cast<std::uint32_t>(arm64.size()));
+  std::vector<std::uint8_t> fat;
+  appendBE32(fat, 0xcafebabeU);
+  appendBE32(fat, 2U);
+  appendBE32(fat, 0x0100000cU);
+  appendBE32(fat, 0U);
+  appendBE32(fat, arm64Offset);
+  appendBE32(fat, static_cast<std::uint32_t>(arm64.size()));
+  appendBE32(fat, 2U);
+  appendBE32(fat, 12U);
+  appendBE32(fat, 9U);
+  appendBE32(fat, armv7Offset);
+  appendBE32(fat, static_cast<std::uint32_t>(armv7.size()));
+  appendBE32(fat, 2U);
+  fat.resize(arm64Offset, 0U);
+  fat.insert(fat.end(), arm64.begin(), arm64.end());
+  fat.resize(armv7Offset, 0U);
+  fat.insert(fat.end(), armv7.begin(), armv7.end());
+  return fat;
+}
+
+std::filesystem::path writeFile(const std::filesystem::path &path,
+                                const std::vector<std::uint8_t> &bytes) {
+  std::filesystem::create_directories(path.parent_path());
+  std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+  stream.write(reinterpret_cast<const char *>(bytes.data()),
+               static_cast<std::streamsize>(bytes.size()));
+  assert(stream);
+  return path;
+}
+
+struct TemporaryTree {
+  std::filesystem::path root;
+  ~TemporaryTree() {
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+  }
+};
+
+bool hasImport(const md::Image &image, std::string_view name,
+               std::string_view provider) {
+  return std::any_of(image.imports.begin(), image.imports.end(),
+                     [&](const auto &value) {
+                       return value.name == name && value.provider == provider;
+                     });
+}
+
+bool hasExport(const md::Image &image, std::string_view name) {
+  return std::any_of(image.exports.begin(), image.exports.end(),
+                     [&](const auto &value) { return value.name == name; });
+}
+
+} // namespace
+
+int main() {
+  const auto nonce = std::to_string(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  TemporaryTree tree{std::filesystem::temp_directory_path() /
+                     ("mosaic-toolchain-macho-" + nonce)};
+  const auto root = writeFile(tree.root / "App", armv7Root());
+  writeFile(tree.root / "Frameworks/libChild.dylib", fatChild());
+
+  auto engine = md::makeDefaultEngine();
+  md::InspectionReport report;
+  auto status = engine.inspect({root}, report);
+  assert(status);
+  assert(report.backend == "macho");
+  assert(report.failures.empty());
+  assert(report.images.size() == 2U);
+  assert(report.images[0].target.format == md::BinaryFormat::MachO);
+  assert(report.images[0].target.platform == md::Platform::IOS);
+  assert(report.images[0].target.architecture == md::Architecture::Armv7);
+  assert(report.images[0].dependencies.size() == 2U);
+  assert(hasImport(report.images[0], "_UIApplicationMain",
+                   "/System/Library/Frameworks/UIKit.framework/UIKit"));
+  assert(hasExport(report.images[0], "_rootExport"));
+  assert(report.images[1].target.architecture == md::Architecture::Armv7);
+
+  md::InspectionReport fatRoot;
+  status = engine.inspect({tree.root / "Frameworks/libChild.dylib"}, fatRoot);
+  assert(status && fatRoot.images.size() == 1U);
+  assert(fatRoot.images[0].target.architecture == md::Architecture::Arm64);
+
+  const auto chained = writeFile(tree.root / "Chained", armv7ChainedFixups());
+  md::InspectionReport chainedReport;
+  status = engine.inspect({chained}, chainedReport);
+  assert(status);
+  assert(chainedReport.images.size() == 1U);
+  assert(chainedReport.failures.size() == 1U);
+  assert(chainedReport.failures[0].message.find("chained-fixup") !=
+         std::string::npos);
+
+  md::InspectionReport rootOnly;
+  status = engine.inspect({root, false}, rootOnly);
+  assert(status && rootOnly.images.size() == 1U);
+
+  auto malformedSections = simpleThin(12U, 9U, false);
+  writeLE32(malformedSections, 28U + 48U, 1U);
+  const auto malformedSectionsPath =
+      writeFile(tree.root / "MalformedSections", malformedSections);
+  md::InspectionReport malformedReport;
+  status = engine.inspect({malformedSectionsPath}, malformedReport);
+  assert(!status && status.code == mosaic::core::StatusCode::InvalidFormat);
+
+  const auto completeRoot = armv7Root();
+  for (std::size_t divisor = 2U; divisor <= 10U; ++divisor) {
+    const std::size_t cut = completeRoot.size() * divisor / 11U;
+    std::vector<std::uint8_t> truncated(completeRoot.begin(),
+                                        completeRoot.begin() + cut);
+    const auto truncatedPath = writeFile(
+        tree.root / ("Truncated-" + std::to_string(divisor)), truncated);
+    md::InspectionReport truncatedReport;
+    status = engine.inspect({truncatedPath}, truncatedReport);
+    assert(!status);
+  }
+
+  const auto armv6 = writeFile(tree.root / "Armv6", simpleThin(12U, 6U, false));
+  md::InspectionReport unsupported;
+  unsupported.backend = "preserved";
+  status = engine.inspect({armv6}, unsupported);
+  assert(!status && status.code == mosaic::core::StatusCode::Unsupported);
+  assert(unsupported.backend == "preserved");
+
+  const auto *backend = engine.backend("macho");
+  assert(backend != nullptr);
+  const auto capabilities = backend->capabilities();
+  assert(capabilities.dependencyClosure && capabilities.imports &&
+         capabilities.exports);
+  assert(std::find(capabilities.architectures.begin(),
+                   capabilities.architectures.end(), md::Architecture::Armv7) !=
+         capabilities.architectures.end());
+  return 0;
+}

@@ -34,6 +34,19 @@
       "type": "int (int, int)",
       "variadic": false
     },
+    "__dynamic_cast": {
+      "parameterABI": [
+        "pointer",
+        "pointer",
+        "pointer",
+        "integer"
+      ],
+      "provenance": "itanium-cxx-abi-armv7",
+      "recipe": "cxx-dynamic-cast",
+      "returnABI": "pointer",
+      "type": "void *(const void *, const void *, const void *, long)",
+      "variadic": false
+    },
     "__error": {
       "parameterABI": [],
       "provenance": "darwin-libsystem-armv7",
@@ -68,6 +81,28 @@
       "type": "void *(void *, int, unsigned long, unsigned long)",
       "variadic": false
     },
+    "__moddi3": {
+      "parameterABI": [
+        "integer",
+        "integer"
+      ],
+      "provenance": "compiler-rt-armv7-abi",
+      "recipe": "compiler-mod-i64",
+      "returnABI": "integer",
+      "type": "long long (long long, long long)",
+      "variadic": false
+    },
+    "__modsi3": {
+      "parameterABI": [
+        "integer",
+        "integer"
+      ],
+      "provenance": "compiler-rt-armv7-abi",
+      "recipe": "compiler-mod-i32",
+      "returnABI": "integer",
+      "type": "int (int, int)",
+      "variadic": false
+    },
     "__udivdi3": {
       "parameterABI": [
         "integer",
@@ -88,6 +123,17 @@
       "recipe": "compiler-udiv-u32",
       "returnABI": "integer",
       "type": "unsigned int (unsigned int, unsigned int)",
+      "variadic": false
+    },
+    "__umoddi3": {
+      "parameterABI": [
+        "integer",
+        "integer"
+      ],
+      "provenance": "compiler-rt-armv7-abi",
+      "recipe": "compiler-umod-u64",
+      "returnABI": "integer",
+      "type": "unsigned long long (unsigned long long, unsigned long long)",
       "variadic": false
     },
     "__umodsi3": {

@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "defaults": {
+    "domain": "unknown",
+    "portability": "target",
+    "state": "external",
+    "abiSensitivity": "opaque",
+    "deterministic": false
+  },
+  "prefixRules": {
+    "guest-memory-": {"domain":"memory","portability":"global","state":"guest-memory","abiSensitivity":"scalar","deterministic":true},
+    "guest-string-": {"domain":"string","portability":"global","state":"guest-memory","abiSensitivity":"scalar","deterministic":true},
+    "guest-heap-": {"domain":"heap","portability":"global","state":"guest-memory","abiSensitivity":"scalar","deterministic":true},
+    "compiler-": {"domain":"compiler-runtime","portability":"global","state":"stateless","abiSensitivity":"scalar","deterministic":true},
+    "math-": {"domain":"math","portability":"global","state":"stateless","abiSensitivity":"scalar","deterministic":true},
+    "ctype-": {"domain":"text","portability":"posix","state":"external","abiSensitivity":"scalar","deterministic":true},
+    "stdlib-": {"domain":"stdlib","portability":"posix","state":"guest-memory","abiSensitivity":"scalar","deterministic":true},
+    "printf-": {"domain":"formatting","portability":"posix","state":"guest-memory","abiSensitivity":"varargs","deterministic":true},
+    "scanf-": {"domain":"formatting","portability":"posix","state":"guest-memory","abiSensitivity":"varargs","deterministic":true},
+    "stdio-": {"domain":"stdio","portability":"posix","state":"resource","abiSensitivity":"opaque","deterministic":false},
+    "fd-": {"domain":"filesystem","portability":"posix","state":"resource","abiSensitivity":"opaque","deterministic":false},
+    "vfs-": {"domain":"filesystem","portability":"global","state":"process","abiSensitivity":"opaque","deterministic":false},
+    "pthread-": {"domain":"threading","portability":"posix","state":"process","abiSensitivity":"opaque","deterministic":false},
+    "socket-": {"domain":"network","portability":"posix","state":"resource","abiSensitivity":"opaque","deterministic":false},
+    "netdb-": {"domain":"network","portability":"posix","state":"external","abiSensitivity":"opaque","deterministic":false},
+    "inet-": {"domain":"network","portability":"posix","state":"stateless","abiSensitivity":"aggregate","deterministic":true},
+    "sqlite-": {"domain":"database","portability":"library","state":"resource","abiSensitivity":"opaque","deterministic":false},
+    "dispatch-": {"domain":"concurrency","portability":"apple","state":"process","abiSensitivity":"callback","deterministic":false},
+    "cgrect-": {"domain":"geometry","portability":"apple","state":"stateless","abiSensitivity":"aggregate","deterministic":true},
+    "cf-": {"domain":"corefoundation","portability":"apple","state":"resource","abiSensitivity":"opaque","deterministic":false},
+    "cxx-": {"domain":"cxx-abi","portability":"itanium-cxx","state":"process","abiSensitivity":"opaque","deterministic":false},
+    "block-": {"domain":"blocks-abi","portability":"clang-blocks","state":"process","abiSensitivity":"opaque","deterministic":false},
+    "errno-": {"domain":"errno","portability":"posix","state":"process","abiSensitivity":"opaque","deterministic":false},
+    "random-": {"domain":"random","portability":"posix","state":"external","abiSensitivity":"scalar","deterministic":false},
+    "time-": {"domain":"time","portability":"posix","state":"external","abiSensitivity":"scalar","deterministic":false},
+    "sleep-": {"domain":"time","portability":"posix","state":"process","abiSensitivity":"scalar","deterministic":false}
+  },
+  "exactRules": {
+    "guest-string-tokenize": {"state":"process"},
+    "c-atexit-register": {"domain":"process-lifecycle","portability":"global","state":"process","abiSensitivity":"callback","deterministic":false},
+    "cxx-atexit-register": {"state":"process","abiSensitivity":"callback"},
+    "cxx-dynamic-cast": {"state":"guest-memory","deterministic":true},
+    "pthread-create": {"abiSensitivity":"callback"},
+    "printf-stream": {"state":"resource"},
+    "printf-va-stream": {"state":"resource"},
+    "printf-syslog": {"state":"external"},
+    "sqlite-exec": {"abiSensitivity":"callback"}
+  }
+}

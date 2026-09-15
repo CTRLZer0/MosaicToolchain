@@ -7,6 +7,7 @@
 #include <limits>
 #include <set>
 #include <string>
+#include <unordered_set>
 
 namespace mosaic::dependency::macho {
 namespace {
@@ -47,12 +48,6 @@ core::Status readULEB128(std::span<const std::byte> bytes, std::size_t &cursor,
   return invalid("Mach-O export trie ULEB128 exceeds maximum length");
 }
 
-bool containsExport(const std::vector<SymbolExport> &exports,
-                    std::string_view name) {
-  return std::any_of(exports.begin(), exports.end(),
-                     [name](const auto &item) { return item.name == name; });
-}
-
 } // namespace
 
 core::Status decodeExportTrie(std::span<const std::byte> trie,
@@ -63,6 +58,10 @@ core::Status decodeExportTrie(std::span<const std::byte> trie,
   }
 
   std::vector<SymbolExport> decoded;
+  std::unordered_set<std::string> seenExports;
+  const auto expectedExports = std::min<std::size_t>(trie.size() / 16U, kMaximumExports);
+  decoded.reserve(expectedExports);
+  seenExports.reserve(expectedExports);
   std::set<std::size_t> activeNodes;
   std::function<core::Status(std::size_t, const std::string &, std::size_t)>
       visit;
@@ -132,7 +131,7 @@ core::Status decodeExportTrie(std::span<const std::byte> trie,
           }
         }
       }
-      if (!prefix.empty() && !containsExport(decoded, prefix)) {
+      if (!prefix.empty() && seenExports.insert(prefix).second) {
         if (decoded.size() >= kMaximumExports) {
           activeNodes.erase(nodeOffset);
           return core::Status::error(core::StatusCode::ResourceExhausted,

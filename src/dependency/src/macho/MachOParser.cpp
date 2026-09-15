@@ -122,7 +122,8 @@ core::Status parseSymbolTable(std::span<const std::byte> slice, Endian endian,
                               const ParsedImage &image,
                               std::vector<SymbolImport> &imports,
                               std::vector<SymbolExport> &exports,
-                              std::vector<ParsedSymbol> &symbols) {
+                              std::vector<ParsedSymbol> &symbols,
+                              bool retainSymbols) {
   if (!image.symbolTable.has_value()) {
     symbols.clear();
     return core::Status::ok();
@@ -136,7 +137,7 @@ core::Status parseSymbolTable(std::span<const std::byte> slice, Endian endian,
     return invalid("Mach-O symbol table exceeds selected slice bounds");
   }
   symbols.clear();
-  symbols.resize(table.symbolCount);
+  if (retainSymbols) symbols.resize(table.symbolCount);
 
   // Export tries and bind opcodes can populate these vectors before the nlist
   // table is decoded. Keep one membership index for the whole pass instead of
@@ -154,16 +155,15 @@ core::Status parseSymbolTable(std::span<const std::byte> slice, Endian endian,
         table.symbolOffset + static_cast<std::uint64_t>(index) * entrySize;
     const std::uint32_t stringIndex = u32(slice, entry, endian);
     const std::uint8_t type = u8(slice, entry + 4U);
-    const std::uint8_t section = u8(slice, entry + 5U);
     const std::uint16_t description = u16(slice, entry + 6U, endian);
-    const std::uint64_t value = image.pointerSize == 8U
-                                    ? u64(slice, entry + 8U, endian)
-                                    : u32(slice, entry + 8U, endian);
-    auto &stored = symbols[index];
-    stored.type = type;
-    stored.section = section;
-    stored.description = description;
-    stored.value = value;
+    ParsedSymbol* stored = retainSymbols ? &symbols[index] : nullptr;
+    if (stored != nullptr) {
+      stored->type = type;
+      stored->section = u8(slice, entry + 5U);
+      stored->description = description;
+      stored->value = image.pointerSize == 8U ? u64(slice, entry + 8U, endian)
+                                              : u32(slice, entry + 8U, endian);
+    }
     if (stringIndex == 0U) continue;
     if (stringIndex >= table.stringSize)
       return invalid("Mach-O symbol name exceeds string table bounds");
@@ -174,14 +174,14 @@ core::Status parseSymbolTable(std::span<const std::byte> slice, Endian endian,
     const auto* terminator = static_cast<const char*>(std::memchr(begin, 0, available));
     if (terminator == nullptr)
       return invalid("Mach-O symbol name is not terminated");
-    stored.name.assign(begin, static_cast<std::size_t>(terminator - begin));
-    if (stored.name.empty() || (type & kNStab) != 0U || (type & kNExt) == 0U)
-      continue;
+    const std::string_view name(begin, static_cast<std::size_t>(terminator - begin));
+    if (stored != nullptr) stored->name.assign(name);
+    if (name.empty() || (type & kNStab) != 0U || (type & kNExt) == 0U) continue;
     if ((type & kNType) == kNUndef) {
-      if (importNames.insert(stored.name).second)
-        imports.push_back({stored.name, {}, (description & kNWeakRef) != 0U});
-    } else if (exportNames.insert(stored.name).second) {
-      exports.push_back({stored.name});
+      if (importNames.emplace(name).second)
+        imports.push_back({std::string(name), {}, (description & kNWeakRef) != 0U});
+    } else if (exportNames.emplace(name).second) {
+      exports.push_back({std::string(name)});
     }
   }
   return core::Status::ok();
@@ -503,16 +503,25 @@ core::Status parseThin(std::span<const std::byte> slice,
   }
 
   std::vector<SymbolImport> imports;
+  bool authoritativeChainedImports = false;
   if (parsed.chainedFixups.has_value()) {
-    parsed.importsComplete = false;
-    parsed.importDiagnostic =
-        "Mach-O chained-fixup import decoding is not implemented";
+    auto status = decodeChainedFixupImports(slice, parsed, imports);
+    if (status) {
+      authoritativeChainedImports = true;
+    } else if (status.code == core::StatusCode::Unsupported) {
+      parsed.importsComplete = false;
+      parsed.importDiagnostic = status.message;
+      imports.clear();
+    } else {
+      return status;
+    }
   } else {
     auto status = decodeClassicBindings(slice, parsed, imports);
     if (!status)
       return status;
   }
-  if (parsed.functionStartsRange.has_value() && parsed.functionStartsRange->size != 0U) {
+  if (options.analyzeCallsites && parsed.functionStartsRange.has_value() &&
+      parsed.functionStartsRange->size != 0U) {
     const auto text = std::find_if(parsed.segments.begin(), parsed.segments.end(),
                                    [](const auto &segment) { return segment.name == "__TEXT"; });
     if (text != parsed.segments.end()) {
@@ -555,10 +564,16 @@ core::Status parseThin(std::span<const std::byte> slice,
     if (!status)
       return status;
   }
-  auto status = parseSymbolTable(slice, header->endian, parsed, imports, exports,
-                                 parsed.symbols);
-  if (!status) return status;
-  if (parsed.dynamicSymbolTable.has_value()) {
+  const bool completeLinkeditSummary =
+      !options.analyzeCallsites && authoritativeChainedImports &&
+      parsed.exportsTrie.has_value() && parsed.exportsTrie->size != 0U;
+  core::Status status = core::Status::ok();
+  if (!completeLinkeditSummary) {
+    status = parseSymbolTable(slice, header->endian, parsed, imports, exports,
+                              parsed.symbols, options.analyzeCallsites);
+    if (!status) return status;
+  }
+  if (options.analyzeCallsites && parsed.dynamicSymbolTable.has_value()) {
     const auto &table = *parsed.dynamicSymbolTable;
     const std::uint64_t bytes = static_cast<std::uint64_t>(table.indirectSymbolCount) * 4U;
     if (!rangeFits(table.indirectSymbolOffset, bytes, slice.size()))
@@ -571,8 +586,11 @@ core::Status parseThin(std::span<const std::byte> slice,
   }
   parsed.imports = std::move(imports);
   parsed.exports = std::move(exports);
-  status = analyzeCallsites(slice, parsed, parsed.references);
-  if (!status) return status;
+  parsed.referencesComplete = options.analyzeCallsites;
+  if (options.analyzeCallsites) {
+    status = analyzeCallsites(slice, parsed, parsed.references);
+    if (!status) return status;
+  }
   out = std::move(parsed);
   return core::Status::ok();
 }

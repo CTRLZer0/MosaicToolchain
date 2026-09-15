@@ -388,4 +388,119 @@ core::Status decodeClassicBindings(std::span<const std::byte> slice,
   return core::Status::ok();
 }
 
+
+core::Status decodeChainedFixupImports(std::span<const std::byte> slice,
+                                       const ParsedImage &image,
+                                       std::vector<SymbolImport> &out) {
+  out.clear();
+  if (!image.chainedFixups.has_value())
+    return core::Status::ok();
+  const auto &range = *image.chainedFixups;
+  if (range.offset > slice.size() || range.size > slice.size() - range.offset)
+    return invalid("Mach-O chained-fixup payload exceeds selected slice");
+  if (range.size < 28U)
+    return invalid("Mach-O chained-fixup header is truncated");
+
+  const auto payload = slice.subspan(static_cast<std::size_t>(range.offset),
+                                     static_cast<std::size_t>(range.size));
+  const auto read32 = [&](std::size_t offset) -> std::uint32_t {
+    return static_cast<std::uint32_t>(byte(payload, offset)) |
+           (static_cast<std::uint32_t>(byte(payload, offset + 1U)) << 8U) |
+           (static_cast<std::uint32_t>(byte(payload, offset + 2U)) << 16U) |
+           (static_cast<std::uint32_t>(byte(payload, offset + 3U)) << 24U);
+  };
+  const auto read64 = [&](std::size_t offset) -> std::uint64_t {
+    return static_cast<std::uint64_t>(read32(offset)) |
+           (static_cast<std::uint64_t>(read32(offset + 4U)) << 32U);
+  };
+
+  const std::uint32_t version = read32(0U);
+  const std::uint32_t importsOffset = read32(8U);
+  const std::uint32_t symbolsOffset = read32(12U);
+  const std::uint32_t importsCount = read32(16U);
+  const std::uint32_t importsFormat = read32(20U);
+  const std::uint32_t symbolsFormat = read32(24U);
+  if (version != 0U)
+    return unsupported("Mach-O chained-fixup version is unsupported");
+  if (symbolsFormat != 0U)
+    return unsupported("Mach-O compressed chained-fixup symbols are unsupported");
+
+  std::size_t entrySize = 0U;
+  switch (importsFormat) {
+  case 1U: entrySize = 4U; break;   // DYLD_CHAINED_IMPORT
+  case 2U: entrySize = 8U; break;   // DYLD_CHAINED_IMPORT_ADDEND
+  case 3U: entrySize = 16U; break;  // DYLD_CHAINED_IMPORT_ADDEND64
+  default:
+    return unsupported("Mach-O chained-fixup import format is unsupported");
+  }
+  const std::uint64_t tableBytes = static_cast<std::uint64_t>(importsCount) * entrySize;
+  if (importsOffset > payload.size() || tableBytes > payload.size() - importsOffset)
+    return invalid("Mach-O chained-fixup import table exceeds payload");
+  if (symbolsOffset > payload.size())
+    return invalid("Mach-O chained-fixup symbol pool exceeds payload");
+
+  std::vector<SymbolImport> decoded;
+  decoded.reserve(importsCount);
+  for (std::uint32_t index = 0; index < importsCount; ++index) {
+    const std::size_t entry = static_cast<std::size_t>(importsOffset) +
+                              static_cast<std::size_t>(index) * entrySize;
+    std::uint32_t rawOrdinal = 0U;
+    std::uint64_t nameOffset = 0U;
+    bool weak = false;
+    if (importsFormat == 3U) {
+      const std::uint64_t raw = read64(entry);
+      rawOrdinal = static_cast<std::uint32_t>(raw & 0xffffU);
+      weak = ((raw >> 16U) & 1U) != 0U;
+      if (((raw >> 17U) & 0x7fffU) != 0U)
+        return invalid("Mach-O chained-fixup import reserved bits are nonzero");
+      nameOffset = raw >> 32U;
+    } else {
+      const std::uint32_t raw = read32(entry);
+      rawOrdinal = raw & 0xffU;
+      weak = ((raw >> 8U) & 1U) != 0U;
+      nameOffset = raw >> 9U;
+    }
+
+    std::int32_t ordinal = 0;
+    if (importsFormat == 3U) {
+      ordinal = rawOrdinal > 0xfff0U
+                    ? static_cast<std::int32_t>(rawOrdinal) - 0x10000
+                    : static_cast<std::int32_t>(rawOrdinal);
+    } else {
+      ordinal = rawOrdinal > 0xf0U
+                    ? static_cast<std::int32_t>(rawOrdinal) - 0x100
+                    : static_cast<std::int32_t>(rawOrdinal);
+    }
+    const std::string provider = providerForOrdinal(image, ordinal);
+    if (provider.empty())
+      return invalid("Mach-O chained-fixup library ordinal is invalid");
+    if (nameOffset > payload.size() - symbolsOffset)
+      return invalid("Mach-O chained-fixup symbol offset exceeds pool");
+    const std::size_t nameStart = static_cast<std::size_t>(symbolsOffset + nameOffset);
+    if (nameStart >= payload.size())
+      return invalid("Mach-O chained-fixup symbol offset points past payload");
+    std::size_t nameEnd = nameStart;
+    while (nameEnd < payload.size() && byte(payload, nameEnd) != 0U) ++nameEnd;
+    if (nameEnd == payload.size())
+      return invalid("Mach-O chained-fixup symbol is not terminated");
+    if (nameEnd == nameStart)
+      return invalid("Mach-O chained-fixup symbol is empty");
+    decoded.push_back({std::string(reinterpret_cast<const char *>(payload.data() + nameStart),
+                                   nameEnd - nameStart),
+                       provider, weak});
+  }
+
+  std::sort(decoded.begin(), decoded.end(), [](const auto &lhs, const auto &rhs) {
+    if (lhs.name != rhs.name) return lhs.name < rhs.name;
+    if (lhs.provider != rhs.provider) return lhs.provider < rhs.provider;
+    return lhs.weak < rhs.weak;
+  });
+  decoded.erase(std::unique(decoded.begin(), decoded.end(), [](const auto &lhs, const auto &rhs) {
+                  return sameImport(lhs, rhs);
+                }),
+                decoded.end());
+  out = std::move(decoded);
+  return core::Status::ok();
+}
+
 } // namespace mosaic::dependency::macho

@@ -143,6 +143,9 @@ struct Image {
     std::vector<SymbolImport> imports;
     std::vector<SymbolExport> exports;
     std::vector<ReferenceEdge> references;
+    // False means this image is a lightweight projection: an empty reference set
+    // is not proof that the binary contains no reference edges.
+    bool referencesComplete = true;
     std::vector<TypeRelation> typeRelations;
     std::vector<std::string> instantiatedTypes;
     BuildMetadata build;
@@ -166,6 +169,8 @@ struct InputObservation {
     InputObservationKind kind = InputObservationKind::File;
 };
 
+enum class InspectionDetail { Summary, Full };
+
 struct InspectionRequest {
     std::filesystem::path root;
     bool expandClosure = true;
@@ -178,6 +183,9 @@ struct InspectionRequest {
     // 0 selects an implementation-defined hardware-concurrency default.
     // Backends should preserve deterministic output order regardless of this value.
     std::size_t maximumParallelism = 0;
+    // Summary omits expensive reference/callsite materialization while
+    // preserving closure, imports, exports and build metadata.
+    InspectionDetail detail = InspectionDetail::Full;
 };
 
 struct InspectionReport {

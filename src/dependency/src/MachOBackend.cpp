@@ -131,6 +131,7 @@ Image normalize(const macho::ParsedImage &parsed) {
   image.imports = parsed.imports;
   image.exports = parsed.exports;
   image.references = parsed.references;
+  image.referencesComplete = parsed.referencesComplete;
   image.build = parsed.build;
   image.dependencies.reserve(parsed.dependencies.size());
   for (const auto &dependency : parsed.dependencies) {
@@ -142,16 +143,18 @@ Image normalize(const macho::ParsedImage &parsed) {
   return image;
 }
 
-std::string imageQueryKey(std::optional<Architecture> preferredArchitecture) {
-  std::string key = "macho-image-summary-v1;arch=";
+std::string imageQueryKey(std::optional<Architecture> preferredArchitecture,
+                          InspectionDetail detail) {
+  std::string key = "macho-image-summary-v2;arch=";
   key += preferredArchitecture.has_value() ? architectureName(*preferredArchitecture) : "auto";
+  key += detail == InspectionDetail::Full ? ";refs=1" : ";refs=0";
   return key;
 }
 
 core::Status loadOrParseImage(const std::filesystem::path& path,
                               std::optional<Architecture> preferredArchitecture,
                               const InspectionRequest& request, Image& image) {
-  const auto queryKey = imageQueryKey(preferredArchitecture);
+  const auto queryKey = imageQueryKey(preferredArchitecture, request.detail);
   if (!request.incrementalCacheDirectory.empty()) {
     SummaryCache cache(request.incrementalCacheDirectory);
     bool hit = false;
@@ -161,7 +164,10 @@ core::Status loadOrParseImage(const std::filesystem::path& path,
   }
 
   macho::ParsedImage parsed;
-  auto status = macho::parse(path, {preferredArchitecture}, parsed);
+  macho::ParseOptions parseOptions;
+  parseOptions.preferredArchitecture = preferredArchitecture;
+  parseOptions.analyzeCallsites = request.detail == InspectionDetail::Full;
+  auto status = macho::parse(path, parseOptions, parsed);
   if (!status) return status;
   image = normalize(parsed);
   if (!request.incrementalCacheDirectory.empty()) {

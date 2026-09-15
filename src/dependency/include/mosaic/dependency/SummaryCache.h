@@ -66,6 +66,8 @@ public:
                            bool& hit, SummaryCacheStats* stats = nullptr) const;
     core::Status storeByKey(std::string_view artifactKey, const InspectionReport& report,
                             SummaryCacheStats* stats = nullptr) const;
+    core::Status storeInputsByKey(std::string_view artifactKey, const InspectionReport& report,
+                                  SummaryCacheStats* stats = nullptr) const;
     core::Status loadImage(const std::filesystem::path& artifact, std::string_view queryKey,
                            Image& image, bool& hit,
                            SummaryCacheStats* stats = nullptr) const;

@@ -16,8 +16,8 @@
 
 namespace mosaic::dependency {
 namespace {
-constexpr std::array<char, 8> kMagic{{'M','D','S','U','M','0','0','7'}};
-constexpr std::array<char, 8> kImageMagic{{'M','D','I','M','G','0','0','1'}};
+constexpr std::array<char, 8> kMagic{{'M','D','S','U','M','0','0','8'}};
+constexpr std::array<char, 8> kImageMagic{{'M','D','I','M','G','0','0','2'}};
 constexpr std::array<char, 8> kInputMagic{{'M','D','I','N','P','0','0','1'}};
 constexpr std::array<char, 8> kFingerprintMagic{{'M','D','F','P','0','0','0','2'}};
 constexpr std::array<char, 8> kAnalysisMagic{{'M','D','P','L','A','N','0','3'}};
@@ -130,6 +130,7 @@ void writeImage(Writer& w, const Image& image) {
     w.count(image.imports); for(const auto& s:image.imports){w.string(s.name);w.string(s.provider);w.boolean(s.weak);w.u32(s.referenceCount);w.u64(s.runtimeHits);}
     w.count(image.exports); for(const auto& s:image.exports)w.string(s.name);
     w.count(image.references); for(const auto& e:image.references){w.string(e.from);w.string(e.to);w.u8(static_cast<std::uint8_t>(e.kind));w.u32(e.count);w.boolean(e.dynamicDispatch);}
+    w.boolean(image.referencesComplete);
     w.count(image.typeRelations); for(const auto& rel:image.typeRelations){w.string(rel.type);w.string(rel.supertype);w.boolean(rel.interfaceRelation);}
     w.count(image.instantiatedTypes); for(const auto& type:image.instantiatedTypes)w.string(type);
     writeBuild(w,image.build); w.boolean(image.importsComplete); w.string(image.importDiagnostic);
@@ -144,6 +145,7 @@ bool readImage(Reader& r, Image& image) {
     if(!r.count(n))return false;image.imports.resize(n);for(auto& s:image.imports)if(!r.string(s.name)||!r.string(s.provider)||!r.boolean(s.weak)||!r.u32(s.referenceCount)||!r.u64(s.runtimeHits))return false;
     if(!r.count(n))return false;image.exports.resize(n);for(auto& s:image.exports)if(!r.string(s.name))return false;
     if(!r.count(n))return false;image.references.resize(n);for(auto& e:image.references){std::uint8_t kind=0;if(!r.string(e.from)||!r.string(e.to)||!r.u8(kind)||!r.u32(e.count)||!r.boolean(e.dynamicDispatch))return false;e.kind=static_cast<ReferenceKind>(kind);}
+    if(!r.boolean(image.referencesComplete))return false;
     if(!r.count(n))return false;image.typeRelations.resize(n);for(auto& rel:image.typeRelations)if(!r.string(rel.type)||!r.string(rel.supertype)||!r.boolean(rel.interfaceRelation))return false;
     if(!r.count(n))return false;image.instantiatedTypes.resize(n);for(auto& type:image.instantiatedTypes)if(!r.string(type))return false;
     return readBuild(r,image.build) && r.boolean(image.importsComplete) && r.string(image.importDiagnostic);
@@ -474,6 +476,22 @@ core::Status SummaryCache::storeByKey(std::string_view artifactKey, const Inspec
     std::filesystem::remove(finalPath,ec);ec.clear();std::filesystem::rename(temp,finalPath,ec);if(ec){std::filesystem::remove(temp,ec);std::filesystem::remove(manifestTemp,ec);return ioError("cannot publish dependency summary cache entry");}
     std::filesystem::remove(manifestPath,ec);ec.clear();std::filesystem::rename(manifestTemp,manifestPath,ec);if(ec){std::filesystem::remove(manifestTemp,ec);std::filesystem::remove(finalPath,ec);return ioError("cannot publish dependency input manifest");}
     if(stats)++stats->stores;return core::Status::ok();
+}
+
+core::Status SummaryCache::storeInputsByKey(std::string_view artifactKey, const InspectionReport& report,
+                                             SummaryCacheStats* stats) const {
+    std::error_code ec;
+    std::filesystem::create_directories(directory_, ec);
+    if (ec) return ioError("cannot create dependency summary cache directory");
+    const auto finalPath = inputManifestPath(directory_, artifactKey);
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto temp = finalPath.string() + ".tmp." + std::to_string(stamp);
+    auto status = writeInputManifest(temp, directory_, artifactKey, report, stats);
+    if (!status) { std::filesystem::remove(temp, ec); return status; }
+    std::filesystem::remove(finalPath, ec); ec.clear();
+    std::filesystem::rename(temp, finalPath, ec);
+    if (ec) { std::filesystem::remove(temp, ec); return ioError("cannot publish dependency input manifest"); }
+    return core::Status::ok();
 }
 
 core::Status SummaryCache::loadImage(const std::filesystem::path& artifact, std::string_view queryKey,

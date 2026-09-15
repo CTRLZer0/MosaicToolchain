@@ -108,6 +108,7 @@ core::Status buildProjectionKeys(const InspectionReport& report, ProjectionKeys&
         symbols.add(static_cast<std::uint64_t>(exports.size()));
         for (const auto* symbol : exports) symbols.add(symbol->name);
 
+        references.add(image->referencesComplete);
         auto edges = canonical(image->references, [](const ReferenceEdge& edge) {
             return std::tuple{edge.from, edge.to, static_cast<int>(edge.kind), edge.count,
                               edge.dynamicDispatch};

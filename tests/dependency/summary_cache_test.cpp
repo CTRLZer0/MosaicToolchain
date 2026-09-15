@@ -54,6 +54,7 @@ int main() {
     const auto& restored = loaded.images.front();
     assert(restored.imports.size() == 1 && restored.imports[0].referenceCount == 7);
     assert(restored.references.size() == 1 && restored.references[0].dynamicDispatch);
+    assert(restored.referencesComplete);
     assert(restored.typeRelations.size() == 1 && restored.instantiatedTypes.size() == 1);
     assert(restored.build.minimumOS && restored.build.minimumOS->major == 14);
     assert(restored.dependencySearchPaths == image.dependencySearchPaths);

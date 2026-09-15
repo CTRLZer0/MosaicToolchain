@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../../src/dependency/src/macho/CallsiteAnalyzer.h"
+#include "../../src/dependency/src/macho/DyldBindDecoder.h"
 
 namespace md = mosaic::dependency;
 namespace mm = mosaic::dependency::macho;
@@ -287,25 +288,43 @@ std::vector<std::uint8_t> armv7ChainedFixups() {
   std::vector<std::uint8_t> commands;
   appendSegment32(commands);
   appendIOSVersion(commands);
+  const auto dependency =
+      dylibCommand(0xcU, "/System/Library/Frameworks/UIKit.framework/UIKit");
+  commands.insert(commands.end(), dependency.begin(), dependency.end());
   const std::size_t chainedCommand = commands.size();
   appendLE32(commands, 0x80000034U);
   appendLE32(commands, 16U);
   appendLE32(commands, 0U); // patched data offset
-  appendLE32(commands, 1U);
+  appendLE32(commands, 0U); // patched data size
+
+  std::vector<std::uint8_t> payload;
+  appendLE32(payload, 0U);   // fixups_version
+  appendLE32(payload, 0U);   // starts_offset (unused by dependency summary)
+  appendLE32(payload, 28U);  // imports_offset
+  appendLE32(payload, 32U);  // symbols_offset
+  appendLE32(payload, 1U);   // imports_count
+  appendLE32(payload, 1U);   // DYLD_CHAINED_IMPORT
+  appendLE32(payload, 0U);   // uncompressed symbol strings
+  appendLE32(payload, 1U);   // dylib ordinal 1, strong, name offset 0
+  const std::string symbol = "_UIApplicationMain";
+  payload.insert(payload.end(), symbol.begin(), symbol.end());
+  payload.push_back(0U);
 
   std::vector<std::uint8_t> image;
   appendLE32(image, 0xfeedfaceU);
   appendLE32(image, 12U);
   appendLE32(image, 9U);
   appendLE32(image, 2U);
-  appendLE32(image, 3U);
+  appendLE32(image, 4U);
   appendLE32(image, static_cast<std::uint32_t>(commands.size()));
   appendLE32(image, 0U);
   image.insert(image.end(), commands.begin(), commands.end());
   const std::uint32_t dataOffset = static_cast<std::uint32_t>(image.size());
-  image.push_back(0U);
+  image.insert(image.end(), payload.begin(), payload.end());
   writeLE32(image, 28U + 36U, static_cast<std::uint32_t>(image.size()));
   writeLE32(image, 28U + chainedCommand + 8U, dataOffset);
+  writeLE32(image, 28U + chainedCommand + 12U,
+            static_cast<std::uint32_t>(payload.size()));
   return image;
 }
 
@@ -370,6 +389,62 @@ bool hasExport(const md::Image &image, std::string_view name) {
 
 int main() {
   {
+    // All three chained import table layouts encode the same dependency
+    // semantics. The engine only needs this table for summary planning; walking
+    // pointer chains is intentionally unnecessary here.
+    for (const std::uint32_t format : {1U, 2U, 3U}) {
+      const std::size_t entrySize = format == 1U ? 4U : (format == 2U ? 8U : 16U);
+      std::vector<std::uint8_t> payload;
+      appendLE32(payload, 0U); // fixups_version
+      appendLE32(payload, 0U); // starts_offset
+      appendLE32(payload, 28U);
+      appendLE32(payload, static_cast<std::uint32_t>(28U + entrySize));
+      appendLE32(payload, 1U);
+      appendLE32(payload, format);
+      appendLE32(payload, 0U); // uncompressed symbols
+      if (format == 3U) {
+        const std::uint64_t raw = 1ULL | (1ULL << 16U); // dylib #1, weak
+        appendLE64(payload, raw);
+        appendLE64(payload, 0U);
+      } else {
+        const std::uint32_t raw = 1U | (1U << 8U); // dylib #1, weak
+        appendLE32(payload, raw);
+        if (format == 2U) appendLE32(payload, 0U);
+      }
+      const std::string symbol = "_ChainedImport";
+      payload.insert(payload.end(), symbol.begin(), symbol.end());
+      payload.push_back(0U);
+
+      mm::ParsedImage parsed;
+      parsed.chainedFixups = mm::DataRange{0U, payload.size()};
+      parsed.dependencies.push_back({"/usr/lib/libProvider.dylib", false});
+      std::vector<md::SymbolImport> imports;
+      const auto bytes = std::span<const std::byte>(
+          reinterpret_cast<const std::byte *>(payload.data()), payload.size());
+      assert(mm::decodeChainedFixupImports(bytes, parsed, imports));
+      assert(imports.size() == 1U);
+      assert(imports[0].name == symbol);
+      assert(imports[0].provider == "/usr/lib/libProvider.dylib");
+      assert(imports[0].weak);
+    }
+  }
+  {
+    // 0xFF is the special -1 ordinal in the compact 8-bit chained format.
+    std::vector<std::uint8_t> payload;
+    for (const auto value : {0U, 0U, 28U, 32U, 1U, 1U, 0U}) appendLE32(payload, value);
+    appendLE32(payload, 0xffU);
+    const std::string symbol = "_FromMainExecutable";
+    payload.insert(payload.end(), symbol.begin(), symbol.end());
+    payload.push_back(0U);
+    mm::ParsedImage parsed;
+    parsed.chainedFixups = mm::DataRange{0U, payload.size()};
+    std::vector<md::SymbolImport> imports;
+    const auto bytes = std::span<const std::byte>(
+        reinterpret_cast<const std::byte *>(payload.data()), payload.size());
+    assert(mm::decodeChainedFixupImports(bytes, parsed, imports));
+    assert(imports.size() == 1U && imports[0].provider == "<main-executable>");
+  }
+  {
     // Old ARMv7 LC_FUNCTION_STARTS stores the Thumb state in bit zero. Verify
     // that a stripped Thumb-2 BLX call is still attributed to a stable
     // synthetic function and resolved through S_SYMBOL_STUBS/indirect symbols.
@@ -423,6 +498,19 @@ int main() {
                    "/System/Library/Frameworks/UIKit.framework/UIKit"));
   assert(hasExport(report.images[0], "_rootExport"));
   assert(report.images[1].target.architecture == md::Architecture::Armv7);
+  assert(report.images[0].referencesComplete);
+
+  md::InspectionRequest summaryRequest{root, false};
+  summaryRequest.detail = md::InspectionDetail::Summary;
+  md::InspectionReport summaryReport;
+  status = engine.inspect(summaryRequest, summaryReport);
+  assert(status && summaryReport.images.size() == 1U);
+  assert(!summaryReport.images[0].referencesComplete);
+  assert(summaryReport.images[0].references.empty());
+  assert(summaryReport.images[0].dependencies.size() == report.images[0].dependencies.size());
+  assert(summaryReport.images[0].dependencies[0].name == report.images[0].dependencies[0].name);
+  assert(summaryReport.images[0].imports.size() == report.images[0].imports.size());
+  assert(summaryReport.images[0].exports.size() == report.images[0].exports.size());
 
   // Per-image summaries make a closure incrementally reusable. The first run
   // populates root+child, the second is fully hot, and changing only the child
@@ -499,9 +587,10 @@ int main() {
   status = engine.inspect({chained}, chainedReport);
   assert(status);
   assert(chainedReport.images.size() == 1U);
-  assert(chainedReport.failures.size() == 1U);
-  assert(chainedReport.failures[0].message.find("chained-fixup") !=
-         std::string::npos);
+  assert(chainedReport.failures.empty());
+  assert(chainedReport.images[0].importsComplete);
+  assert(hasImport(chainedReport.images[0], "_UIApplicationMain",
+                   "/System/Library/Frameworks/UIKit.framework/UIKit"));
 
   md::InspectionReport rootOnly;
   status = engine.inspect({root, false}, rootOnly);

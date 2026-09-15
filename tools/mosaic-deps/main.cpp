@@ -384,12 +384,14 @@ void printCacheStats(const md::SummaryCacheStats& stats, const std::filesystem::
               << " pruned-bytes=" << stats.prunedBytes << '\n';
 }
 
-std::string analysisQueryKey(std::span<const std::string> entryPoints, bool rapidTypeAnalysis) {
+std::string analysisQueryKey(std::span<const std::string> entryPoints, bool rapidTypeAnalysis,
+                             bool requireReferences) {
     std::vector<std::string> normalized(entryPoints.begin(), entryPoints.end());
     std::sort(normalized.begin(), normalized.end());
     normalized.erase(std::unique(normalized.begin(), normalized.end()), normalized.end());
     std::ostringstream key;
-    key << "mosaic-reachability-v3;rta=" << (rapidTypeAnalysis ? 1 : 0);
+    key << "mosaic-reachability-v4;rta=" << (rapidTypeAnalysis ? 1 : 0)
+        << ";refs=" << (requireReferences ? 1 : 0);
     for (const auto& entry : normalized) key << "\nentry=" << entry;
     return key.str();
 }
@@ -402,13 +404,14 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
                                              const std::filesystem::path& artifact,
                                              std::span<const std::string> entryPoints,
                                              bool rapidTypeAnalysis,
+                                             bool requireReferences,
                                              bool useCache,
                                              const std::filesystem::path& cacheDirectory,
                                              std::size_t maximumParallelism,
                                              md::SummaryCacheStats& stats,
                                              PlanningBase& out) {
     out = {};
-    const auto queryKey = analysisQueryKey(entryPoints, rapidTypeAnalysis);
+    const auto queryKey = analysisQueryKey(entryPoints, rapidTypeAnalysis, requireReferences);
     std::string artifactKey;
     md::SummaryCache cache(cacheDirectory);
 
@@ -431,12 +434,18 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
     }
     if (!reportHit) {
         md::InspectionRequest request{artifact};
-        request.incrementalCacheDirectory = cacheDirectory;
-        request.cacheStats = &stats;
+        if (useCache) {
+            request.incrementalCacheDirectory = cacheDirectory;
+            request.cacheStats = &stats;
+        }
         request.maximumParallelism = maximumParallelism;
+        request.detail = requireReferences ? md::InspectionDetail::Full : md::InspectionDetail::Summary;
         status = engine.inspect(request, report);
         if (!status) return status;
-        if (useCache) (void)cache.storeByKey(artifactKey, report, &stats);
+        if (useCache) {
+            if (requireReferences) (void)cache.storeByKey(artifactKey, report, &stats);
+            else (void)cache.storeInputsByKey(artifactKey, report, &stats);
+        }
     }
 
     md::ProjectionKeys projections;
@@ -610,7 +619,7 @@ int main(int argc, char **argv) {
     members.reserve(artifacts.size());
     for (const auto& artifact : artifacts) {
       PlanningBase base;
-      auto status = loadOrBuildPlanningBase(engine, artifact, std::span<const std::string>{}, false,
+      auto status = loadOrBuildPlanningBase(engine, artifact, std::span<const std::string>{}, false, false,
                                             useCache, cacheDirectory, maximumParallelism, cacheStats, base);
       if (!status) { std::cerr << "mosaic-deps: " << artifact.string() << ": " << status.message << '\n'; return 1; }
       applyDynamicPlanningFacts(base.state, supportedSymbols, std::span<const md::RuntimeEvidence>{});
@@ -647,8 +656,10 @@ int main(int argc, char **argv) {
     }
   }
   PlanningBase base;
+  const bool requireReferences = command == "refine" || !entryPoints.empty();
   auto status = loadOrBuildPlanningBase(engine, artifacts.front(), entryPoints, rapidTypeAnalysis,
-                                        useCache, cacheDirectory, maximumParallelism, cacheStats, base);
+                                        requireReferences, useCache, cacheDirectory, maximumParallelism,
+                                        cacheStats, base);
   if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
   applyDynamicPlanningFacts(base.state, supportedSymbols, evidence);
   if (command == "refine") {

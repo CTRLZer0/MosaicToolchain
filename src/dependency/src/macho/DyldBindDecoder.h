@@ -13,5 +13,8 @@ namespace mosaic::dependency::macho {
 core::Status decodeClassicBindings(std::span<const std::byte> slice,
                                    const ParsedImage &image,
                                    std::vector<SymbolImport> &out);
+core::Status decodeChainedFixupImports(std::span<const std::byte> slice,
+                                        const ParsedImage &image,
+                                        std::vector<SymbolImport> &out);
 
 } // namespace mosaic::dependency::macho

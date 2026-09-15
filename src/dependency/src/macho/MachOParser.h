@@ -92,12 +92,14 @@ struct ParsedImage {
   std::vector<SymbolImport> imports;
   std::vector<SymbolExport> exports;
   std::vector<ReferenceEdge> references;
+  bool referencesComplete = true;
   bool importsComplete = true;
   std::string importDiagnostic;
 };
 
 struct ParseOptions {
   std::optional<Architecture> preferredArchitecture;
+  bool analyzeCallsites = true;
 };
 
 core::Status parse(const std::filesystem::path &path,

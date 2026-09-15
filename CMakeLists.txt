@@ -10,6 +10,7 @@ add_library(mosaic_dependency_engine
     src/dependency/src/Model.cpp
     src/dependency/src/Analysis.cpp
     src/dependency/src/Projection.cpp
+    src/dependency/src/ContentFingerprint.cpp
     src/dependency/src/SummaryCache.cpp
     src/dependency/src/SupportCatalog.cpp
     src/dependency/src/Engine.cpp

@@ -1,5 +1,7 @@
 #include <mosaic/dependency/SummaryCache.h>
 
+#include "ContentFingerprint.h"
+
 #include <algorithm>
 #include <bit>
 #include <array>
@@ -17,7 +19,7 @@ namespace {
 constexpr std::array<char, 8> kMagic{{'M','D','S','U','M','0','0','7'}};
 constexpr std::array<char, 8> kImageMagic{{'M','D','I','M','G','0','0','1'}};
 constexpr std::array<char, 8> kInputMagic{{'M','D','I','N','P','0','0','1'}};
-constexpr std::array<char, 8> kFingerprintMagic{{'M','D','F','P','0','0','0','1'}};
+constexpr std::array<char, 8> kFingerprintMagic{{'M','D','F','P','0','0','0','2'}};
 constexpr std::array<char, 8> kAnalysisMagic{{'M','D','P','L','A','N','0','3'}};
 constexpr std::array<char, 8> kStateMagic{{'M','D','S','T','A','T','0','1'}};
 constexpr std::string_view kSalt = "mosaic-dependency-summary-v7-image-summaries-v1";
@@ -436,18 +438,7 @@ core::Status validateInputManifest(const std::filesystem::path& path,
 SummaryCache::SummaryCache(std::filesystem::path directory) : directory_(std::move(directory)) {}
 
 core::Status SummaryCache::contentKey(const std::filesystem::path& artifact, std::string& out) {
-    std::ifstream input(artifact,std::ios::binary);if(!input)return core::Status::error(core::StatusCode::NotFound,"cannot fingerprint dependency artifact");
-    std::uint64_t a=1469598103934665603ULL,b=1099511628211ULL;std::uint64_t size=0;
-    auto mix=[&](unsigned char byte){a^=byte;a*=1099511628211ULL;b^=static_cast<std::uint64_t>(byte)+0x9e3779b97f4a7c15ULL;b*=14029467366897019727ULL;};
-    for(unsigned char c:kSalt)mix(c);
-    std::error_code pathError;
-    const auto absolute = std::filesystem::absolute(artifact, pathError).lexically_normal().generic_string();
-    if (pathError) return ioError("cannot normalize dependency artifact path for cache key");
-    for(unsigned char c:absolute) mix(c);
-    std::array<char,1024*1024> buffer{};
-    while(input){input.read(buffer.data(),static_cast<std::streamsize>(buffer.size()));const auto got=input.gcount();size+=static_cast<std::uint64_t>(got);for(std::streamsize i=0;i<got;++i)mix(static_cast<unsigned char>(buffer[static_cast<std::size_t>(i)]));}
-    if(!input.eof())return ioError("failed while fingerprinting dependency artifact");
-    std::ostringstream text;text<<std::hex<<std::setfill('0')<<std::setw(16)<<a<<std::setw(16)<<b<<'-'<<std::setw(16)<<size;out=text.str();return core::Status::ok();
+    return detail::fingerprintArtifact(artifact, kSalt, true, out, nullptr);
 }
 
 core::Status SummaryCache::resolveContentKey(const std::filesystem::path& artifact, std::string& out,

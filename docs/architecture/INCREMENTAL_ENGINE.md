@@ -108,3 +108,8 @@ On the Xcode `swift-frontend` corpus used during development, a 145k-symbol / 74
 `MDSTAT04` stores the compact reference-index symbol table as one contiguous byte blob plus numeric offsets. Cold-built states may still use `vector<string>` while constructing the graph, but persisted warm states avoid one heap allocation per symbol and expose stable ID-based `symbol()` / `findSymbol()` accessors.
 
 On the development `swift-frontend` state (about 145k graph symbols), this reduced a warm `refine` from roughly 0.36 s to 0.21 s and a 30-process batch from roughly 10.59 s to 6.89 s, with byte-identical refinement output.
+### Shared reference graph objects
+
+`MDSTAT05` separates query-specific state from the immutable compact reference graph. Artifact-keyed and semantic states store only a graph key, while a content-addressed `.mdgraph` contains the packed symbol table and CSR edges once.
+
+A small stat witness validates unchanged graph sidecars without re-hashing the canonical graph on every warm load. Corrupted or changed sidecars fall back to strong validation and are discarded on mismatch. On the development `swift-frontend` state, two equivalent states dropped from roughly 9.4 MB total to 4.9 MB while keeping first-warm `refine` around 0.21 s; a 30-run batch measured about 5.8 s.

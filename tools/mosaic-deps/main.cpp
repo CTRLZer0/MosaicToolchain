@@ -564,6 +564,9 @@ void printCacheStats(const md::SummaryCacheStats& stats, const std::filesystem::
               << " semantic-state-hits=" << stats.semanticStateHits
               << " semantic-state-misses=" << stats.semanticStateMisses
               << " semantic-state-stores=" << stats.semanticStateStores
+              << " graph-hits=" << stats.graphHits
+              << " graph-misses=" << stats.graphMisses
+              << " graph-stores=" << stats.graphStores
               << " image-hits=" << stats.imageHits
               << " image-misses=" << stats.imageMisses
               << " image-stores=" << stats.imageStores

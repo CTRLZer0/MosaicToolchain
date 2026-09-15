@@ -38,6 +38,9 @@ struct SummaryCacheStats {
     std::size_t semanticStateHits = 0;
     std::size_t semanticStateMisses = 0;
     std::size_t semanticStateStores = 0;
+    std::size_t graphHits = 0;
+    std::size_t graphMisses = 0;
+    std::size_t graphStores = 0;
     std::size_t imageHits = 0;
     std::size_t imageMisses = 0;
     std::size_t imageStores = 0;
@@ -54,6 +57,7 @@ struct SummaryCacheStats {
         analysisHits += other.analysisHits; analysisMisses += other.analysisMisses; analysisStores += other.analysisStores;
         stateHits += other.stateHits; stateMisses += other.stateMisses; stateStores += other.stateStores;
         semanticStateHits += other.semanticStateHits; semanticStateMisses += other.semanticStateMisses; semanticStateStores += other.semanticStateStores;
+        graphHits += other.graphHits; graphMisses += other.graphMisses; graphStores += other.graphStores;
         imageHits += other.imageHits; imageMisses += other.imageMisses; imageStores += other.imageStores;
         fingerprintMetadataHits += other.fingerprintMetadataHits; fingerprintHashes += other.fingerprintHashes;
         fingerprintBytes += other.fingerprintBytes; inputValidationHits += other.inputValidationHits; inputValidationMisses += other.inputValidationMisses;

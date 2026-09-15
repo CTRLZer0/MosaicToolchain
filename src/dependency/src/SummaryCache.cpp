@@ -21,7 +21,8 @@ constexpr std::array<char, 8> kImageMagic{{'M','D','I','M','G','0','0','2'}};
 constexpr std::array<char, 8> kInputMagic{{'M','D','I','N','P','0','0','1'}};
 constexpr std::array<char, 8> kFingerprintMagic{{'M','D','F','P','0','0','0','2'}};
 constexpr std::array<char, 8> kAnalysisMagic{{'M','D','P','L','A','N','0','3'}};
-constexpr std::array<char, 8> kStateMagic{{'M','D','S','T','A','T','0','4'}};
+constexpr std::array<char, 8> kStateMagic{{'M','D','S','T','A','T','0','5'}};
+constexpr std::array<char, 8> kGraphMagic{{'M','D','G','R','A','F','0','1'}};
 constexpr std::string_view kSalt = "mosaic-dependency-summary-v7-image-summaries-v1";
 constexpr std::uint32_t kMaximumCollection = 16U * 1024U * 1024U;
 constexpr std::uint32_t kMaximumString = 64U * 1024U * 1024U;
@@ -301,41 +302,221 @@ void rebuildLoadedState(IncrementalDemandState& state) {
     rebuildIncrementalIndexes(state, false);
 }
 
-core::Status serializeState(const std::filesystem::path& path, const IncrementalDemandState& state) {
-    Writer w(path);if(!w.good())return ioError("cannot create dependency incremental state cache entry");
-    w.bytes(kStateMagic.data(),kStateMagic.size());writeCombinedSummaryBody(w,state.index);w.boolean(state.priorityOrderDirty);
+std::filesystem::path graphCachePath(const std::filesystem::path& directory, std::string_view key) {
+    return directory / "graphs" / (std::string(key) + ".mdgraph");
+}
 
+core::Status graphFingerprint(const CompactReferenceIndex& index, std::string& out) {
+    if (!validCompactReferenceIndex(index))
+        return invalid("dependency compact reference index cannot be fingerprinted");
+    std::size_t symbolBytes = 0U;
+    for (std::size_t i = 0; i < index.symbolCount(); ++i) symbolBytes += index.symbol(static_cast<CompactReferenceIndex::SymbolID>(i)).size();
+    const std::size_t vectorWords = index.forwardOffsets.size() + index.forwardTargets.size() +
+                                    index.reverseOffsets.size() + index.reverseTargets.size();
+    std::vector<std::byte> bytes;
+    bytes.reserve(symbolBytes + index.symbolCount() * 4U + vectorWords * 4U + 32U);
+    const auto appendU32 = [&](std::uint32_t value) {
+        for (unsigned shift = 0; shift < 32U; shift += 8U)
+            bytes.push_back(static_cast<std::byte>((value >> shift) & 0xffU));
+    };
+    const auto appendVector = [&](const auto& values) {
+        appendU32(static_cast<std::uint32_t>(values.size()));
+        for (const auto value : values) appendU32(static_cast<std::uint32_t>(value));
+    };
+    appendU32(static_cast<std::uint32_t>(index.symbolCount()));
+    for (std::size_t i = 0; i < index.symbolCount(); ++i) {
+        const auto symbol = index.symbol(static_cast<CompactReferenceIndex::SymbolID>(i));
+        appendU32(static_cast<std::uint32_t>(symbol.size()));
+        for (const unsigned char byte : symbol) bytes.push_back(static_cast<std::byte>(byte));
+    }
+    appendVector(index.forwardOffsets);
+    appendVector(index.forwardTargets);
+    appendVector(index.reverseOffsets);
+    appendVector(index.reverseTargets);
+    return detail::fingerprintBytes({}, bytes, "mosaic-reference-graph-v1", false, out);
+}
+
+const CompactReferenceIndex* normalizedGraphForState(const IncrementalDemandState& state,
+                                                     IncrementalDemandState& normalized) {
     const CompactReferenceIndex* compact = &state.referenceIndex;
-    IncrementalDemandState normalized;
     if (!state.forwardReferences.empty() &&
         (!validCompactReferenceIndex(*compact) || compact->forwardTargets.empty())) {
         normalized = state;
         rebuildIncrementalIndexes(normalized, true);
         compact = &normalized.referenceIndex;
     }
-    if (!validCompactReferenceIndex(*compact))
-        return invalid("dependency compact reference index cannot be serialized");
-    writeCompactSymbols(w, *compact);
-    writeU32Vector(w, compact->forwardOffsets);
-    writeU32Vector(w, compact->forwardTargets);
-    writeU32Vector(w, compact->reverseOffsets);
-    writeU32Vector(w, compact->reverseTargets);
-    return w.close()?core::Status::ok():ioError("failed writing dependency incremental state cache entry");
+    return compact;
 }
 
-core::Status deserializeState(const std::filesystem::path& path, IncrementalDemandState& state) {
-    Reader r(path);if(!r.good())return core::Status::error(core::StatusCode::NotFound,"dependency incremental state cache entry not found");
-    std::array<char,8> magic{};if(!r.bytes(magic.data(),magic.size())||magic!=kStateMagic)return invalid("dependency incremental state cache schema mismatch");
-    state={};if(!readCombinedSummaryBody(r,state.index)||!r.boolean(state.priorityOrderDirty))return invalid("dependency incremental state cache body is malformed");
-    if(!r.string(state.referenceIndex.symbolStorage, kMaximumSymbolStorage) ||
-       !readU32Vector(r,state.referenceIndex.symbolOffsets) ||
-       !readU32Vector(r,state.referenceIndex.forwardOffsets) ||
-       !readU32Vector(r,state.referenceIndex.forwardTargets) ||
-       !readU32Vector(r,state.referenceIndex.reverseOffsets) ||
-       !readU32Vector(r,state.referenceIndex.reverseTargets) ||
-       !validCompactReferenceIndex(state.referenceIndex))
-        return invalid("dependency compact reference index is malformed");
-    rebuildLoadedState(state);return core::Status::ok();
+bool sameWitness(const ArtifactWitness& lhs, const ArtifactWitness& rhs);
+core::Status fileWitness(const std::filesystem::path& path, ArtifactWitness& out);
+std::filesystem::path normalizedAbsolutePath(const std::filesystem::path& path);
+std::filesystem::path fingerprintRecordPath(const std::filesystem::path& directory,
+                                            const std::filesystem::path& artifact);
+core::Status writeFingerprintRecord(const std::filesystem::path& path,
+                                    std::string_view artifactPath,
+                                    const ArtifactWitness& witness, std::string_view key);
+core::Status lookupContentKeyWitness(const std::filesystem::path& directory,
+                                     const std::filesystem::path& artifact,
+                                     const ArtifactWitness& current, std::string& out,
+                                     bool& hit, SummaryCacheStats* stats);
+
+core::Status serializeGraph(const std::filesystem::path& path,
+                            const CompactReferenceIndex& graph,
+                            std::string_view graphKey) {
+    Writer w(path); if (!w.good()) return ioError("cannot create dependency graph cache entry");
+    w.bytes(kGraphMagic.data(), kGraphMagic.size());
+    w.string(graphKey);
+    writeCompactSymbols(w, graph);
+    writeU32Vector(w, graph.forwardOffsets);
+    writeU32Vector(w, graph.forwardTargets);
+    writeU32Vector(w, graph.reverseOffsets);
+    writeU32Vector(w, graph.reverseTargets);
+    return w.close() ? core::Status::ok() : ioError("failed writing dependency graph cache entry");
+}
+
+core::Status deserializeGraph(const std::filesystem::path& path,
+                              std::string_view expectedKey,
+                              CompactReferenceIndex& graph,
+                              bool verifyFingerprint) {
+    Reader r(path);
+    if (!r.good()) return core::Status::error(core::StatusCode::NotFound, "dependency graph cache entry not found");
+    std::array<char, 8> magic{};
+    std::string storedKey;
+    graph = {};
+    if (!r.bytes(magic.data(), magic.size()) || magic != kGraphMagic || !r.string(storedKey) ||
+        storedKey != expectedKey || !r.string(graph.symbolStorage, kMaximumSymbolStorage) ||
+        !readU32Vector(r, graph.symbolOffsets) || !readU32Vector(r, graph.forwardOffsets) ||
+        !readU32Vector(r, graph.forwardTargets) || !readU32Vector(r, graph.reverseOffsets) ||
+        !readU32Vector(r, graph.reverseTargets) || !validCompactReferenceIndex(graph))
+        return invalid("dependency graph cache entry is malformed");
+    if (verifyFingerprint) {
+        std::string actualKey;
+        auto status = graphFingerprint(graph, actualKey);
+        if (!status || actualKey != expectedKey)
+            return invalid("dependency graph cache fingerprint mismatch");
+    }
+    return core::Status::ok();
+}
+
+core::Status ensureGraphStored(const std::filesystem::path& directory,
+                               const IncrementalDemandState& state,
+                               std::string& graphKey,
+                               SummaryCacheStats* stats) {
+    IncrementalDemandState normalized;
+    const auto* graph = normalizedGraphForState(state, normalized);
+    if (!validCompactReferenceIndex(*graph))
+        return invalid("dependency compact reference index cannot be serialized");
+    auto status = graphFingerprint(*graph, graphKey);
+    if (!status) return status;
+    const auto finalPath = graphCachePath(directory, graphKey);
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(finalPath, ec) && !ec) {
+        if (stats) ++stats->graphHits;
+        return core::Status::ok();
+    }
+    ec.clear();
+    std::filesystem::create_directories(finalPath.parent_path(), ec);
+    if (ec) return ioError("cannot create dependency graph cache directory");
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto temp = finalPath.string() + ".tmp." + std::to_string(stamp);
+    status = serializeGraph(temp, *graph, graphKey);
+    if (!status) { std::filesystem::remove(temp, ec); return status; }
+    std::filesystem::rename(temp, finalPath, ec);
+    if (ec) {
+        ec.clear();
+        if (std::filesystem::is_regular_file(finalPath, ec) && !ec) {
+            std::filesystem::remove(temp, ec);
+            if (stats) ++stats->graphHits;
+            return core::Status::ok();
+        }
+        std::filesystem::remove(temp, ec);
+        return ioError("cannot publish dependency graph cache entry");
+    }
+    ArtifactWitness publishedWitness;
+    if (fileWitness(finalPath, publishedWitness)) {
+        (void)writeFingerprintRecord(fingerprintRecordPath(directory, finalPath),
+                                     normalizedAbsolutePath(finalPath).generic_string(),
+                                     publishedWitness, graphKey);
+    }
+    if (stats) ++stats->graphStores;
+    return core::Status::ok();
+}
+
+core::Status loadSharedGraph(const std::filesystem::path& directory,
+                             std::string_view graphKey,
+                             CompactReferenceIndex& graph,
+                             SummaryCacheStats* stats) {
+    const auto path = graphCachePath(directory, graphKey);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        if (stats) ++stats->graphMisses;
+        return core::Status::error(core::StatusCode::NotFound, "dependency graph cache entry not found");
+    }
+
+    for (unsigned attempt = 0; attempt < 2U; ++attempt) {
+        ArtifactWitness before;
+        auto status = fileWitness(path, before);
+        if (!status) break;
+
+        std::string witnessedKey;
+        bool witnessHit = false;
+        status = lookupContentKeyWitness(directory, path, before, witnessedKey, witnessHit, nullptr);
+        if (!status) break;
+        witnessHit = witnessHit && witnessedKey == graphKey;
+
+        status = deserializeGraph(path, graphKey, graph, !witnessHit);
+        if (!status) break;
+
+        ArtifactWitness after;
+        status = fileWitness(path, after);
+        if (!status) break;
+        if (!sameWitness(before, after)) continue;
+
+        if (!witnessHit) {
+            status = writeFingerprintRecord(fingerprintRecordPath(directory, path),
+                                            normalizedAbsolutePath(path).generic_string(),
+                                            after, graphKey);
+            if (!status) break;
+        }
+        if (stats) ++stats->graphHits;
+        return core::Status::ok();
+    }
+
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(fingerprintRecordPath(directory, path), ec);
+    if (stats) ++stats->graphMisses;
+    return invalid("dependency graph cache validation failed");
+}
+
+core::Status serializeState(const std::filesystem::path& path,
+                            const IncrementalDemandState& state,
+                            std::string_view graphKey) {
+    Writer w(path); if (!w.good()) return ioError("cannot create dependency incremental state cache entry");
+    w.bytes(kStateMagic.data(), kStateMagic.size());
+    writeCombinedSummaryBody(w, state.index);
+    w.boolean(state.priorityOrderDirty);
+    w.string(graphKey);
+    return w.close() ? core::Status::ok() : ioError("failed writing dependency incremental state cache entry");
+}
+
+core::Status deserializeState(const std::filesystem::path& path,
+                              const std::filesystem::path& directory,
+                              IncrementalDemandState& state,
+                              SummaryCacheStats* stats) {
+    Reader r(path);
+    if (!r.good()) return core::Status::error(core::StatusCode::NotFound, "dependency incremental state cache entry not found");
+    std::array<char, 8> magic{};
+    std::string graphKey;
+    state = {};
+    if (!r.bytes(magic.data(), magic.size()) || magic != kStateMagic ||
+        !readCombinedSummaryBody(r, state.index) || !r.boolean(state.priorityOrderDirty) ||
+        !r.string(graphKey))
+        return invalid("dependency incremental state cache body is malformed");
+    auto status = loadSharedGraph(directory, graphKey, state.referenceIndex, stats);
+    if (!status) return status;
+    rebuildLoadedState(state);
+    return core::Status::ok();
 }
 
 std::string queryFingerprint(std::string_view query) {
@@ -701,7 +882,7 @@ core::Status SummaryCache::loadStateByKey(std::string_view artifactKey, std::str
     if(!std::filesystem::is_regular_file(path,ec)){if(stats)++stats->stateMisses;return core::Status::ok();}
     bool inputsValid=false;auto status=validateInputManifest(inputManifestPath(directory_,artifactKey),directory_,artifactKey,inputsValid,stats);
     if(!status)return status;if(!inputsValid){if(stats)++stats->stateMisses;return core::Status::ok();}
-    status=deserializeState(path,state);if(!status){std::filesystem::remove(path,ec);if(stats)++stats->stateMisses;return core::Status::ok();}
+    status=deserializeState(path,directory_,state,stats);if(!status){std::filesystem::remove(path,ec);if(stats)++stats->stateMisses;return core::Status::ok();}
     hit=true;if(stats)++stats->stateHits;std::filesystem::last_write_time(path,std::filesystem::file_time_type::clock::now(),ec);return core::Status::ok();
 }
 
@@ -709,7 +890,8 @@ core::Status SummaryCache::storeStateByKey(std::string_view artifactKey, std::st
                                            const IncrementalDemandState& state, SummaryCacheStats* stats) const {
     std::error_code ec;std::filesystem::create_directories(directory_,ec);if(ec)return ioError("cannot create dependency summary cache directory");
     const auto finalPath=stateCachePath(directory_,artifactKey,queryKey);const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();const auto temp=finalPath.string()+".tmp."+std::to_string(stamp);
-    auto status=serializeState(temp,state);if(!status){std::filesystem::remove(temp,ec);return status;}
+    std::string graphKey;auto status=ensureGraphStored(directory_,state,graphKey,stats);if(!status)return status;
+    status=serializeState(temp,state,graphKey);if(!status){std::filesystem::remove(temp,ec);return status;}
     std::filesystem::remove(finalPath,ec);ec.clear();std::filesystem::rename(temp,finalPath,ec);if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish dependency incremental state cache entry");}
     if(stats)++stats->stateStores;return core::Status::ok();
 }
@@ -718,7 +900,7 @@ core::Status SummaryCache::loadSemanticState(std::string_view semanticKey, std::
                                                   IncrementalDemandState& state, bool& hit, SummaryCacheStats* stats) const {
     hit=false;const auto path=semanticStateCachePath(directory_,semanticKey,queryKey);std::error_code ec;
     if(!std::filesystem::is_regular_file(path,ec)){if(stats)++stats->semanticStateMisses;return core::Status::ok();}
-    auto status=deserializeState(path,state);
+    auto status=deserializeState(path,directory_,state,stats);
     if(!status){std::filesystem::remove(path,ec);if(stats)++stats->semanticStateMisses;return core::Status::ok();}
     hit=true;if(stats)++stats->semanticStateHits;std::filesystem::last_write_time(path,std::filesystem::file_time_type::clock::now(),ec);return core::Status::ok();
 }
@@ -728,7 +910,8 @@ core::Status SummaryCache::storeSemanticState(std::string_view semanticKey, std:
     std::error_code ec;const auto finalPath=semanticStateCachePath(directory_,semanticKey,queryKey);
     std::filesystem::create_directories(finalPath.parent_path(),ec);if(ec)return ioError("cannot create semantic dependency state cache directory");
     const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();const auto temp=finalPath.string()+".tmp."+std::to_string(stamp);
-    auto status=serializeState(temp,state);if(!status){std::filesystem::remove(temp,ec);return status;}
+    std::string graphKey;auto status=ensureGraphStored(directory_,state,graphKey,stats);if(!status)return status;
+    status=serializeState(temp,state,graphKey);if(!status){std::filesystem::remove(temp,ec);return status;}
     std::filesystem::remove(finalPath,ec);ec.clear();std::filesystem::rename(temp,finalPath,ec);
     if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish semantic dependency state cache entry");}
     if(stats)++stats->semanticStateStores;return core::Status::ok();
@@ -737,7 +920,7 @@ core::Status SummaryCache::storeSemanticState(std::string_view semanticKey, std:
 core::Status SummaryCache::prune(const SummaryCachePolicy& policy, SummaryCacheStats* stats) const {
     std::error_code ec;if(!std::filesystem::exists(directory_,ec))return core::Status::ok();
     struct Entry{std::filesystem::path path;std::uint64_t size;std::filesystem::file_time_type time;};std::vector<Entry> entries;std::uint64_t total=0;const auto now=std::filesystem::file_time_type::clock::now();
-    for(std::filesystem::recursive_directory_iterator it(directory_,ec),end;!ec&&it!=end;it.increment(ec)){if(!it->is_regular_file(ec))continue;const auto ext=it->path().extension();if(ext!=".mdsum"&&ext!=".mdplan"&&ext!=".mdstate"&&ext!=".mddeps"&&ext!=".mdfp"&&ext!=".mdimage")continue;const auto size=static_cast<std::uint64_t>(it->file_size(ec));if(ec){ec.clear();continue;}const auto time=it->last_write_time(ec);if(ec){ec.clear();continue;}const auto age=now>=time?std::chrono::duration_cast<std::chrono::seconds>(now-time).count():0;if(policy.maximumAgeSeconds!=0&&static_cast<std::uint64_t>(age)>policy.maximumAgeSeconds){std::filesystem::remove(it->path(),ec);if(!ec&&stats){++stats->prunedEntries;stats->prunedBytes+=size;}ec.clear();continue;}entries.push_back({it->path(),size,time});total+=size;}
+    for(std::filesystem::recursive_directory_iterator it(directory_,ec),end;!ec&&it!=end;it.increment(ec)){if(!it->is_regular_file(ec))continue;const auto ext=it->path().extension();if(ext!=".mdsum"&&ext!=".mdplan"&&ext!=".mdstate"&&ext!=".mddeps"&&ext!=".mdfp"&&ext!=".mdimage"&&ext!=".mdgraph")continue;const auto size=static_cast<std::uint64_t>(it->file_size(ec));if(ec){ec.clear();continue;}const auto time=it->last_write_time(ec);if(ec){ec.clear();continue;}const auto age=now>=time?std::chrono::duration_cast<std::chrono::seconds>(now-time).count():0;if(policy.maximumAgeSeconds!=0&&static_cast<std::uint64_t>(age)>policy.maximumAgeSeconds){std::filesystem::remove(it->path(),ec);if(!ec&&stats){++stats->prunedEntries;stats->prunedBytes+=size;}ec.clear();continue;}entries.push_back({it->path(),size,time});total+=size;}
     if(ec)return ioError("cannot scan dependency summary cache");std::sort(entries.begin(),entries.end(),[](const auto& x,const auto& y){return x.time<y.time;});std::size_t cursor=0;
     while(cursor<entries.size()&&((policy.maximumEntries!=0&&entries.size()-cursor>policy.maximumEntries)||(policy.maximumBytes!=0&&total>policy.maximumBytes))){const auto& entry=entries[cursor++];std::filesystem::remove(entry.path,ec);if(!ec){total-=std::min(total,entry.size);if(stats){++stats->prunedEntries;stats->prunedBytes+=entry.size;}}ec.clear();}return core::Status::ok();
 }

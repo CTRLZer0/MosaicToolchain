@@ -165,6 +165,38 @@ int main() {
     assert(semanticHit && stats.semanticStateHits == 1);
     assert(semanticState.referenceEdges == 1);
 
+    // Shared graph sidecars are immutable content-addressed objects. Corrupting
+    // one must invalidate every state that references it rather than exposing a
+    // partially decoded or stale graph.
+    std::filesystem::path graphPath;
+    for (const auto& entry : std::filesystem::directory_iterator(cache.directory() / "graphs")) {
+        if (entry.is_regular_file() && entry.path().extension() == ".mdgraph") {
+            graphPath = entry.path();
+            break;
+        }
+    }
+    assert(!graphPath.empty());
+    {
+        std::fstream graphFile(graphPath, std::ios::binary | std::ios::in | std::ios::out);
+        assert(graphFile);
+        graphFile.seekg(0, std::ios::end);
+        const auto size = graphFile.tellg();
+        assert(size > 16);
+        const auto offset = size / 2;
+        graphFile.seekg(offset);
+        char byte = 0;
+        graphFile.read(&byte, 1);
+        assert(graphFile);
+        byte ^= 0x5a;
+        graphFile.seekp(offset);
+        graphFile.write(&byte, 1);
+        assert(graphFile);
+    }
+    md::IncrementalDemandState corruptedState;
+    bool corruptedHit = true;
+    assert(cache.loadStateByKey(artifactKey, "entry=main;rta=0", corruptedState, corruptedHit, &stats));
+    assert(!corruptedHit && stats.graphMisses >= 1);
+
     // A child-only closure change invalidates the warm report even when the
     // root artifact key is unchanged. Restoring identical content cuts off
     // propagation and makes the old cache entry valid again.

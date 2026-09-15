@@ -1,0 +1,57 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+
+#include <mosaic/core/Status.h>
+#include <mosaic/dependency/Analysis.h>
+#include <mosaic/dependency/Model.h>
+
+namespace mosaic::dependency {
+
+struct SummaryCachePolicy {
+    std::uint64_t maximumBytes = 1024ULL * 1024ULL * 1024ULL;
+    std::size_t maximumEntries = 4096;
+    std::uint64_t maximumAgeSeconds = 7ULL * 24ULL * 60ULL * 60ULL;
+};
+
+struct SummaryCacheStats {
+    std::size_t hits = 0;
+    std::size_t misses = 0;
+    std::size_t stores = 0;
+    std::size_t analysisHits = 0;
+    std::size_t analysisMisses = 0;
+    std::size_t analysisStores = 0;
+    std::size_t prunedEntries = 0;
+    std::uint64_t prunedBytes = 0;
+};
+
+class SummaryCache {
+public:
+    explicit SummaryCache(std::filesystem::path directory);
+
+    const std::filesystem::path& directory() const noexcept { return directory_; }
+    core::Status load(const std::filesystem::path& artifact, InspectionReport& report,
+                      bool& hit, SummaryCacheStats* stats = nullptr) const;
+    core::Status store(const std::filesystem::path& artifact, const InspectionReport& report,
+                       SummaryCacheStats* stats = nullptr) const;
+    core::Status loadAnalysis(const std::filesystem::path& artifact, std::string_view queryKey,
+                              CombinedSummaryIndex& index, bool& hit,
+                              SummaryCacheStats* stats = nullptr) const;
+    core::Status storeAnalysis(const std::filesystem::path& artifact, std::string_view queryKey,
+                               const CombinedSummaryIndex& index,
+                               SummaryCacheStats* stats = nullptr) const;
+    core::Status prune(const SummaryCachePolicy& policy,
+                       SummaryCacheStats* stats = nullptr) const;
+    core::Status pruneIfNeeded(const SummaryCachePolicy& policy, std::uint64_t intervalSeconds,
+                               SummaryCacheStats* stats = nullptr) const;
+
+    static core::Status contentKey(const std::filesystem::path& artifact, std::string& out);
+
+private:
+    std::filesystem::path directory_;
+};
+
+}  // namespace mosaic::dependency

@@ -55,6 +55,9 @@ struct IncrementalDemandState {
     CombinedSummaryIndex index;
     std::unordered_map<std::string, std::size_t> symbolIndex;
     std::unordered_map<std::string, std::vector<std::size_t>> familyMembers;
+    std::unordered_map<std::string, std::vector<std::string>> forwardReferences;
+    std::unordered_map<std::string, std::vector<std::string>> reverseReferences;
+    std::size_t referenceEdges = 0;
 };
 
 struct RefinementOptions {
@@ -83,6 +86,41 @@ struct RefinementPlan {
     bool truncated = false;
 };
 
+struct CorpusMember {
+    std::string identity;
+    CombinedSummaryIndex summary;
+    double weight = 1.0;
+};
+
+struct CorpusDemandSummary {
+    std::string symbol;
+    std::string family;
+    std::vector<std::string> artifacts;
+    std::size_t runtimeObservedArtifacts = 0;
+    std::size_t directlyReachableArtifacts = 0;
+    std::uint64_t staticReferences = 0;
+    std::uint64_t runtimeHits = 0;
+    double aggregatePriority = 0.0;
+};
+
+struct CorpusFamilySummary {
+    std::string family;
+    std::vector<std::string> symbols;
+    std::vector<std::string> artifacts;
+    std::size_t runtimeObservedArtifacts = 0;
+    std::size_t directlyReachableArtifacts = 0;
+    std::uint64_t staticReferences = 0;
+    std::uint64_t runtimeHits = 0;
+    double score = 0.0;
+};
+
+struct CorpusPlan {
+    std::vector<CorpusDemandSummary> demands;
+    std::vector<CorpusFamilySummary> families;
+    std::vector<std::string> minimizedArtifacts;
+    std::size_t actionableSymbols = 0;
+};
+
 core::Status buildCombinedSummaryIndex(const InspectionReport& report,
                                        std::span<const RuntimeEvidence> runtimeEvidence,
                                        CombinedSummaryIndex& out);
@@ -107,6 +145,10 @@ core::Status initializeIncrementalDemandState(const InspectionReport& report,
                                               std::span<const std::string> supportedSymbols,
                                               bool rapidTypeAnalysis,
                                               IncrementalDemandState& out);
+core::Status initializeIncrementalDemandState(const CombinedSummaryIndex& base,
+                                              IncrementalDemandState& out);
+std::vector<std::string> applySupportedSymbols(IncrementalDemandState& state,
+                                               std::span<const std::string> supportedSymbols);
 std::vector<std::string> applyRuntimeEvidence(IncrementalDemandState& state,
                                               std::span<const RuntimeEvidence> evidence);
 core::Status buildRefinementPlan(const InspectionReport& report,
@@ -114,5 +156,10 @@ core::Status buildRefinementPlan(const InspectionReport& report,
                                  std::span<const std::string> blockers,
                                  RefinementOptions options,
                                  RefinementPlan& out);
+core::Status buildRefinementPlan(const IncrementalDemandState& state,
+                                 std::span<const std::string> blockers,
+                                 RefinementOptions options,
+                                 RefinementPlan& out);
+core::Status buildCorpusPlan(std::span<const CorpusMember> members, CorpusPlan& out);
 
 }  // namespace mosaic::dependency

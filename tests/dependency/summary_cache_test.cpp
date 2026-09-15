@@ -1,0 +1,90 @@
+#include <mosaic/dependency/SummaryCache.h>
+
+#include <cassert>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+namespace md = mosaic::dependency;
+
+int main() {
+    const auto base = std::filesystem::temp_directory_path() / "mosaic-dependency-summary-cache-test";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base);
+    const auto artifact = base / "fixture.bin";
+    { std::ofstream out(artifact, std::ios::binary); out << "mosaic-cache-fixture-v1"; }
+
+    md::InspectionReport source;
+    source.backend = "cache-test";
+    source.root = artifact;
+    md::Image image;
+    image.path = artifact;
+    image.identity = "fixture";
+    image.target = {md::BinaryFormat::DEX, md::Platform::Android, md::Architecture::Arm64};
+    image.dependencies.push_back({"provider", false});
+    image.imports.push_back({"Lapi/Foo;->call()V", "provider", false, 7, 3});
+    image.exports.push_back({"Lapp/Main;"});
+    image.references.push_back({"Lapp/Main;->start()V", "Lapi/Foo;->call()V",
+                                md::ReferenceKind::Call, 5, true});
+    image.typeRelations.push_back({"Lapp/Main;", "Landroid/app/Activity;", false});
+    image.instantiatedTypes.push_back("Lapp/Main;");
+    image.build.minimumOS = md::Version{14, 0, 0};
+    source.images.push_back(image);
+    source.failures.push_back({artifact, "synthetic"});
+
+    md::SummaryCache cache(base / "cache");
+    md::SummaryCacheStats stats;
+    assert(cache.store(artifact, source, &stats));
+    assert(stats.stores == 1);
+    md::InspectionReport loaded;
+    bool hit = false;
+    assert(cache.load(artifact, loaded, hit, &stats));
+    assert(hit && stats.hits == 1);
+    assert(loaded.backend == source.backend && loaded.images.size() == 1);
+    const auto& restored = loaded.images.front();
+    assert(restored.imports.size() == 1 && restored.imports[0].referenceCount == 7);
+    assert(restored.references.size() == 1 && restored.references[0].dynamicDispatch);
+    assert(restored.typeRelations.size() == 1 && restored.instantiatedTypes.size() == 1);
+    assert(restored.build.minimumOS && restored.build.minimumOS->major == 14);
+
+    md::CombinedSummaryIndex analysis;
+    analysis.images.push_back({"fixture", 0, true});
+    md::DemandSummary summary;
+    summary.symbol = "Lapi/Foo;->call()V";
+    summary.consumers = {"fixture"};
+    summary.staticReferences = 7;
+    summary.unresolved = true;
+    summary.actionable = true;
+    summary.directlyReachableFromEntry = true;
+    summary.directEntryDepth = 2;
+    summary.reachableFromEntry = true;
+    summary.entryDepth = 3;
+    summary.family = "Lapi/Foo;";
+    summary.priority = 1234.5;
+    analysis.demands.push_back(summary);
+    assert(cache.storeAnalysis(artifact, "entry=main;rta=0", analysis, &stats));
+    md::CombinedSummaryIndex restoredAnalysis;
+    bool analysisHit = false;
+    assert(cache.loadAnalysis(artifact, "entry=main;rta=0", restoredAnalysis, analysisHit, &stats));
+    assert(analysisHit && stats.analysisHits == 1);
+    assert(restoredAnalysis.demands.size() == 1);
+    assert(restoredAnalysis.demands[0].priority == 1234.5);
+    assert(restoredAnalysis.demands[0].directEntryDepth == 2);
+    assert(restoredAnalysis.demands[0].entryDepth == 3);
+
+    { std::ofstream out(artifact, std::ios::binary | std::ios::trunc); out << "changed"; }
+    loaded = {}; hit = true;
+    assert(cache.load(artifact, loaded, hit, &stats));
+    assert(!hit && stats.misses == 1);
+
+    assert(cache.store(artifact, source, &stats));
+    md::SummaryCachePolicy policy;
+    policy.maximumEntries = 0;
+    policy.maximumBytes = 1;
+    policy.maximumAgeSeconds = 0;
+    assert(cache.prune(policy, &stats));
+    assert(stats.prunedEntries >= 1 && stats.prunedBytes > 0);
+    std::filesystem::remove_all(base, ec);
+    return 0;
+}

@@ -1,6 +1,9 @@
 #include <mosaic/dependency/Analysis.h>
 #include <mosaic/dependency/Engine.h>
+#include <mosaic/dependency/SummaryCache.h>
 
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -318,6 +321,141 @@ void printRefinementText(const md::RefinementPlan& plan) {
   }
 }
 
+std::filesystem::path defaultCacheDirectory() {
+    if (const char* value = std::getenv("MOSAIC_DEPS_CACHE"); value != nullptr && *value != '\0')
+        return value;
+#if defined(_WIN32)
+    if (const char* value = std::getenv("LOCALAPPDATA"); value != nullptr && *value != '\0')
+        return std::filesystem::path(value) / "Mosaic" / "dependency-cache";
+#else
+    if (const char* value = std::getenv("XDG_CACHE_HOME"); value != nullptr && *value != '\0')
+        return std::filesystem::path(value) / "mosaic" / "dependency";
+    if (const char* value = std::getenv("HOME"); value != nullptr && *value != '\0')
+        return std::filesystem::path(value) / ".cache" / "mosaic" / "dependency";
+#endif
+    return std::filesystem::temp_directory_path() / "mosaic-dependency-cache";
+}
+
+mosaic::core::Status inspectArtifact(md::Engine& engine, const std::filesystem::path& artifact,
+                                     bool useCache, const std::filesystem::path& cacheDirectory,
+                                     md::InspectionReport& report, md::SummaryCacheStats& stats) {
+    if (!useCache) return engine.inspect({artifact}, report);
+    md::SummaryCache cache(cacheDirectory);
+    bool hit = false;
+    const auto cacheStatus = cache.load(artifact, report, hit, &stats);
+    if (cacheStatus && hit) return mosaic::core::Status::ok();
+    auto status = engine.inspect({artifact}, report);
+    if (!status) return status;
+    (void)cache.store(artifact, report, &stats);
+    md::SummaryCachePolicy policy;
+    (void)cache.pruneIfNeeded(policy, 20U * 60U, &stats);
+    return status;
+}
+
+void printCacheStats(const md::SummaryCacheStats& stats, const std::filesystem::path& directory) {
+    std::cerr << "dependency-cache path=" << directory.string()
+              << " hits=" << stats.hits << " misses=" << stats.misses
+              << " stores=" << stats.stores
+              << " analysis-hits=" << stats.analysisHits
+              << " analysis-misses=" << stats.analysisMisses
+              << " analysis-stores=" << stats.analysisStores
+              << " pruned=" << stats.prunedEntries
+              << " pruned-bytes=" << stats.prunedBytes << '\n';
+}
+
+std::string analysisQueryKey(std::span<const std::string> entryPoints, bool rapidTypeAnalysis) {
+    std::vector<std::string> normalized(entryPoints.begin(), entryPoints.end());
+    std::sort(normalized.begin(), normalized.end());
+    normalized.erase(std::unique(normalized.begin(), normalized.end()), normalized.end());
+    std::ostringstream key;
+    key << "mosaic-reachability-v3;rta=" << (rapidTypeAnalysis ? 1 : 0);
+    for (const auto& entry : normalized) key << "\nentry=" << entry;
+    return key.str();
+}
+
+mosaic::core::Status loadOrBuildBaseSummary(const md::InspectionReport& report,
+                                            const std::filesystem::path& artifact,
+                                            std::span<const std::string> entryPoints,
+                                            bool rapidTypeAnalysis,
+                                            bool useCache,
+                                            const std::filesystem::path& cacheDirectory,
+                                            md::SummaryCacheStats& stats,
+                                            md::CombinedSummaryIndex& out) {
+    const auto queryKey = analysisQueryKey(entryPoints, rapidTypeAnalysis);
+    if (useCache) {
+        md::SummaryCache cache(cacheDirectory);
+        bool hit = false;
+        const auto status = cache.loadAnalysis(artifact, queryKey, out, hit, &stats);
+        if (status && hit) return mosaic::core::Status::ok();
+    }
+    auto status = md::buildCombinedSummaryIndex(report, std::span<const md::RuntimeEvidence>{},
+                                                entryPoints, std::span<const std::string>{},
+                                                rapidTypeAnalysis, out);
+    if (!status) return status;
+    if (useCache) {
+        md::SummaryCache cache(cacheDirectory);
+        (void)cache.storeAnalysis(artifact, queryKey, out, &stats);
+        md::SummaryCachePolicy policy;
+        (void)cache.pruneIfNeeded(policy, 20U * 60U, &stats);
+    }
+    return status;
+}
+
+mosaic::core::Status applyDynamicPlanningFacts(const md::CombinedSummaryIndex& base,
+                                               std::span<const std::string> supportedSymbols,
+                                               std::span<const md::RuntimeEvidence> evidence,
+                                               md::CombinedSummaryIndex& out) {
+    md::IncrementalDemandState state;
+    auto status = md::initializeIncrementalDemandState(base, state);
+    if (!status) return status;
+    (void)md::applySupportedSymbols(state, supportedSymbols);
+    (void)md::applyRuntimeEvidence(state, evidence);
+    out = std::move(state.index);
+    return mosaic::core::Status::ok();
+}
+
+void printCorpusText(const md::CorpusPlan& plan) {
+    std::cout << "actionable-symbols=" << plan.actionableSymbols
+              << " families=" << plan.families.size()
+              << " minimized-corpus=" << plan.minimizedArtifacts.size() << '\n';
+    std::size_t shown = 0;
+    for (const auto& family : plan.families) {
+        std::cout << family.score << " apps=" << family.artifacts.size()
+                  << " runtime-apps=" << family.runtimeObservedArtifacts
+                  << " direct-apps=" << family.directlyReachableArtifacts
+                  << " symbols=" << family.symbols.size()
+                  << " refs=" << family.staticReferences << ' ' << family.family << '\n';
+        if (++shown == 100) break;
+    }
+    if (!plan.minimizedArtifacts.empty()) {
+        std::cout << "minimized corpus:\n";
+        for (const auto& artifact : plan.minimizedArtifacts) std::cout << "  " << artifact << '\n';
+    }
+}
+
+void printCorpusJson(const md::CorpusPlan& plan) {
+    std::cout << "{\"actionableSymbols\":" << plan.actionableSymbols << ",\"families\":[";
+    for (std::size_t i = 0; i < plan.families.size(); ++i) {
+        if (i) std::cout << ',';
+        const auto& family = plan.families[i];
+        std::cout << "{\"family\":\"" << jsonEscape(family.family)
+                  << "\",\"score\":" << family.score
+                  << ",\"artifactCount\":" << family.artifacts.size()
+                  << ",\"runtimeObservedArtifacts\":" << family.runtimeObservedArtifacts
+                  << ",\"directlyReachableArtifacts\":" << family.directlyReachableArtifacts
+                  << ",\"staticReferences\":" << family.staticReferences
+                  << ",\"runtimeHits\":" << family.runtimeHits
+                  << ",\"symbols\":[";
+        for (std::size_t j = 0; j < family.symbols.size(); ++j) { if (j) std::cout << ','; std::cout << '"' << jsonEscape(family.symbols[j]) << '"'; }
+        std::cout << "],\"artifacts\":[";
+        for (std::size_t j = 0; j < family.artifacts.size(); ++j) { if (j) std::cout << ','; std::cout << '"' << jsonEscape(family.artifacts[j]) << '"'; }
+        std::cout << "]}";
+    }
+    std::cout << "],\"minimizedArtifacts\":[";
+    for (std::size_t i = 0; i < plan.minimizedArtifacts.size(); ++i) { if (i) std::cout << ','; std::cout << '"' << jsonEscape(plan.minimizedArtifacts[i]) << '"'; }
+    std::cout << "]}\n";
+}
+
 void printReportText(const md::InspectionReport &report) {
   std::cout << "backend=" << report.backend
             << " images=" << report.images.size() << '\n';
@@ -337,7 +475,9 @@ void printReportText(const md::InspectionReport &report) {
 void printUsage() {
   std::cerr << "usage: mosaic-deps inspect [--json] <artifact>\n"
                "       mosaic-deps plan [--json] [--trace FILE] [--entry SYMBOL] [--support FILE] [--rta] <artifact>\n"
-               "       mosaic-deps refine [--json] --blocker SYMBOL [--blocker SYMBOL...] [--trace FILE] [--entry SYMBOL] [--support FILE] [--rta] [--depth N] [--budget N] <artifact>\n"
+               "       mosaic-deps refine [--json] --blocker SYMBOL [--blocker SYMBOL...] [--trace FILE] [--entry SYMBOL] [--support FILE] [--rta] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
+               "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
+               "       common cache options: --no-cache --cache-stats\n"
                "       mosaic-deps backends\n";
 }
 } // namespace
@@ -350,10 +490,15 @@ int main(int argc, char **argv) {
   }
   if (argc < 3) { printUsage(); return 2; }
   const std::string_view command = argv[1];
-  if (command != "inspect" && command != "plan" && command != "refine") { printUsage(); return 2; }
+  if (command != "inspect" && command != "plan" && command != "refine" && command != "corpus") {
+    printUsage(); return 2;
+  }
 
   bool json = false;
-  const char *artifact = nullptr;
+  bool useCache = true;
+  bool showCacheStats = false;
+  std::filesystem::path cacheDirectory = defaultCacheDirectory();
+  std::vector<std::filesystem::path> artifacts;
   std::string tracePath;
   std::vector<std::string> entryPoints;
   std::vector<std::string> supportFiles;
@@ -364,23 +509,64 @@ int main(int argc, char **argv) {
   for (int index = 2; index < argc; ++index) {
     const std::string_view arg = argv[index];
     if (arg == "--json" && !json) json = true;
-    else if (arg == "--trace" && command != "inspect" && index + 1 < argc) tracePath = argv[++index];
-    else if (arg == "--entry" && command != "inspect" && index + 1 < argc) entryPoints.emplace_back(argv[++index]);
+    else if (arg == "--no-cache") useCache = false;
+    else if (arg == "--cache-stats") showCacheStats = true;
+    else if (arg == "--cache" && index + 1 < argc) cacheDirectory = argv[++index];
+    else if (arg == "--trace" && command != "inspect" && command != "corpus" && index + 1 < argc) tracePath = argv[++index];
+    else if (arg == "--entry" && command != "inspect" && command != "corpus" && index + 1 < argc) entryPoints.emplace_back(argv[++index]);
     else if (arg == "--support" && command != "inspect" && index + 1 < argc) supportFiles.emplace_back(argv[++index]);
-    else if (arg == "--rta" && command != "inspect") rapidTypeAnalysis = true;
+    else if (arg == "--rta" && command != "inspect" && command != "corpus") rapidTypeAnalysis = true;
     else if (arg == "--blocker" && command == "refine" && index + 1 < argc) blockers.emplace_back(argv[++index]);
     else if (arg == "--depth" && command == "refine" && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--budget" && command == "refine" && index + 1 < argc) refinementBudget = static_cast<std::size_t>(std::stoull(argv[++index]));
-    else if (artifact == nullptr) artifact = argv[index];
-    else { printUsage(); return 2; }
+    else if (!arg.empty() && arg.front() == '-') { printUsage(); return 2; }
+    else artifacts.emplace_back(argv[index]);
   }
-  if (artifact == nullptr) { printUsage(); return 2; }
+  if (artifacts.empty() || (command != "corpus" && artifacts.size() != 1)) { printUsage(); return 2; }
+
+  std::vector<std::string> supportedSymbols;
+  for (const auto& supportPath : supportFiles) {
+    auto symbols = loadSymbols(supportPath);
+    if (symbols.empty()) {
+      std::ifstream probe(supportPath);
+      if (!probe) { std::cerr << "mosaic-deps: cannot read support file\n"; return 1; }
+    }
+    supportedSymbols.insert(supportedSymbols.end(), symbols.begin(), symbols.end());
+  }
+
+  md::SummaryCacheStats cacheStats;
+  if (command == "corpus") {
+    std::vector<md::CorpusMember> members;
+    members.reserve(artifacts.size());
+    for (const auto& artifact : artifacts) {
+      md::InspectionReport report;
+      auto status = inspectArtifact(engine, artifact, useCache, cacheDirectory, report, cacheStats);
+      if (!status) { std::cerr << "mosaic-deps: " << artifact.string() << ": " << status.message << '\n'; return 1; }
+      md::CorpusMember member;
+      member.identity = artifact.lexically_normal().string();
+      md::CombinedSummaryIndex baseSummary;
+      status = loadOrBuildBaseSummary(report, artifact, std::span<const std::string>{}, false,
+                                      useCache, cacheDirectory, cacheStats, baseSummary);
+      if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+      status = applyDynamicPlanningFacts(baseSummary, supportedSymbols,
+                                         std::span<const md::RuntimeEvidence>{}, member.summary);
+      if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+      members.push_back(std::move(member));
+    }
+    md::CorpusPlan plan;
+    auto status = md::buildCorpusPlan(members, plan);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+    if (json) printCorpusJson(plan); else printCorpusText(plan);
+    if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
+    return 0;
+  }
 
   md::InspectionReport report;
-  auto status = engine.inspect({artifact}, report);
+  auto status = inspectArtifact(engine, artifacts.front(), useCache, cacheDirectory, report, cacheStats);
   if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
   if (command == "inspect") {
     if (json) printReportJson(report); else printReportText(report);
+    if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
     return 0;
   }
 
@@ -392,18 +578,12 @@ int main(int argc, char **argv) {
       if (!probe) { std::cerr << "mosaic-deps: cannot read trace file\n"; return 1; }
     }
   }
-  std::vector<std::string> supportedSymbols;
-  for (const auto& supportPath : supportFiles) {
-    auto symbols = loadSymbols(supportPath);
-    if (symbols.empty()) {
-      std::ifstream probe(supportPath);
-      if (!probe) { std::cerr << "mosaic-deps: cannot read support file\n"; return 1; }
-    }
-    supportedSymbols.insert(supportedSymbols.end(), symbols.begin(), symbols.end());
-  }
-  md::CombinedSummaryIndex index;
-  status = md::buildCombinedSummaryIndex(report, evidence, entryPoints, supportedSymbols,
-                                         rapidTypeAnalysis, index);
+  md::CombinedSummaryIndex baseSummary;
+  status = loadOrBuildBaseSummary(report, artifacts.front(), entryPoints, rapidTypeAnalysis,
+                                  useCache, cacheDirectory, cacheStats, baseSummary);
+  if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+  md::CombinedSummaryIndex summary;
+  status = applyDynamicPlanningFacts(baseSummary, supportedSymbols, evidence, summary);
   if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
   if (command == "refine") {
     if (blockers.empty()) { std::cerr << "mosaic-deps: refine requires at least one --blocker\n"; return 2; }
@@ -411,11 +591,12 @@ int main(int argc, char **argv) {
     options.maximumDepth = refinementDepth;
     options.maximumSymbols = refinementBudget;
     md::RefinementPlan refinement;
-    status = md::buildRefinementPlan(report, index, blockers, options, refinement);
+    status = md::buildRefinementPlan(report, summary, blockers, options, refinement);
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
     if (json) printRefinementJson(refinement); else printRefinementText(refinement);
-    return 0;
+  } else {
+    if (json) printPlanJson(summary); else printPlanText(summary);
   }
-  if (json) printPlanJson(index); else printPlanText(index);
+  if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
   return 0;
 }

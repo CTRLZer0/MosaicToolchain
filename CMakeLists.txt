@@ -9,6 +9,7 @@ add_library(mosaic_dependency_engine
     src/core/src/Status.cpp
     src/dependency/src/Model.cpp
     src/dependency/src/Analysis.cpp
+    src/dependency/src/SummaryCache.cpp
     src/dependency/src/Engine.cpp
     src/dependency/src/ObjCABICatalog.cpp
     src/dependency/src/HeaderProbeBackend.cpp
@@ -52,6 +53,14 @@ if(MOSAIC_TOOLCHAIN_BUILD_TESTS)
     add_executable(mosaic_dependency_macho_test tests/dependency/macho_backend_test.cpp)
     target_link_libraries(mosaic_dependency_macho_test PRIVATE Mosaic::DependencyEngine)
     add_test(NAME dependency.macho COMMAND mosaic_dependency_macho_test)
+
+    add_executable(mosaic_dependency_analysis_test tests/dependency/analysis_test.cpp)
+    target_link_libraries(mosaic_dependency_analysis_test PRIVATE Mosaic::DependencyEngine)
+    add_test(NAME dependency.analysis COMMAND mosaic_dependency_analysis_test)
+
+    add_executable(mosaic_dependency_summary_cache_test tests/dependency/summary_cache_test.cpp)
+    target_link_libraries(mosaic_dependency_summary_cache_test PRIVATE Mosaic::DependencyEngine)
+    add_test(NAME dependency.summary-cache COMMAND mosaic_dependency_summary_cache_test)
 
     add_executable(mosaic_dependency_objc_abi_test tests/dependency/objc_abi_catalog_test.cpp)
     target_link_libraries(mosaic_dependency_objc_abi_test PRIVATE Mosaic::DependencyEngine)

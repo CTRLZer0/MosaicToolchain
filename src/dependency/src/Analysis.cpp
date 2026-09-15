@@ -283,7 +283,55 @@ core::Status initializeIncrementalDemandState(const InspectionReport& report,
                                             rapidTypeAnalysis, out.index);
     if (!status) return status;
     rebuildIncrementalLookup(out);
+    for (const auto& image : report.images) {
+        for (const auto& edge : image.references) {
+            if (edge.from.empty() || edge.to.empty() || edge.kind == ReferenceKind::Unknown) continue;
+            out.forwardReferences[edge.from].push_back(edge.to);
+            out.reverseReferences[edge.to].push_back(edge.from);
+            ++out.referenceEdges;
+        }
+    }
+    for (auto* graph : {&out.forwardReferences, &out.reverseReferences}) {
+        for (auto& [_, targets] : *graph) {
+            std::sort(targets.begin(), targets.end());
+            targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+        }
+    }
     return core::Status::ok();
+}
+
+core::Status initializeIncrementalDemandState(const CombinedSummaryIndex& base,
+                                              IncrementalDemandState& out) {
+    out = {};
+    out.index = base;
+    rebuildIncrementalLookup(out);
+    return core::Status::ok();
+}
+
+std::vector<std::string> applySupportedSymbols(IncrementalDemandState& state,
+                                               std::span<const std::string> supportedSymbols) {
+    std::vector<std::string> changed;
+    changed.reserve(supportedSymbols.size());
+    for (const auto& symbol : supportedSymbols) {
+        const auto found = state.symbolIndex.find(symbol);
+        if (found == state.symbolIndex.end()) continue;
+        auto& demand = state.index.demands[found->second];
+        if (demand.runtimeSupported && !demand.actionable) continue;
+        demand.runtimeSupported = true;
+        demand.actionable = false;
+        demand.priority = priorityFor(demand);
+        changed.push_back(symbol);
+    }
+    if (!changed.empty()) {
+        std::sort(state.index.demands.begin(), state.index.demands.end(), [](const auto& lhs, const auto& rhs) {
+            if (lhs.priority != rhs.priority) return lhs.priority > rhs.priority;
+            return lhs.symbol < rhs.symbol;
+        });
+        rebuildIncrementalLookup(state);
+        std::sort(changed.begin(), changed.end());
+        changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
+    }
+    return changed;
 }
 
 std::vector<std::string> applyRuntimeEvidence(IncrementalDemandState& state,
@@ -337,8 +385,7 @@ std::vector<std::string> applyRuntimeEvidence(IncrementalDemandState& state,
     return changed;
 }
 
-core::Status buildRefinementPlan(const InspectionReport& report,
-                                 const CombinedSummaryIndex& summary,
+core::Status buildRefinementPlan(const IncrementalDemandState& state,
                                  std::span<const std::string> blockers,
                                  RefinementOptions options,
                                  RefinementPlan& out) {
@@ -349,19 +396,8 @@ core::Status buildRefinementPlan(const InspectionReport& report,
     }
 
     std::unordered_map<std::string, const DemandSummary*> demandBySymbol;
-    demandBySymbol.reserve(summary.demands.size());
-    for (const auto& demand : summary.demands) demandBySymbol.emplace(demand.symbol, &demand);
-
-    std::unordered_map<std::string, std::vector<std::string>> forward;
-    std::unordered_map<std::string, std::vector<std::string>> reverse;
-    for (const auto& image : report.images) {
-        for (const auto& edge : image.references) {
-            if (edge.from.empty() || edge.to.empty() || edge.kind == ReferenceKind::Unknown) continue;
-            forward[edge.from].push_back(edge.to);
-            reverse[edge.to].push_back(edge.from);
-            ++out.traversedEdges;
-        }
-    }
+    demandBySymbol.reserve(state.index.demands.size());
+    for (const auto& demand : state.index.demands) demandBySymbol.emplace(demand.symbol, &demand);
 
     std::unordered_map<std::string, std::size_t> nodeIndex;
     auto addNode = [&](std::string_view symbol, std::size_t distance, bool blocker,
@@ -413,6 +449,7 @@ core::Status buildRefinementPlan(const InspectionReport& report,
             const auto edges = graph.find(current);
             if (edges == graph.end()) continue;
             for (const auto& target : edges->second) {
+                ++out.traversedEdges;
                 const std::size_t nextDepth = depth + 1U;
                 const auto previous = best.find(target);
                 if (previous != best.end() && previous->second <= nextDepth) continue;
@@ -422,8 +459,8 @@ core::Status buildRefinementPlan(const InspectionReport& report,
             }
         }
     };
-    if (options.includeCallers) traverse(reverse, true);
-    if (options.includeCallees) traverse(forward, false);
+    if (options.includeCallers) traverse(state.reverseReferences, true);
+    if (options.includeCallees) traverse(state.forwardReferences, false);
 
     if (options.includeFamily) {
         std::unordered_set<std::string> blockerFamilies;
@@ -433,7 +470,7 @@ core::Status buildRefinementPlan(const InspectionReport& report,
             else
                 blockerFamilies.insert(familyOf(root));
         }
-        for (const auto& demand : summary.demands) {
+        for (const auto& demand : state.index.demands) {
             if (!blockerFamilies.contains(demand.family)) continue;
             addNode(demand.symbol, 1U, false, false, false, true);
         }
@@ -453,6 +490,145 @@ core::Status buildRefinementPlan(const InspectionReport& report,
         const double rp = right == demandBySymbol.end() ? 0.0 : right->second->priority;
         return lp == rp ? lhs < rhs : lp > rp;
     });
+    return core::Status::ok();
+}
+
+core::Status buildRefinementPlan(const InspectionReport& report,
+                                 const CombinedSummaryIndex& summary,
+                                 std::span<const std::string> blockers,
+                                 RefinementOptions options,
+                                 RefinementPlan& out) {
+    IncrementalDemandState state;
+    state.index = summary;
+    rebuildIncrementalLookup(state);
+    for (const auto& image : report.images) {
+        for (const auto& edge : image.references) {
+            if (edge.from.empty() || edge.to.empty() || edge.kind == ReferenceKind::Unknown) continue;
+            state.forwardReferences[edge.from].push_back(edge.to);
+            state.reverseReferences[edge.to].push_back(edge.from);
+            ++state.referenceEdges;
+        }
+    }
+    return buildRefinementPlan(state, blockers, options, out);
+}
+
+core::Status buildCorpusPlan(std::span<const CorpusMember> members, CorpusPlan& out) {
+    out = {};
+    struct MutableDemand {
+        CorpusDemandSummary summary;
+        std::unordered_set<std::string> runtimeArtifacts;
+        std::unordered_set<std::string> directArtifacts;
+    };
+    std::unordered_map<std::string, MutableDemand> demands;
+    std::unordered_map<std::string, std::unordered_set<std::string>> memberSymbols;
+    for (const auto& member : members) {
+        if (member.identity.empty())
+            return core::Status::error(core::StatusCode::InvalidArgument,
+                                       "corpus member identity must not be empty");
+        if (!(member.weight > 0.0) || !std::isfinite(member.weight))
+            return core::Status::error(core::StatusCode::InvalidArgument,
+                                       "corpus member weight must be finite and positive");
+        auto& symbols = memberSymbols[member.identity];
+        for (const auto& demand : member.summary.demands) {
+            if (!demand.actionable) continue;
+            symbols.insert(demand.symbol);
+            auto& item = demands[demand.symbol];
+            item.summary.symbol = demand.symbol;
+            item.summary.family = demand.family;
+            if (std::find(item.summary.artifacts.begin(), item.summary.artifacts.end(), member.identity) ==
+                item.summary.artifacts.end()) item.summary.artifacts.push_back(member.identity);
+            item.summary.staticReferences += demand.staticReferences;
+            item.summary.runtimeHits += demand.runtimeHits;
+            item.summary.aggregatePriority += demand.priority * member.weight;
+            if (demand.runtimeHits != 0) item.runtimeArtifacts.insert(member.identity);
+            if (demand.directlyReachableFromEntry) item.directArtifacts.insert(member.identity);
+        }
+    }
+    out.actionableSymbols = demands.size();
+    out.demands.reserve(demands.size());
+    for (auto& [_, item] : demands) {
+        std::sort(item.summary.artifacts.begin(), item.summary.artifacts.end());
+        item.summary.runtimeObservedArtifacts = item.runtimeArtifacts.size();
+        item.summary.directlyReachableArtifacts = item.directArtifacts.size();
+        out.demands.push_back(std::move(item.summary));
+    }
+    std::sort(out.demands.begin(), out.demands.end(), [](const auto& lhs, const auto& rhs) {
+        if (lhs.aggregatePriority != rhs.aggregatePriority) return lhs.aggregatePriority > rhs.aggregatePriority;
+        if (lhs.artifacts.size() != rhs.artifacts.size()) return lhs.artifacts.size() > rhs.artifacts.size();
+        return lhs.symbol < rhs.symbol;
+    });
+
+    struct MutableFamily {
+        CorpusFamilySummary summary;
+        std::unordered_set<std::string> artifacts;
+        std::unordered_set<std::string> runtimeArtifacts;
+        std::unordered_set<std::string> directArtifacts;
+        double aggregatePriority = 0.0;
+    };
+    std::unordered_map<std::string, MutableFamily> families;
+    for (const auto& demand : out.demands) {
+        auto& family = families[demand.family];
+        family.summary.family = demand.family;
+        family.summary.symbols.push_back(demand.symbol);
+        family.summary.staticReferences += demand.staticReferences;
+        family.summary.runtimeHits += demand.runtimeHits;
+        family.aggregatePriority += demand.aggregatePriority;
+        for (const auto& artifact : demand.artifacts) family.artifacts.insert(artifact);
+        if (const auto source = demands.find(demand.symbol); source != demands.end()) {
+            family.runtimeArtifacts.insert(source->second.runtimeArtifacts.begin(), source->second.runtimeArtifacts.end());
+            family.directArtifacts.insert(source->second.directArtifacts.begin(), source->second.directArtifacts.end());
+        }
+    }
+    out.families.reserve(families.size());
+    for (auto& [_, family] : families) {
+        family.summary.artifacts.assign(family.artifacts.begin(), family.artifacts.end());
+        std::sort(family.summary.artifacts.begin(), family.summary.artifacts.end());
+        std::sort(family.summary.symbols.begin(), family.summary.symbols.end());
+        family.summary.runtimeObservedArtifacts = family.runtimeArtifacts.size();
+        family.summary.directlyReachableArtifacts = family.directArtifacts.size();
+        family.summary.score = family.aggregatePriority +
+            static_cast<double>(family.summary.artifacts.size()) * 5000.0 +
+            static_cast<double>(family.summary.runtimeObservedArtifacts) * 15000.0 +
+            static_cast<double>(family.summary.directlyReachableArtifacts) * 7500.0 +
+            100.0 * std::log2(static_cast<double>(family.summary.staticReferences) + 1.0);
+        out.families.push_back(std::move(family.summary));
+    }
+    std::sort(out.families.begin(), out.families.end(), [](const auto& lhs, const auto& rhs) {
+        if (lhs.score != rhs.score) return lhs.score > rhs.score;
+        if (lhs.artifacts.size() != rhs.artifacts.size()) return lhs.artifacts.size() > rhs.artifacts.size();
+        return lhs.family < rhs.family;
+    });
+
+    std::unordered_set<std::string> uncovered;
+    for (const auto& [_, symbols] : memberSymbols) uncovered.insert(symbols.begin(), symbols.end());
+    std::unordered_set<std::string> selected;
+    while (!uncovered.empty()) {
+        const CorpusMember* best = nullptr;
+        std::size_t bestGain = 0;
+        double bestWeightedGain = 0.0;
+        for (const auto& member : members) {
+            if (selected.contains(member.identity)) continue;
+            const auto found = memberSymbols.find(member.identity);
+            if (found == memberSymbols.end()) continue;
+            std::size_t gain = 0;
+            double weightedGain = 0.0;
+            for (const auto& symbol : found->second) {
+                if (!uncovered.contains(symbol)) continue;
+                ++gain;
+                const auto demand = demands.find(symbol);
+                if (demand != demands.end()) weightedGain += demand->second.summary.aggregatePriority;
+            }
+            if (gain > bestGain || (gain == bestGain && weightedGain > bestWeightedGain) ||
+                (gain == bestGain && weightedGain == bestWeightedGain && best != nullptr && member.identity < best->identity)) {
+                best = &member; bestGain = gain; bestWeightedGain = weightedGain;
+            }
+        }
+        if (best == nullptr || bestGain == 0) break;
+        selected.insert(best->identity);
+        out.minimizedArtifacts.push_back(best->identity);
+        const auto& symbols = memberSymbols[best->identity];
+        for (const auto& symbol : symbols) uncovered.erase(symbol);
+    }
     return core::Status::ok();
 }
 

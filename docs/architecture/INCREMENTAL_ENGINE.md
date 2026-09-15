@@ -38,3 +38,13 @@ This follows the ThinLTO split between cheap per-module summaries and a global
 combined index: local parse work is reused independently and only the global view
 is recomposed. The next storage tier should reduce cold-population cost by pairing
 path/stat or intrinsic binary identities with the strong content-addressed cache.
+
+### Deterministic frontier parallelism
+
+Closure expansion is breadth-first and deterministic. A backend may parse a newly discovered
+frontier concurrently, but results are merged in discovery order so scheduler timing never changes
+the normalized report or its projection keys. `InspectionRequest::maximumParallelism` controls the
+upper bound; zero enables a conservative auto policy, while `mosaic-deps --jobs N` is an explicit
+override. Auto mode accounts for aggregate frontier bytes because binary parsing and callsite scans
+can become memory-bandwidth bound; small frontiers stay sequential instead of paying thread/cache
+contention for no useful latency reduction.

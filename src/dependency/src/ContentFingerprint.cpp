@@ -8,6 +8,7 @@
 #include <sstream>
 #include <span>
 #include <system_error>
+#include <vector>
 
 #if defined(__APPLE__) && !defined(MOSAIC_FORCE_PORTABLE_SHA256)
 #include <CommonCrypto/CommonDigest.h>
@@ -109,7 +110,9 @@ core::Status fingerprintArtifact(const std::filesystem::path& artifact, std::str
 #endif
     update(domainSalt.data(),domainSalt.size());
     if(includeNormalizedPath){const auto path=normalizedAbsolutePath(artifact).generic_string();update(path.data(),path.size());}
-    std::array<char,1024U*1024U> buffer{}; std::uint64_t total=0;
+    // Keep the streaming buffer off the stack: worker threads can have much
+    // smaller stacks than the process main thread.
+    std::vector<char> buffer(1024U * 1024U); std::uint64_t total=0;
     while(input){input.read(buffer.data(),static_cast<std::streamsize>(buffer.size()));const auto got=input.gcount();if(got>0){update(buffer.data(),static_cast<std::size_t>(got));total+=static_cast<std::uint64_t>(got);}}
     if(!input.eof())return ioError("failed while fingerprinting dependency artifact");
     std::array<std::uint8_t,32> digest{};

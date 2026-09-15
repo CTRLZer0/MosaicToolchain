@@ -340,13 +340,15 @@ std::filesystem::path defaultCacheDirectory() {
 
 mosaic::core::Status inspectArtifact(md::Engine& engine, const std::filesystem::path& artifact,
                                      bool useCache, const std::filesystem::path& cacheDirectory,
-                                     md::InspectionReport& report, md::SummaryCacheStats& stats) {
-    if (!useCache) return engine.inspect({artifact}, report);
+                                     std::size_t maximumParallelism, md::InspectionReport& report,
+                                     md::SummaryCacheStats& stats) {
+    md::InspectionRequest request{artifact};
+    request.maximumParallelism = maximumParallelism;
+    if (!useCache) return engine.inspect(request, report);
     md::SummaryCache cache(cacheDirectory);
     bool hit = false;
     const auto cacheStatus = cache.load(artifact, report, hit, &stats);
     if (cacheStatus && hit) return mosaic::core::Status::ok();
-    md::InspectionRequest request{artifact};
     request.incrementalCacheDirectory = cacheDirectory;
     request.cacheStats = &stats;
     auto status = engine.inspect(request, report);
@@ -402,6 +404,7 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
                                              bool rapidTypeAnalysis,
                                              bool useCache,
                                              const std::filesystem::path& cacheDirectory,
+                                             std::size_t maximumParallelism,
                                              md::SummaryCacheStats& stats,
                                              PlanningBase& out) {
     out = {};
@@ -430,6 +433,7 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
         md::InspectionRequest request{artifact};
         request.incrementalCacheDirectory = cacheDirectory;
         request.cacheStats = &stats;
+        request.maximumParallelism = maximumParallelism;
         status = engine.inspect(request, report);
         if (!status) return status;
         if (useCache) (void)cache.storeByKey(artifactKey, report, &stats);
@@ -540,7 +544,7 @@ void printUsage() {
                "       mosaic-deps plan [--json] [--trace FILE] [--entry SYMBOL] [--support FILE] [--rta] <artifact>\n"
                "       mosaic-deps refine [--json] --blocker SYMBOL [--blocker SYMBOL...] [--trace FILE] [--entry SYMBOL] [--support FILE] [--rta] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
-               "       common cache options: --no-cache --cache-stats\n"
+               "       common options: --no-cache --cache-stats --jobs N\n"
                "       mosaic-deps backends\n";
 }
 } // namespace
@@ -569,12 +573,14 @@ int main(int argc, char **argv) {
   bool rapidTypeAnalysis = false;
   std::size_t refinementDepth = 4;
   std::size_t refinementBudget = 4096;
+  std::size_t maximumParallelism = 0;
   for (int index = 2; index < argc; ++index) {
     const std::string_view arg = argv[index];
     if (arg == "--json" && !json) json = true;
     else if (arg == "--no-cache") useCache = false;
     else if (arg == "--cache-stats") showCacheStats = true;
     else if (arg == "--cache" && index + 1 < argc) cacheDirectory = argv[++index];
+    else if (arg == "--jobs" && index + 1 < argc) maximumParallelism = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--trace" && command != "inspect" && command != "corpus" && index + 1 < argc) tracePath = argv[++index];
     else if (arg == "--entry" && command != "inspect" && command != "corpus" && index + 1 < argc) entryPoints.emplace_back(argv[++index]);
     else if (arg == "--support" && command != "inspect" && index + 1 < argc) supportFiles.emplace_back(argv[++index]);
@@ -605,7 +611,7 @@ int main(int argc, char **argv) {
     for (const auto& artifact : artifacts) {
       PlanningBase base;
       auto status = loadOrBuildPlanningBase(engine, artifact, std::span<const std::string>{}, false,
-                                            useCache, cacheDirectory, cacheStats, base);
+                                            useCache, cacheDirectory, maximumParallelism, cacheStats, base);
       if (!status) { std::cerr << "mosaic-deps: " << artifact.string() << ": " << status.message << '\n'; return 1; }
       applyDynamicPlanningFacts(base.state, supportedSymbols, std::span<const md::RuntimeEvidence>{});
       md::materializeIncrementalDemandOrder(base.state);
@@ -624,7 +630,8 @@ int main(int argc, char **argv) {
 
   if (command == "inspect") {
     md::InspectionReport report;
-    auto status = inspectArtifact(engine, artifacts.front(), useCache, cacheDirectory, report, cacheStats);
+    auto status = inspectArtifact(engine, artifacts.front(), useCache, cacheDirectory, maximumParallelism,
+                                  report, cacheStats);
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
     if (json) printReportJson(report); else printReportText(report);
     if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
@@ -641,7 +648,7 @@ int main(int argc, char **argv) {
   }
   PlanningBase base;
   auto status = loadOrBuildPlanningBase(engine, artifacts.front(), entryPoints, rapidTypeAnalysis,
-                                        useCache, cacheDirectory, cacheStats, base);
+                                        useCache, cacheDirectory, maximumParallelism, cacheStats, base);
   if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
   applyDynamicPlanningFacts(base.state, supportedSymbols, evidence);
   if (command == "refine") {

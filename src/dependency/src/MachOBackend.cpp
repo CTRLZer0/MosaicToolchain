@@ -2,12 +2,14 @@
 #include <mosaic/dependency/SummaryCache.h>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cstddef>
 #include <filesystem>
 #include <map>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -169,6 +171,58 @@ core::Status loadOrParseImage(const std::filesystem::path& path,
   return core::Status::ok();
 }
 
+
+struct ImageLoadResult {
+  core::Status status;
+  Image image;
+  SummaryCacheStats stats;
+};
+
+std::vector<ImageLoadResult> loadImagesParallel(
+    const std::vector<std::filesystem::path>& paths, Architecture architecture,
+    const InspectionRequest& request) {
+  std::vector<ImageLoadResult> results(paths.size());
+  if (paths.empty()) return results;
+  std::size_t workers = request.maximumParallelism;
+  if (workers == 0U) {
+    // Parsing large binaries is often memory-bandwidth heavy. Auto mode only
+    // introduces concurrency when a frontier has enough aggregate work to
+    // amortize thread/cache contention; explicit --jobs always wins.
+    constexpr std::uint64_t kBytesPerAutoWorker = 64ULL * 1024ULL * 1024ULL;
+    std::uint64_t totalBytes = 0U;
+    for (const auto& path : paths) {
+      std::error_code ec;
+      const auto size = std::filesystem::file_size(path, ec);
+      if (!ec) totalBytes += static_cast<std::uint64_t>(size);
+    }
+    const auto hardware = std::max(1U, std::thread::hardware_concurrency());
+    const auto useful = std::max<std::uint64_t>(1U,
+        (totalBytes + kBytesPerAutoWorker - 1U) / kBytesPerAutoWorker);
+    workers = std::min<std::size_t>({paths.size(), static_cast<std::size_t>(hardware),
+                                     static_cast<std::size_t>(useful), 4U});
+  }
+  workers = std::max<std::size_t>(1U, std::min(workers, paths.size()));
+  std::atomic<std::size_t> next{0U};
+  std::vector<std::jthread> threads;
+  threads.reserve(workers);
+  for (std::size_t worker = 0; worker < workers; ++worker) {
+    threads.emplace_back([&] {
+      for (;;) {
+        const auto index = next.fetch_add(1U, std::memory_order_relaxed);
+        if (index >= paths.size()) break;
+        InspectionRequest localRequest = request;
+        localRequest.cacheStats = request.cacheStats != nullptr ? &results[index].stats : nullptr;
+        results[index].status = loadOrParseImage(paths[index], architecture, localRequest,
+                                                 results[index].image);
+      }
+    });
+  }
+  // Join before returning: moving `results` while workers still hold references
+  // to its elements would race with writes into the moved-from allocation.
+  threads.clear();
+  return results;
+}
+
 bool looksLikeMachO(std::span<const std::byte> prefix) {
   if (prefix.size() < 4U)
     return false;
@@ -242,59 +296,64 @@ public:
 
     std::map<std::filesystem::path, std::size_t> indexes;
     indexes.emplace(*root, 0U);
-    for (std::size_t next = 0U;
-         request.expandClosure && next < inspected.images.size(); ++next) {
-      const auto dependencies = inspected.images[next].dependencies;
-      for (const auto &dependency : dependencies) {
-        const auto resolution = resolveDependency(
-            inspected.images[next], dependency.name, executableDirectory);
-        for (const auto& probe : resolution.probes) {
-          std::error_code probeError;
-          const bool present = std::filesystem::is_regular_file(probe, probeError) && !probeError;
-          inspected.inputs.push_back({probe, present ? InputObservationKind::File
-                                                     : InputObservationKind::MissingFile});
-        }
-        if (resolution.external)
-          continue;
-        if (!resolution.path.has_value()) {
-          if (!dependency.weak) {
-            inspected.failures.push_back(
-                {inspected.images[next].path,
-                 "required Mach-O dependency could not be resolved: " +
-                     dependency.name});
+    std::size_t frontierBegin = 0U;
+    while (request.expandClosure && frontierBegin < inspected.images.size()) {
+      const std::size_t frontierEnd = inspected.images.size();
+      std::vector<std::filesystem::path> pending;
+      std::map<std::filesystem::path, bool> scheduled;
+      for (std::size_t next = frontierBegin; next < frontierEnd; ++next) {
+        const auto dependencies = inspected.images[next].dependencies;
+        for (const auto &dependency : dependencies) {
+          const auto resolution = resolveDependency(
+              inspected.images[next], dependency.name, executableDirectory);
+          for (const auto& probe : resolution.probes) {
+            std::error_code probeError;
+            const bool present = std::filesystem::is_regular_file(probe, probeError) && !probeError;
+            inspected.inputs.push_back({probe, present ? InputObservationKind::File
+                                                       : InputObservationKind::MissingFile});
           }
-          continue;
+          if (resolution.external) continue;
+          if (!resolution.path.has_value()) {
+            if (!dependency.weak) {
+              inspected.failures.push_back(
+                  {inspected.images[next].path,
+                   "required Mach-O dependency could not be resolved: " + dependency.name});
+            }
+            continue;
+          }
+          if (indexes.contains(*resolution.path) || scheduled.contains(*resolution.path)) continue;
+          scheduled.emplace(*resolution.path, true);
+          pending.push_back(*resolution.path);
         }
-        if (indexes.contains(*resolution.path))
-          continue;
-        if (inspected.images.size() >= request.maximumImages) {
-          return core::Status::error(
-              core::StatusCode::ResourceExhausted,
-              "Mach-O dependency closure exceeds maximumImages");
-        }
+      }
 
-        Image child;
-        status = loadOrParseImage(*resolution.path, rootArchitecture, request, child);
-        if (!status) {
-          inspected.failures.push_back({*resolution.path, status.message});
+      auto results = loadImagesParallel(pending, rootArchitecture, request);
+      for (std::size_t i = 0; i < pending.size(); ++i) {
+        if (request.cacheStats != nullptr) request.cacheStats->merge(results[i].stats);
+        if (!results[i].status) {
+          inspected.failures.push_back({pending[i], results[i].status.message});
           continue;
         }
-        if (rootPlatform != Platform::Unknown &&
-            child.target.platform != Platform::Unknown &&
+        auto &child = results[i].image;
+        if (rootPlatform != Platform::Unknown && child.target.platform != Platform::Unknown &&
             child.target.platform != rootPlatform) {
           inspected.failures.push_back(
-              {*resolution.path, "Mach-O dependency platform is incompatible "
-                                 "with the root image"});
+              {pending[i], "Mach-O dependency platform is incompatible with the root image"});
           continue;
         }
+        if (inspected.images.size() >= request.maximumImages) {
+          return core::Status::error(core::StatusCode::ResourceExhausted,
+                                     "Mach-O dependency closure exceeds maximumImages");
+        }
         const std::size_t index = inspected.images.size();
-        indexes.emplace(*resolution.path, index);
+        indexes.emplace(pending[i], index);
         inspected.images.push_back(std::move(child));
         if (!inspected.images.back().importsComplete) {
           inspected.failures.push_back(
               {inspected.images.back().path, inspected.images.back().importDiagnostic});
         }
       }
+      frontierBegin = frontierEnd;
     }
 
     report = std::move(inspected);

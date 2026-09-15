@@ -175,6 +175,9 @@ struct InspectionRequest {
     // unchanged members when only part of a dependency closure changes.
     std::filesystem::path incrementalCacheDirectory;
     SummaryCacheStats* cacheStats = nullptr;
+    // 0 selects an implementation-defined hardware-concurrency default.
+    // Backends should preserve deterministic output order regardless of this value.
+    std::size_t maximumParallelism = 0;
 };
 
 struct InspectionReport {

@@ -40,6 +40,17 @@ struct SummaryCacheStats {
     std::size_t inputValidationMisses = 0;
     std::size_t prunedEntries = 0;
     std::uint64_t prunedBytes = 0;
+
+    void merge(const SummaryCacheStats& other) noexcept {
+        hits += other.hits; misses += other.misses; stores += other.stores;
+        analysisHits += other.analysisHits; analysisMisses += other.analysisMisses; analysisStores += other.analysisStores;
+        stateHits += other.stateHits; stateMisses += other.stateMisses; stateStores += other.stateStores;
+        semanticStateHits += other.semanticStateHits; semanticStateMisses += other.semanticStateMisses; semanticStateStores += other.semanticStateStores;
+        imageHits += other.imageHits; imageMisses += other.imageMisses; imageStores += other.imageStores;
+        fingerprintMetadataHits += other.fingerprintMetadataHits; fingerprintHashes += other.fingerprintHashes;
+        fingerprintBytes += other.fingerprintBytes; inputValidationHits += other.inputValidationHits; inputValidationMisses += other.inputValidationMisses;
+        prunedEntries += other.prunedEntries; prunedBytes += other.prunedBytes;
+    }
 };
 
 class SummaryCache {

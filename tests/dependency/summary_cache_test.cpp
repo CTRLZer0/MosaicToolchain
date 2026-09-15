@@ -146,8 +146,10 @@ int main() {
     assert(cache.loadStateByKey(artifactKey, "entry=main;rta=0", restoredState, stateHit, &stats));
     assert(stateHit && stats.stateHits == 1);
     assert(restoredState.referenceEdges == 1);
-    assert(restoredState.forwardReferences.at("Lapp/Main;->start()V").front() == "Lapi/Foo;->call()V");
-    assert(restoredState.reverseReferences.at("Lapi/Foo;->call()V").front() == "Lapp/Main;->start()V");
+    assert(restoredState.forwardReferences.empty() && restoredState.reverseReferences.empty());
+    assert(restoredState.referenceIndex.symbols.size() == 2U);
+    assert(restoredState.referenceIndex.forwardTargets.size() == 1U);
+    assert(restoredState.referenceIndex.reverseTargets.size() == 1U);
     assert(restoredState.symbolIndex.contains("Lapi/Foo;->call()V"));
 
     assert(cache.storeSemanticState("semantic-fixture", "entry=main;rta=0", state, &stats));

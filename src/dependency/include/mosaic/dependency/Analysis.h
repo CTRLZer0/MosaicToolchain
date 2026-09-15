@@ -57,12 +57,25 @@ struct CombinedSummaryIndex {
 
 // Runtime iterations should not rebuild the static closure/call graph. This state
 // keeps the stable summary and only propagates facts whose dependencies changed.
+struct CompactReferenceIndex {
+    using SymbolID = std::uint32_t;
+    static constexpr SymbolID invalidSymbol = static_cast<SymbolID>(-1);
+
+    std::vector<std::string> symbols;
+    std::unordered_map<std::string, SymbolID> symbolToID;
+    std::vector<std::uint32_t> forwardOffsets;
+    std::vector<SymbolID> forwardTargets;
+    std::vector<std::uint32_t> reverseOffsets;
+    std::vector<SymbolID> reverseTargets;
+};
+
 struct IncrementalDemandState {
     CombinedSummaryIndex index;
     std::unordered_map<std::string, std::size_t> symbolIndex;
     std::unordered_map<std::string, std::vector<std::size_t>> familyMembers;
     std::unordered_map<std::string, std::vector<std::string>> forwardReferences;
     std::unordered_map<std::string, std::vector<std::string>> reverseReferences;
+    CompactReferenceIndex referenceIndex;
     std::size_t referenceEdges = 0;
     bool priorityOrderDirty = false;
 };
@@ -164,6 +177,7 @@ std::vector<std::string> applySupportedSymbols(IncrementalDemandState& state,
                                                std::span<const std::string> supportedSymbols);
 std::vector<std::string> applyRuntimeEvidence(IncrementalDemandState& state,
                                               std::span<const RuntimeEvidence> evidence);
+void rebuildIncrementalIndexes(IncrementalDemandState& state, bool rebuildReferences = true);
 void materializeIncrementalDemandOrder(IncrementalDemandState& state);
 core::Status buildRefinementPlan(const InspectionReport& report,
                                  const CombinedSummaryIndex& summary,

@@ -277,7 +277,7 @@ std::uint64_t saturatingAdd(std::uint64_t lhs, std::uint64_t rhs) {
         ? std::numeric_limits<std::uint64_t>::max() : lhs + rhs;
 }
 
-void rebuildIncrementalLookup(IncrementalDemandState& state) {
+void rebuildDemandLookup(IncrementalDemandState& state) {
     state.symbolIndex.clear();
     state.familyMembers.clear();
     state.symbolIndex.reserve(state.index.demands.size());
@@ -287,7 +287,71 @@ void rebuildIncrementalLookup(IncrementalDemandState& state) {
         state.familyMembers[demand.family].push_back(index);
     }
 }
+
+void rebuildCompactReferences(IncrementalDemandState& state) {
+    auto& compact = state.referenceIndex;
+    compact = {};
+    if (state.forwardReferences.empty()) return;
+
+    std::size_t symbolOccurrences = state.forwardReferences.size();
+    for (const auto& [_, targets] : state.forwardReferences) symbolOccurrences += targets.size();
+    compact.symbols.reserve(symbolOccurrences);
+    for (const auto& [from, targets] : state.forwardReferences) {
+        compact.symbols.push_back(from);
+        compact.symbols.insert(compact.symbols.end(), targets.begin(), targets.end());
+    }
+    std::sort(compact.symbols.begin(), compact.symbols.end());
+    compact.symbols.erase(std::unique(compact.symbols.begin(), compact.symbols.end()),
+                          compact.symbols.end());
+    compact.symbolToID.reserve(compact.symbols.size());
+    for (std::size_t i = 0; i < compact.symbols.size(); ++i)
+        compact.symbolToID.emplace(compact.symbols[i], static_cast<CompactReferenceIndex::SymbolID>(i));
+
+    const auto count = compact.symbols.size();
+    compact.forwardOffsets.assign(count + 1U, 0U);
+    compact.reverseOffsets.assign(count + 1U, 0U);
+    for (const auto& [from, targets] : state.forwardReferences) {
+        const auto fromIt = compact.symbolToID.find(from);
+        if (fromIt == compact.symbolToID.end()) continue;
+        compact.forwardOffsets[fromIt->second + 1U] += static_cast<std::uint32_t>(targets.size());
+        for (const auto& target : targets) {
+            const auto targetIt = compact.symbolToID.find(target);
+            if (targetIt != compact.symbolToID.end()) ++compact.reverseOffsets[targetIt->second + 1U];
+        }
+    }
+    for (std::size_t i = 1; i < compact.forwardOffsets.size(); ++i) {
+        compact.forwardOffsets[i] += compact.forwardOffsets[i - 1U];
+        compact.reverseOffsets[i] += compact.reverseOffsets[i - 1U];
+    }
+    compact.forwardTargets.resize(compact.forwardOffsets.back());
+    compact.reverseTargets.resize(compact.reverseOffsets.back());
+    auto forwardCursor = compact.forwardOffsets;
+    auto reverseCursor = compact.reverseOffsets;
+    for (const auto& [from, targets] : state.forwardReferences) {
+        const auto fromID = compact.symbolToID.at(from);
+        for (const auto& target : targets) {
+            const auto targetIt = compact.symbolToID.find(target);
+            if (targetIt == compact.symbolToID.end()) continue;
+            const auto targetID = targetIt->second;
+            compact.forwardTargets[forwardCursor[fromID]++] = targetID;
+            compact.reverseTargets[reverseCursor[targetID]++] = fromID;
+        }
+    }
+    // Symbol IDs follow lexical symbol order. Sorting each adjacency slice therefore
+    // preserves the canonical ordering of the legacy string graph exactly.
+    for (std::size_t id = 0; id < count; ++id) {
+        std::sort(compact.forwardTargets.begin() + compact.forwardOffsets[id],
+                  compact.forwardTargets.begin() + compact.forwardOffsets[id + 1U]);
+        std::sort(compact.reverseTargets.begin() + compact.reverseOffsets[id],
+                  compact.reverseTargets.begin() + compact.reverseOffsets[id + 1U]);
+    }
+}
 }  // namespace
+
+void rebuildIncrementalIndexes(IncrementalDemandState& state, bool rebuildReferences) {
+    rebuildDemandLookup(state);
+    if (rebuildReferences) rebuildCompactReferences(state);
+}
 
 core::Status initializeIncrementalDemandState(const InspectionReport& report,
                                               std::span<const std::string> entryPoints,
@@ -299,7 +363,7 @@ core::Status initializeIncrementalDemandState(const InspectionReport& report,
     auto status = buildCombinedSummaryIndex(report, noEvidence, entryPoints, supportedSymbols,
                                             rapidTypeAnalysis, out.index);
     if (!status) return status;
-    rebuildIncrementalLookup(out);
+    rebuildIncrementalIndexes(out, false);
     for (const auto& image : report.images) {
         for (const auto& edge : image.references) {
             if (edge.from.empty() || edge.to.empty() || edge.kind == ReferenceKind::Unknown) continue;
@@ -314,6 +378,7 @@ core::Status initializeIncrementalDemandState(const InspectionReport& report,
             targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
         }
     }
+    rebuildIncrementalIndexes(out, true);
     return core::Status::ok();
 }
 
@@ -321,7 +386,7 @@ core::Status initializeIncrementalDemandState(const CombinedSummaryIndex& base,
                                               IncrementalDemandState& out) {
     out = {};
     out.index = base;
-    rebuildIncrementalLookup(out);
+    rebuildIncrementalIndexes(out, false);
     return core::Status::ok();
 }
 
@@ -400,7 +465,7 @@ void materializeIncrementalDemandOrder(IncrementalDemandState& state) {
         if (lhs.priority != rhs.priority) return lhs.priority > rhs.priority;
         return lhs.symbol < rhs.symbol;
     });
-    rebuildIncrementalLookup(state);
+    rebuildIncrementalIndexes(state, false);
     state.priorityOrderDirty = false;
 }
 
@@ -428,11 +493,13 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
                                    "Dependency refinement symbol budget must be non-zero");
     }
 
-    std::unordered_map<std::string, const DemandSummary*> demandBySymbol;
-    demandBySymbol.reserve(state.index.demands.size());
-    for (const auto& demand : state.index.demands) demandBySymbol.emplace(demand.symbol, &demand);
+    const auto demandFor = [&](const std::string& symbol) -> const DemandSummary* {
+        const auto found = state.symbolIndex.find(symbol);
+        return found == state.symbolIndex.end() ? nullptr : &state.index.demands[found->second];
+    };
 
     std::unordered_map<std::string, std::size_t> nodeIndex;
+    nodeIndex.reserve(std::min(options.maximumSymbols, state.index.demands.size()));
     auto addNode = [&](std::string_view symbol, std::size_t distance, bool blocker,
                        bool upstream, bool downstream, bool contextPeer,
                        bool familyRelated) -> bool {
@@ -460,9 +527,9 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
         node.downstream = downstream;
         node.contextPeer = contextPeer;
         node.familyRelated = familyRelated;
-        if (const auto demand = demandBySymbol.find(key); demand != demandBySymbol.end()) {
-            node.actionable = demand->second->actionable;
-            node.priority = demand->second->priority;
+        if (const auto* demand = demandFor(node.symbol); demand != nullptr) {
+            node.actionable = demand->actionable;
+            node.priority = demand->priority;
         }
         nodeIndex.emplace(node.symbol, out.nodes.size());
         out.nodes.push_back(std::move(node));
@@ -470,12 +537,59 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
     };
 
     std::vector<std::string> roots;
+    std::unordered_set<std::string> rootSet;
     for (const auto& blocker : blockers) {
         if (blocker.empty()) continue;
-        if (addNode(blocker, 0U, true, false, false, false, false)) roots.push_back(blocker);
+        if (addNode(blocker, 0U, true, false, false, false, false)) {
+            roots.push_back(blocker);
+            rootSet.insert(blocker);
+        }
     }
 
-    auto traverse = [&](const auto& graph, bool upstream) {
+    const auto& compact = state.referenceIndex;
+    const bool compactReady = compact.forwardOffsets.size() == compact.symbols.size() + 1U &&
+                              compact.reverseOffsets.size() == compact.symbols.size() + 1U;
+    const auto compactID = [&](std::string_view symbol)
+        -> std::optional<CompactReferenceIndex::SymbolID> {
+        if (!compact.symbolToID.empty()) {
+            const auto found = compact.symbolToID.find(std::string(symbol));
+            if (found != compact.symbolToID.end()) return found->second;
+            return std::nullopt;
+        }
+        const auto found = std::lower_bound(
+            compact.symbols.begin(), compact.symbols.end(), symbol,
+            [](const std::string& lhs, std::string_view rhs) { return lhs < rhs; });
+        if (found == compact.symbols.end() || *found != symbol) return std::nullopt;
+        return static_cast<CompactReferenceIndex::SymbolID>(found - compact.symbols.begin());
+    };
+    auto traverseCompact = [&](bool upstream) {
+        using SymbolID = CompactReferenceIndex::SymbolID;
+        std::queue<std::pair<SymbolID, std::size_t>> pending;
+        std::vector<std::size_t> best(compact.symbols.size(), kUnreachable);
+        for (const auto& root : roots) {
+            const auto found = compactID(root);
+            if (!found.has_value() || best[*found] == 0U) continue;
+            best[*found] = 0U;
+            pending.emplace(*found, 0U);
+        }
+        const auto& offsets = upstream ? compact.reverseOffsets : compact.forwardOffsets;
+        const auto& targets = upstream ? compact.reverseTargets : compact.forwardTargets;
+        while (!pending.empty()) {
+            const auto [current, depth] = pending.front(); pending.pop();
+            if (depth >= options.maximumDepth) continue;
+            for (std::uint32_t edge = offsets[current]; edge < offsets[current + 1U]; ++edge) {
+                ++out.traversedEdges;
+                const auto target = targets[edge];
+                const std::size_t nextDepth = depth + 1U;
+                if (best[target] <= nextDepth) continue;
+                best[target] = nextDepth;
+                if (!addNode(compact.symbols[target], nextDepth, false, upstream, !upstream,
+                             false, false)) continue;
+                pending.emplace(target, nextDepth);
+            }
+        }
+    };
+    auto traverseLegacy = [&](const auto& graph, bool upstream) {
         std::queue<std::pair<std::string, std::size_t>> pending;
         std::unordered_map<std::string, std::size_t> best;
         for (const auto& root : roots) { pending.emplace(root, 0U); best.emplace(root, 0U); }
@@ -495,8 +609,14 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
             }
         }
     };
-    if (options.includeCallers) traverse(state.reverseReferences, true);
-    if (options.includeCallees) traverse(state.forwardReferences, false);
+    if (options.includeCallers) {
+        if (compactReady) traverseCompact(true);
+        else traverseLegacy(state.reverseReferences, true);
+    }
+    if (options.includeCallees) {
+        if (compactReady) traverseCompact(false);
+        else traverseLegacy(state.forwardReferences, false);
+    }
 
     if (options.includeContextPeers && options.includeCallers) {
         std::vector<std::pair<std::string, std::size_t>> pivots;
@@ -505,12 +625,25 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
             if (node.upstream && node.distance < options.maximumDepth)
                 pivots.emplace_back(node.symbol, node.distance);
         for (const auto& [pivot, distance] : pivots) {
-            const auto edges = state.forwardReferences.find(pivot);
-            if (edges == state.forwardReferences.end()) continue;
-            for (const auto& target : edges->second) {
-                ++out.traversedEdges;
-                if (std::find(roots.begin(), roots.end(), target) != roots.end()) continue;
-                addNode(target, distance + 1U, false, false, true, true, false);
+            if (compactReady) {
+                const auto found = compactID(pivot);
+                if (!found.has_value()) continue;
+                const auto id = *found;
+                for (std::uint32_t edge = compact.forwardOffsets[id];
+                     edge < compact.forwardOffsets[id + 1U]; ++edge) {
+                    ++out.traversedEdges;
+                    const auto& target = compact.symbols[compact.forwardTargets[edge]];
+                    if (rootSet.contains(target)) continue;
+                    addNode(target, distance + 1U, false, false, true, true, false);
+                }
+            } else {
+                const auto edges = state.forwardReferences.find(pivot);
+                if (edges == state.forwardReferences.end()) continue;
+                for (const auto& target : edges->second) {
+                    ++out.traversedEdges;
+                    if (rootSet.contains(target)) continue;
+                    addNode(target, distance + 1U, false, false, true, true, false);
+                }
             }
         }
     }
@@ -518,8 +651,8 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
     if (options.includeFamily) {
         std::unordered_set<std::string> blockerFamilies;
         for (const auto& root : roots) {
-            if (const auto found = demandBySymbol.find(root); found != demandBySymbol.end())
-                blockerFamilies.insert(found->second->family);
+            if (const auto* demand = demandFor(root); demand != nullptr)
+                blockerFamilies.insert(demand->family);
             else
                 blockerFamilies.insert(familyOf(root));
         }
@@ -541,10 +674,11 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
     std::unordered_set<std::string> contextPeers;
     for (const auto& node : out.nodes) if (node.contextPeer) contextPeers.insert(node.symbol);
     std::stable_sort(out.frontier.begin(), out.frontier.end(), [&](const auto& lhs, const auto& rhs) {
-        const auto left = demandBySymbol.find(lhs), right = demandBySymbol.find(rhs);
-        const double lp = (left == demandBySymbol.end() ? 0.0 : left->second->priority) +
+        const auto* left = demandFor(lhs);
+        const auto* right = demandFor(rhs);
+        const double lp = (left == nullptr ? 0.0 : left->priority) +
                           (contextPeers.contains(lhs) ? 5000.0 : 0.0);
-        const double rp = (right == demandBySymbol.end() ? 0.0 : right->second->priority) +
+        const double rp = (right == nullptr ? 0.0 : right->priority) +
                           (contextPeers.contains(rhs) ? 5000.0 : 0.0);
         return lp == rp ? lhs < rhs : lp > rp;
     });
@@ -558,7 +692,7 @@ core::Status buildRefinementPlan(const InspectionReport& report,
                                  RefinementPlan& out) {
     IncrementalDemandState state;
     state.index = summary;
-    rebuildIncrementalLookup(state);
+    rebuildIncrementalIndexes(state);
     for (const auto& image : report.images) {
         for (const auto& edge : image.references) {
             if (edge.from.empty() || edge.to.empty() || edge.kind == ReferenceKind::Unknown) continue;

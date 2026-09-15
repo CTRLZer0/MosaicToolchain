@@ -121,5 +121,50 @@ int main() {
         assert(closureKeys.closure != base.closure && closureKeys.planning != base.planning);
     }
 
+    {
+        md::InspectionReport report;
+        report.backend = "compact-reference-index-test";
+        md::Image image;
+        image.identity = "root";
+        image.references = {
+            {"A", "B", md::ReferenceKind::Call, 1, false},
+            {"A", "C", md::ReferenceKind::Call, 1, false},
+            {"B", "C", md::ReferenceKind::Call, 1, false},
+            {"D", "A", md::ReferenceKind::Call, 1, false},
+        };
+        for (const auto* symbol : {"A", "B", "C", "D"})
+            image.imports.push_back({symbol, {}, false, 1, 0});
+        report.images.push_back(std::move(image));
+
+        md::IncrementalDemandState indexed;
+        assert(md::initializeIncrementalDemandState(report, {}, {}, false, indexed));
+        assert(indexed.referenceIndex.symbols.size() == 4U);
+        assert(indexed.referenceIndex.forwardTargets.size() == 4U);
+
+        const std::vector<std::string> blockers{"A"};
+        md::RefinementOptions options;
+        options.maximumDepth = 3;
+        options.maximumSymbols = 32;
+        md::RefinementPlan compactPlan;
+        assert(md::buildRefinementPlan(indexed, blockers, options, compactPlan));
+
+        auto legacy = indexed;
+        legacy.referenceIndex = {};
+        md::RefinementPlan legacyPlan;
+        assert(md::buildRefinementPlan(legacy, blockers, options, legacyPlan));
+        assert(compactPlan.traversedEdges == legacyPlan.traversedEdges);
+        assert(compactPlan.truncated == legacyPlan.truncated);
+        assert(compactPlan.frontier == legacyPlan.frontier);
+        assert(compactPlan.nodes.size() == legacyPlan.nodes.size());
+        for (std::size_t i = 0; i < compactPlan.nodes.size(); ++i) {
+            const auto& lhs = compactPlan.nodes[i];
+            const auto& rhs = legacyPlan.nodes[i];
+            assert(lhs.symbol == rhs.symbol && lhs.distance == rhs.distance);
+            assert(lhs.blocker == rhs.blocker && lhs.upstream == rhs.upstream);
+            assert(lhs.downstream == rhs.downstream && lhs.contextPeer == rhs.contextPeer);
+            assert(lhs.familyRelated == rhs.familyRelated && lhs.actionable == rhs.actionable);
+        }
+    }
+
     return 0;
 }

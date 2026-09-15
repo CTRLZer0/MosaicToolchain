@@ -64,3 +64,12 @@ entry-point planning to avoid scanning unrelated executable code.
 On a cold image-cache miss, hashing and parsing share the same immutable byte snapshot. The cache first tries the stat witness without opening the artifact; only a witness miss reads bytes. Those bytes produce the same stable SHA-256 content key and are then passed directly to the backend parser if the image summary is also absent.
 
 The snapshot path validates the file witness before and after the read/hash operation, so a concurrently modified artifact is never published under a stale fingerprint. This keeps warm runs metadata-only while eliminating duplicate cold reads. The API is backend-neutral at the cache/fingerprint boundary and can be reused by ELF, PE/COFF, DEX and archive-member loaders.
+
+### Compact relation index
+
+Warm incremental states persist the static call/reference graph as a canonical CSR-like relation index:
+unique lexically ordered symbol IDs plus forward/reverse offset and target arrays. Repeated edge strings are
+not persisted. `refine` traverses integer IDs and only materializes names for result nodes. Legacy string maps
+remain a construction/fallback surface for source compatibility, but cached states use the compact relation as
+the primary representation. This makes graph queries suitable for long-lived Studio sessions and also reduces
+multi-process CLI state load cost.

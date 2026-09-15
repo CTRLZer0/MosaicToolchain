@@ -21,7 +21,7 @@ constexpr std::array<char, 8> kImageMagic{{'M','D','I','M','G','0','0','2'}};
 constexpr std::array<char, 8> kInputMagic{{'M','D','I','N','P','0','0','1'}};
 constexpr std::array<char, 8> kFingerprintMagic{{'M','D','F','P','0','0','0','2'}};
 constexpr std::array<char, 8> kAnalysisMagic{{'M','D','P','L','A','N','0','3'}};
-constexpr std::array<char, 8> kStateMagic{{'M','D','S','T','A','T','0','1'}};
+constexpr std::array<char, 8> kStateMagic{{'M','D','S','T','A','T','0','3'}};
 constexpr std::string_view kSalt = "mosaic-dependency-summary-v7-image-summaries-v1";
 constexpr std::uint32_t kMaximumCollection = 16U * 1024U * 1024U;
 constexpr std::uint32_t kMaximumString = 64U * 1024U * 1024U;
@@ -190,6 +190,18 @@ bool readStrings(Reader& r, std::vector<std::string>& values) {
     for(auto& value:values) if(!r.string(value))return false; return true;
 }
 
+void writeU32Vector(Writer& w, const std::vector<std::uint32_t>& values) {
+    w.count(values);
+    for (const auto value : values) w.u32(value);
+}
+bool readU32Vector(Reader& r, std::vector<std::uint32_t>& values) {
+    std::uint32_t count = 0;
+    if (!r.count(count)) return false;
+    values.resize(count);
+    for (auto& value : values) if (!r.u32(value)) return false;
+    return true;
+}
+
 void writeCombinedSummaryBody(Writer& w, const CombinedSummaryIndex& index) {
     w.count(index.images);
     for(const auto& image:index.images){w.string(image.identity);w.u64(static_cast<std::uint64_t>(image.depth));w.boolean(image.reachable);}
@@ -230,26 +242,48 @@ core::Status deserializeAnalysis(const std::filesystem::path& path, CombinedSumm
     return core::Status::ok();
 }
 
+bool validCompactReferenceIndex(const CompactReferenceIndex& index) {
+    if (index.symbols.empty())
+        return index.forwardOffsets.empty() && index.forwardTargets.empty() &&
+               index.reverseOffsets.empty() && index.reverseTargets.empty();
+    if (index.forwardOffsets.size() != index.symbols.size() + 1U ||
+        index.reverseOffsets.size() != index.symbols.size() + 1U ||
+        index.forwardOffsets.front() != 0U || index.reverseOffsets.front() != 0U ||
+        index.forwardOffsets.back() != index.forwardTargets.size() ||
+        index.reverseOffsets.back() != index.reverseTargets.size()) return false;
+    if (!std::is_sorted(index.symbols.begin(), index.symbols.end()) ||
+        std::adjacent_find(index.symbols.begin(), index.symbols.end()) != index.symbols.end()) return false;
+    if (!std::is_sorted(index.forwardOffsets.begin(), index.forwardOffsets.end()) ||
+        !std::is_sorted(index.reverseOffsets.begin(), index.reverseOffsets.end())) return false;
+    for (const auto target : index.forwardTargets) if (target >= index.symbols.size()) return false;
+    for (const auto target : index.reverseTargets) if (target >= index.symbols.size()) return false;
+    return true;
+}
+
 void rebuildLoadedState(IncrementalDemandState& state) {
-    state.symbolIndex.clear();state.familyMembers.clear();state.reverseReferences.clear();state.referenceEdges=0;
-    state.symbolIndex.reserve(state.index.demands.size());
-    for(std::size_t i=0;i<state.index.demands.size();++i){
-        state.symbolIndex.emplace(state.index.demands[i].symbol,i);
-        state.familyMembers[state.index.demands[i].family].push_back(i);
-    }
-    for(auto& [from,targets]:state.forwardReferences){
-        std::sort(targets.begin(),targets.end());targets.erase(std::unique(targets.begin(),targets.end()),targets.end());
-        state.referenceEdges+=targets.size();
-        for(const auto& target:targets)state.reverseReferences[target].push_back(from);
-    }
-    for(auto& [_,sources]:state.reverseReferences){std::sort(sources.begin(),sources.end());sources.erase(std::unique(sources.begin(),sources.end()),sources.end());}
+    state.referenceEdges = state.referenceIndex.forwardTargets.size();
+    rebuildIncrementalIndexes(state, false);
 }
 
 core::Status serializeState(const std::filesystem::path& path, const IncrementalDemandState& state) {
     Writer w(path);if(!w.good())return ioError("cannot create dependency incremental state cache entry");
     w.bytes(kStateMagic.data(),kStateMagic.size());writeCombinedSummaryBody(w,state.index);w.boolean(state.priorityOrderDirty);
-    std::vector<std::string> keys;keys.reserve(state.forwardReferences.size());for(const auto& [key,_]:state.forwardReferences)keys.push_back(key);std::sort(keys.begin(),keys.end());
-    w.count(keys);for(const auto& key:keys){w.string(key);writeStrings(w,state.forwardReferences.at(key));}
+
+    const CompactReferenceIndex* compact = &state.referenceIndex;
+    IncrementalDemandState normalized;
+    if (!state.forwardReferences.empty() &&
+        (!validCompactReferenceIndex(*compact) || compact->forwardTargets.empty())) {
+        normalized = state;
+        rebuildIncrementalIndexes(normalized, true);
+        compact = &normalized.referenceIndex;
+    }
+    if (!validCompactReferenceIndex(*compact))
+        return invalid("dependency compact reference index cannot be serialized");
+    writeStrings(w, compact->symbols);
+    writeU32Vector(w, compact->forwardOffsets);
+    writeU32Vector(w, compact->forwardTargets);
+    writeU32Vector(w, compact->reverseOffsets);
+    writeU32Vector(w, compact->reverseTargets);
     return w.close()?core::Status::ok():ioError("failed writing dependency incremental state cache entry");
 }
 
@@ -257,8 +291,13 @@ core::Status deserializeState(const std::filesystem::path& path, IncrementalDema
     Reader r(path);if(!r.good())return core::Status::error(core::StatusCode::NotFound,"dependency incremental state cache entry not found");
     std::array<char,8> magic{};if(!r.bytes(magic.data(),magic.size())||magic!=kStateMagic)return invalid("dependency incremental state cache schema mismatch");
     state={};if(!readCombinedSummaryBody(r,state.index)||!r.boolean(state.priorityOrderDirty))return invalid("dependency incremental state cache body is malformed");
-    std::uint32_t n=0;if(!r.count(n))return invalid("dependency incremental state graph size is invalid");
-    for(std::uint32_t i=0;i<n;++i){std::string from;std::vector<std::string> targets;if(!r.string(from)||!readStrings(r,targets))return invalid("dependency incremental state graph is malformed");state.forwardReferences.emplace(std::move(from),std::move(targets));}
+    if(!readStrings(r,state.referenceIndex.symbols) ||
+       !readU32Vector(r,state.referenceIndex.forwardOffsets) ||
+       !readU32Vector(r,state.referenceIndex.forwardTargets) ||
+       !readU32Vector(r,state.referenceIndex.reverseOffsets) ||
+       !readU32Vector(r,state.referenceIndex.reverseTargets) ||
+       !validCompactReferenceIndex(state.referenceIndex))
+        return invalid("dependency compact reference index is malformed");
     rebuildLoadedState(state);return core::Status::ok();
 }
 

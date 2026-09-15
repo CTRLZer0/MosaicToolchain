@@ -61,8 +61,18 @@ public:
         }
     }
     void u8(std::uint8_t value) { const char byte = static_cast<char>(value); bytes(&byte, 1); }
-    void u32(std::uint32_t value) { for (unsigned i=0;i<4;++i) u8(static_cast<std::uint8_t>(value >> (i*8U))); }
-    void u64(std::uint64_t value) { for (unsigned i=0;i<8;++i) u8(static_cast<std::uint8_t>(value >> (i*8U))); }
+    void u32(std::uint32_t value) {
+        std::array<char, 4> raw{};
+        for (unsigned i = 0; i < raw.size(); ++i)
+            raw[i] = static_cast<char>(value >> (i * 8U));
+        bytes(raw.data(), raw.size());
+    }
+    void u64(std::uint64_t value) {
+        std::array<char, 8> raw{};
+        for (unsigned i = 0; i < raw.size(); ++i)
+            raw[i] = static_cast<char>(value >> (i * 8U));
+        bytes(raw.data(), raw.size());
+    }
     void boolean(bool value) { u8(value ? 1U : 0U); }
     void string(std::string_view value) { u32(static_cast<std::uint32_t>(value.size())); bytes(value.data(), value.size()); }
     template<class T> void count(const T& value) { u32(static_cast<std::uint32_t>(value.size())); }
@@ -91,8 +101,23 @@ public:
         return ok_;
     }
     bool u8(std::uint8_t& value) { char c=0; if(!bytes(&c,1))return false; value=static_cast<std::uint8_t>(c);return true; }
-    bool u32(std::uint32_t& value) { value=0; for(unsigned i=0;i<4;++i){std::uint8_t b=0;if(!u8(b))return false;value|=static_cast<std::uint32_t>(b)<<(i*8U);} return true; }
-    bool u64(std::uint64_t& value) { value=0; for(unsigned i=0;i<8;++i){std::uint8_t b=0;if(!u8(b))return false;value|=static_cast<std::uint64_t>(b)<<(i*8U);} return true; }
+    bool u32(std::uint32_t& value) {
+        std::array<unsigned char, 4> raw{};
+        if (!bytes(reinterpret_cast<char*>(raw.data()), raw.size())) return false;
+        value = static_cast<std::uint32_t>(raw[0]) |
+                (static_cast<std::uint32_t>(raw[1]) << 8U) |
+                (static_cast<std::uint32_t>(raw[2]) << 16U) |
+                (static_cast<std::uint32_t>(raw[3]) << 24U);
+        return true;
+    }
+    bool u64(std::uint64_t& value) {
+        std::array<unsigned char, 8> raw{};
+        if (!bytes(reinterpret_cast<char*>(raw.data()), raw.size())) return false;
+        value = 0;
+        for (unsigned i = 0; i < raw.size(); ++i)
+            value |= static_cast<std::uint64_t>(raw[i]) << (i * 8U);
+        return true;
+    }
     bool boolean(bool& value) { std::uint8_t b=0; if(!u8(b)||b>1)return false; value=b!=0; return true; }
     bool string(std::string& value, std::uint32_t maximum = kMaximumString) { std::uint32_t n=0;if(!u32(n)||n>maximum)return false; value.resize(n); return n==0 || bytes(value.data(),n); }
     bool count(std::uint32_t& value) { return u32(value) && value <= kMaximumCollection; }
@@ -194,14 +219,35 @@ bool readStrings(Reader& r, std::vector<std::string>& values) {
 
 void writeU32Vector(Writer& w, const std::vector<std::uint32_t>& values) {
     w.count(values);
-    for (const auto value : values) w.u32(value);
+    if (values.empty()) return;
+    if constexpr (std::endian::native == std::endian::little) {
+        w.bytes(reinterpret_cast<const char*>(values.data()), values.size() * sizeof(std::uint32_t));
+    } else {
+        std::vector<char> raw(values.size() * sizeof(std::uint32_t));
+        for (std::size_t i = 0; i < values.size(); ++i)
+            for (unsigned byte = 0; byte < 4U; ++byte)
+                raw[i * 4U + byte] = static_cast<char>(values[i] >> (byte * 8U));
+        w.bytes(raw.data(), raw.size());
+    }
 }
 bool readU32Vector(Reader& r, std::vector<std::uint32_t>& values) {
     std::uint32_t count = 0;
     if (!r.count(count)) return false;
     values.resize(count);
-    for (auto& value : values) if (!r.u32(value)) return false;
-    return true;
+    if (values.empty()) return true;
+    if constexpr (std::endian::native == std::endian::little) {
+        return r.bytes(reinterpret_cast<char*>(values.data()), values.size() * sizeof(std::uint32_t));
+    } else {
+        std::vector<unsigned char> raw(values.size() * sizeof(std::uint32_t));
+        if (!r.bytes(reinterpret_cast<char*>(raw.data()), raw.size())) return false;
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            values[i] = static_cast<std::uint32_t>(raw[i * 4U]) |
+                        (static_cast<std::uint32_t>(raw[i * 4U + 1U]) << 8U) |
+                        (static_cast<std::uint32_t>(raw[i * 4U + 2U]) << 16U) |
+                        (static_cast<std::uint32_t>(raw[i * 4U + 3U]) << 24U);
+        }
+        return true;
+    }
 }
 
 void writeCombinedSummaryBody(Writer& w, const CombinedSummaryIndex& index) {

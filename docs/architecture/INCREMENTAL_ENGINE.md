@@ -113,3 +113,9 @@ On the development `swift-frontend` state (about 145k graph symbols), this reduc
 `MDSTAT05` separates query-specific state from the immutable compact reference graph. Artifact-keyed and semantic states store only a graph key, while a content-addressed `.mdgraph` contains the packed symbol table and CSR edges once.
 
 A small stat witness validates unchanged graph sidecars without re-hashing the canonical graph on every warm load. Corrupted or changed sidecars fall back to strong validation and are discarded on mismatch. On the development `swift-frontend` state, two equivalent states dropped from roughly 9.4 MB total to 4.9 MB while keeping first-warm `refine` around 0.21 s; a 30-run batch measured about 5.8 s.
+
+### Bulk cache codec
+
+The binary cache codec transfers fixed-width integers and CSR `uint32_t` vectors in bulk instead of issuing one zlib read/write call per byte or per element. The on-disk representation remains little-endian and backward-compatible with existing cache entries.
+
+On the development `swift-frontend` state this reduced warm `refine` latency from roughly 0.21 s to 0.07 s, a 30-process batch from about 5.83 s to 2.18 s, and in-process state loading from about 200 ms to about 58 ms.

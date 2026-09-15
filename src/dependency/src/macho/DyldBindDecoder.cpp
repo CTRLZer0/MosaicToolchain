@@ -120,21 +120,27 @@ std::string providerForOrdinal(const ParsedImage &image, std::int32_t ordinal) {
   }
 }
 
-core::Status advance(BindState &state, std::uint64_t amount) {
-  if (amount >
-      std::numeric_limits<std::uint64_t>::max() - state.segmentOffset) {
-    return invalid("Mach-O dyld bind address advance overflows");
+core::Status advance(BindState &state, std::uint64_t amount, std::uint8_t pointerSize) {
+  if (pointerSize == 4U) {
+    // Classic 32-bit dyld performs address arithmetic in uintptr_t. Historical
+    // linkers encode backwards moves as large ULEBs whose low 32 bits are a
+    // negative delta, so preserve modulo-2^32 arithmetic before range checking.
+    const std::uint32_t current = static_cast<std::uint32_t>(state.segmentOffset);
+    const std::uint32_t delta = static_cast<std::uint32_t>(amount);
+    state.segmentOffset = static_cast<std::uint32_t>(current + delta);
+    return core::Status::ok();
   }
+  if (amount > std::numeric_limits<std::uint64_t>::max() - state.segmentOffset)
+    return invalid("Mach-O dyld bind address advance overflows");
   state.segmentOffset += amount;
   return core::Status::ok();
 }
 
 core::Status advancePastPointer(BindState &state, std::uint8_t pointerSize,
                                 std::uint64_t extra) {
-  if (extra > std::numeric_limits<std::uint64_t>::max() - pointerSize) {
-    return invalid("Mach-O dyld bind pointer advance overflows");
-  }
-  return advance(state, static_cast<std::uint64_t>(pointerSize) + extra);
+  auto status = advance(state, pointerSize, pointerSize);
+  if (!status) return status;
+  return advance(state, extra, pointerSize);
 }
 
 bool sameImport(const SymbolImport &lhs, const SymbolImport &rhs) {
@@ -257,16 +263,19 @@ core::Status decodeStream(std::span<const std::byte> bytes,
       }
       state.segmentIndex = immediate;
       state.segmentSelected = true;
-      status = readULEB128(bytes, cursor, state.segmentOffset);
-      if (!status)
-        return status;
+      {
+        std::uint64_t offset = 0;
+        status = readULEB128(bytes, cursor, offset);
+        if (!status) return status;
+        state.segmentOffset = image.pointerSize == 4U ? static_cast<std::uint32_t>(offset) : offset;
+      }
       break;
     case kAddAddressULEB: {
       std::uint64_t amount = 0;
       status = readULEB128(bytes, cursor, amount);
       if (!status)
         return status;
-      status = advance(state, amount);
+      status = advance(state, amount, image.pointerSize);
       if (!status)
         return status;
       break;

@@ -35,6 +35,26 @@ std::filesystem::path writeFixture(std::string_view name, std::span<const unsign
 
 int main() {
     {
+        const md::Target ios32{md::BinaryFormat::MachO, md::Platform::IOS, md::Architecture::Armv7};
+        const md::Target android32{md::BinaryFormat::ELF, md::Platform::Android, md::Architecture::Armv7};
+        const md::Target ios64{md::BinaryFormat::MachO, md::Platform::IOS, md::Architecture::Arm64};
+        const md::Target linux64{md::BinaryFormat::ELF, md::Platform::Linux, md::Architecture::Arm64};
+        const md::Target win64{md::BinaryFormat::PE, md::Platform::Windows, md::Architecture::X86_64};
+        const md::Target linuxX64{md::BinaryFormat::ELF, md::Platform::Linux, md::Architecture::X86_64};
+        assert(md::abiProfile(ios32).family == md::AbiFamily::DarwinAapcs32);
+        assert(md::classifyContractTransfer(ios32, ios32) == md::ContractTransferClass::ExactABI);
+        md::ContractShape scalarPortable; scalarPortable.semanticPortable = true;
+        assert(md::classifyContractTransfer(ios32, android32, scalarPortable) ==
+               md::ContractTransferClass::ScalarCallShape);
+        assert(md::classifyContractTransfer(ios64, linux64, scalarPortable) ==
+               md::ContractTransferClass::ScalarCallShape);
+        md::ContractShape variadicPortable = scalarPortable; variadicPortable.variadic = true;
+        assert(md::classifyContractTransfer(ios64, linux64, variadicPortable) ==
+               md::ContractTransferClass::SemanticOnly);
+        assert(md::classifyContractTransfer(win64, linuxX64, scalarPortable) ==
+               md::ContractTransferClass::SemanticOnly);
+    }
+    {
         md::InspectionReport report;
         report.backend = "analysis-test";
         md::Image root; root.identity = "root"; root.dependencies.push_back({"child", false});

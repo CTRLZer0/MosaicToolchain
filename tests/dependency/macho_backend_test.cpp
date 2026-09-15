@@ -23,6 +23,15 @@ void appendLE64(std::vector<std::uint8_t> &bytes, std::uint64_t value) {
     bytes.push_back(static_cast<std::uint8_t>(value >> shift));
 }
 
+void appendULEB128(std::vector<std::uint8_t> &bytes, std::uint64_t value) {
+  do {
+    std::uint8_t current = static_cast<std::uint8_t>(value & 0x7fU);
+    value >>= 7U;
+    if (value != 0U) current |= 0x80U;
+    bytes.push_back(current);
+  } while (value != 0U);
+}
+
 void appendBE32(std::vector<std::uint8_t> &bytes, std::uint32_t value) {
   for (int shift = 24; shift >= 0; shift -= 8)
     bytes.push_back(static_cast<std::uint8_t>(value >> shift));
@@ -237,6 +246,39 @@ std::vector<std::uint8_t> armv7Root() {
   return image;
 }
 
+std::vector<std::uint8_t> armv7WraparoundBind() {
+  std::vector<std::uint8_t> commands;
+  appendSegment32(commands);
+  appendIOSVersion(commands);
+  const auto dependency = dylibCommand(0xcU, "/System/Library/Frameworks/UIKit.framework/UIKit");
+  commands.insert(commands.end(), dependency.begin(), dependency.end());
+  const std::size_t dyldOffset = commands.size();
+  appendLE32(commands, 0x80000022U);
+  appendLE32(commands, 48U);
+  for (int index = 0; index < 10; ++index) appendLE32(commands, 0U);
+
+  std::vector<std::uint8_t> bind{0x11U, 0x40U};
+  const std::string symbol = "_UIApplicationMain";
+  bind.insert(bind.end(), symbol.begin(), symbol.end());
+  bind.insert(bind.end(), {0U, 0x51U, 0x70U});
+  appendULEB128(bind, 0x100U);
+  bind.push_back(0x80U);
+  appendULEB128(bind, 0xffffffffffffff00ULL);
+  bind.insert(bind.end(), {0x90U, 0x00U});
+
+  std::vector<std::uint8_t> image;
+  appendLE32(image, 0xfeedfaceU); appendLE32(image, 12U); appendLE32(image, 9U);
+  appendLE32(image, 2U); appendLE32(image, 4U);
+  appendLE32(image, static_cast<std::uint32_t>(commands.size())); appendLE32(image, 0U);
+  image.insert(image.end(), commands.begin(), commands.end());
+  const std::uint32_t bindOffset = static_cast<std::uint32_t>(image.size());
+  image.insert(image.end(), bind.begin(), bind.end());
+  writeLE32(image, 28U + 36U, static_cast<std::uint32_t>(image.size()));
+  writeLE32(image, 28U + dyldOffset + 16U, bindOffset);
+  writeLE32(image, 28U + dyldOffset + 20U, static_cast<std::uint32_t>(bind.size()));
+  return image;
+}
+
 std::vector<std::uint8_t> armv7ChainedFixups() {
   std::vector<std::uint8_t> commands;
   appendSegment32(commands);
@@ -349,6 +391,13 @@ int main() {
                    "/System/Library/Frameworks/UIKit.framework/UIKit"));
   assert(hasExport(report.images[0], "_rootExport"));
   assert(report.images[1].target.architecture == md::Architecture::Armv7);
+
+  const auto wrapRoot = writeFile(tree.root / "Wraparound", armv7WraparoundBind());
+  md::InspectionReport wrapReport;
+  status = engine.inspect({wrapRoot, false}, wrapReport);
+  assert(status && wrapReport.images.size() == 1U);
+  assert(hasImport(wrapReport.images[0], "_UIApplicationMain",
+                   "/System/Library/Frameworks/UIKit.framework/UIKit"));
 
   md::InspectionReport fatRoot;
   status = engine.inspect({tree.root / "Frameworks/libChild.dylib"}, fatRoot);

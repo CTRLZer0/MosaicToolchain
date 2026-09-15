@@ -226,31 +226,53 @@ core::Status SummaryCache::contentKey(const std::filesystem::path& artifact, std
 }
 
 core::Status SummaryCache::load(const std::filesystem::path& artifact, InspectionReport& report, bool& hit, SummaryCacheStats* stats) const {
-    hit=false;std::string key;auto status=contentKey(artifact,key);if(!status)return status;const auto path=cachePath(directory_,key);
-    std::error_code ec;if(!std::filesystem::is_regular_file(path,ec)){if(stats)++stats->misses;return core::Status::ok();}
-    status=deserialize(path,report);if(!status){std::filesystem::remove(path,ec);if(stats)++stats->misses;return core::Status::ok();}
+    std::string key;auto status=contentKey(artifact,key);if(!status)return status;
+    return loadByKey(key, report, hit, stats);
+}
+
+core::Status SummaryCache::loadByKey(std::string_view artifactKey, InspectionReport& report, bool& hit, SummaryCacheStats* stats) const {
+    hit=false;const auto path=cachePath(directory_,artifactKey);std::error_code ec;
+    if(!std::filesystem::is_regular_file(path,ec)){if(stats)++stats->misses;return core::Status::ok();}
+    auto status=deserialize(path,report);if(!status){std::filesystem::remove(path,ec);if(stats)++stats->misses;return core::Status::ok();}
     hit=true;if(stats)++stats->hits;std::filesystem::last_write_time(path,std::filesystem::file_time_type::clock::now(),ec);return core::Status::ok();
 }
 
 core::Status SummaryCache::store(const std::filesystem::path& artifact, const InspectionReport& report, SummaryCacheStats* stats) const {
-    std::string key;auto status=contentKey(artifact,key);if(!status)return status;std::error_code ec;std::filesystem::create_directories(directory_,ec);if(ec)return ioError("cannot create dependency summary cache directory");
-    const auto finalPath=cachePath(directory_,key);const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();const auto temp=finalPath.string()+".tmp."+std::to_string(stamp);
-    status=serialize(temp,report);if(!status){std::filesystem::remove(temp,ec);return status;}std::filesystem::remove(finalPath,ec);ec.clear();std::filesystem::rename(temp,finalPath,ec);if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish dependency summary cache entry");}if(stats)++stats->stores;return core::Status::ok();
+    std::string key;auto status=contentKey(artifact,key);if(!status)return status;
+    return storeByKey(key, report, stats);
+}
+
+core::Status SummaryCache::storeByKey(std::string_view artifactKey, const InspectionReport& report, SummaryCacheStats* stats) const {
+    std::error_code ec;std::filesystem::create_directories(directory_,ec);if(ec)return ioError("cannot create dependency summary cache directory");
+    const auto finalPath=cachePath(directory_,artifactKey);const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();const auto temp=finalPath.string()+".tmp."+std::to_string(stamp);
+    auto status=serialize(temp,report);if(!status){std::filesystem::remove(temp,ec);return status;}std::filesystem::remove(finalPath,ec);ec.clear();std::filesystem::rename(temp,finalPath,ec);if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish dependency summary cache entry");}if(stats)++stats->stores;return core::Status::ok();
 }
 
 core::Status SummaryCache::loadAnalysis(const std::filesystem::path& artifact, std::string_view queryKey,
                                             CombinedSummaryIndex& index, bool& hit, SummaryCacheStats* stats) const {
-    hit=false;std::string key;auto status=contentKey(artifact,key);if(!status)return status;const auto path=analysisCachePath(directory_,key,queryKey);
-    std::error_code ec;if(!std::filesystem::is_regular_file(path,ec)){if(stats)++stats->analysisMisses;return core::Status::ok();}
-    status=deserializeAnalysis(path,index);if(!status){std::filesystem::remove(path,ec);if(stats)++stats->analysisMisses;return core::Status::ok();}
+    std::string key;auto status=contentKey(artifact,key);if(!status)return status;
+    return loadAnalysisByKey(key, queryKey, index, hit, stats);
+}
+
+core::Status SummaryCache::loadAnalysisByKey(std::string_view artifactKey, std::string_view queryKey,
+                                                 CombinedSummaryIndex& index, bool& hit, SummaryCacheStats* stats) const {
+    hit=false;const auto path=analysisCachePath(directory_,artifactKey,queryKey);std::error_code ec;
+    if(!std::filesystem::is_regular_file(path,ec)){if(stats)++stats->analysisMisses;return core::Status::ok();}
+    auto status=deserializeAnalysis(path,index);if(!status){std::filesystem::remove(path,ec);if(stats)++stats->analysisMisses;return core::Status::ok();}
     hit=true;if(stats)++stats->analysisHits;std::filesystem::last_write_time(path,std::filesystem::file_time_type::clock::now(),ec);return core::Status::ok();
 }
 
 core::Status SummaryCache::storeAnalysis(const std::filesystem::path& artifact, std::string_view queryKey,
                                              const CombinedSummaryIndex& index, SummaryCacheStats* stats) const {
-    std::string key;auto status=contentKey(artifact,key);if(!status)return status;std::error_code ec;std::filesystem::create_directories(directory_,ec);if(ec)return ioError("cannot create dependency summary cache directory");
-    const auto finalPath=analysisCachePath(directory_,key,queryKey);const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();const auto temp=finalPath.string()+".tmp."+std::to_string(stamp);
-    status=serializeAnalysis(temp,index);if(!status){std::filesystem::remove(temp,ec);return status;}std::filesystem::remove(finalPath,ec);ec.clear();std::filesystem::rename(temp,finalPath,ec);if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish dependency analysis cache entry");}if(stats)++stats->analysisStores;return core::Status::ok();
+    std::string key;auto status=contentKey(artifact,key);if(!status)return status;
+    return storeAnalysisByKey(key, queryKey, index, stats);
+}
+
+core::Status SummaryCache::storeAnalysisByKey(std::string_view artifactKey, std::string_view queryKey,
+                                                  const CombinedSummaryIndex& index, SummaryCacheStats* stats) const {
+    std::error_code ec;std::filesystem::create_directories(directory_,ec);if(ec)return ioError("cannot create dependency summary cache directory");
+    const auto finalPath=analysisCachePath(directory_,artifactKey,queryKey);const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();const auto temp=finalPath.string()+".tmp."+std::to_string(stamp);
+    auto status=serializeAnalysis(temp,index);if(!status){std::filesystem::remove(temp,ec);return status;}std::filesystem::remove(finalPath,ec);ec.clear();std::filesystem::rename(temp,finalPath,ec);if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish dependency analysis cache entry");}if(stats)++stats->analysisStores;return core::Status::ok();
 }
 
 core::Status SummaryCache::prune(const SummaryCachePolicy& policy, SummaryCacheStats* stats) const {

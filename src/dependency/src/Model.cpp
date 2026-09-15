@@ -62,6 +62,104 @@ const char *architectureName(Architecture value) noexcept {
   return "unknown";
 }
 
+const char *abiFamilyName(AbiFamily value) noexcept {
+  switch (value) {
+  case AbiFamily::DarwinAapcs32: return "darwin-aapcs32";
+  case AbiFamily::DarwinAapcs64: return "darwin-aapcs64";
+  case AbiFamily::Aapcs32: return "aapcs32";
+  case AbiFamily::Aapcs64: return "aapcs64";
+  case AbiFamily::WindowsArm64: return "windows-arm64";
+  case AbiFamily::SysVX86: return "sysv-x86";
+  case AbiFamily::SysVX86_64: return "sysv-x86_64";
+  case AbiFamily::WindowsX86: return "windows-x86";
+  case AbiFamily::WindowsX86_64: return "windows-x86_64";
+  case AbiFamily::RiscV64: return "riscv64";
+  case AbiFamily::Unknown: return "unknown";
+  }
+  return "unknown";
+}
+
+const char *contractTransferClassName(ContractTransferClass value) noexcept {
+  switch (value) {
+  case ContractTransferClass::None: return "none";
+  case ContractTransferClass::SemanticOnly: return "semantic-only";
+  case ContractTransferClass::ScalarCallShape: return "scalar-call-shape";
+  case ContractTransferClass::ExactABI: return "exact-abi";
+  }
+  return "none";
+}
+
+AbiProfile abiProfile(Target target) noexcept {
+  AbiProfile result;
+  switch (target.architecture) {
+  case Architecture::Armv7:
+  case Architecture::Armv7s:
+    result.pointerBits = 32;
+    result.family = (target.platform == Platform::IOS || target.platform == Platform::MacOS)
+                        ? AbiFamily::DarwinAapcs32
+                        : AbiFamily::Aapcs32;
+    break;
+  case Architecture::Arm64:
+  case Architecture::Arm64e:
+    result.pointerBits = 64;
+    if (target.platform == Platform::IOS || target.platform == Platform::MacOS)
+      result.family = AbiFamily::DarwinAapcs64;
+    else if (target.platform == Platform::Windows)
+      result.family = AbiFamily::WindowsArm64;
+    else
+      result.family = AbiFamily::Aapcs64;
+    break;
+  case Architecture::X86:
+    result.pointerBits = 32;
+    result.family = target.platform == Platform::Windows ? AbiFamily::WindowsX86
+                                                         : AbiFamily::SysVX86;
+    break;
+  case Architecture::X86_64:
+    result.pointerBits = 64;
+    result.family = target.platform == Platform::Windows ? AbiFamily::WindowsX86_64
+                                                         : AbiFamily::SysVX86_64;
+    break;
+  case Architecture::RiscV64:
+    result.pointerBits = 64;
+    result.family = AbiFamily::RiscV64;
+    break;
+  case Architecture::Unknown:
+    break;
+  }
+  return result;
+}
+
+ContractTransferClass classifyContractTransfer(Target source, Target destination,
+                                                ContractShape shape) noexcept {
+  const AbiProfile from = abiProfile(source);
+  const AbiProfile to = abiProfile(destination);
+  if (from.family == AbiFamily::Unknown || to.family == AbiFamily::Unknown)
+    return shape.semanticPortable ? ContractTransferClass::SemanticOnly
+                                  : ContractTransferClass::None;
+
+  if (from.family == to.family)
+    return ContractTransferClass::ExactABI;
+
+  const bool riskyShape = shape.variadic || shape.usesAggregate || shape.usesLongDouble ||
+                          shape.usesVector;
+  if (!riskyShape && from.pointerBits == to.pointerBits) {
+    const bool arm32Pair =
+        (from.family == AbiFamily::DarwinAapcs32 || from.family == AbiFamily::Aapcs32) &&
+        (to.family == AbiFamily::DarwinAapcs32 || to.family == AbiFamily::Aapcs32);
+    const bool arm64Pair =
+        (from.family == AbiFamily::DarwinAapcs64 || from.family == AbiFamily::Aapcs64 ||
+         from.family == AbiFamily::WindowsArm64) &&
+        (to.family == AbiFamily::DarwinAapcs64 || to.family == AbiFamily::Aapcs64 ||
+         to.family == AbiFamily::WindowsArm64);
+    if (arm32Pair || arm64Pair)
+      return ContractTransferClass::ScalarCallShape;
+  }
+
+  return shape.semanticPortable ? ContractTransferClass::SemanticOnly
+                                : ContractTransferClass::None;
+}
+
+
 const char *buildToolName(std::uint32_t identifier) noexcept {
   switch (identifier) {
   case 1U:

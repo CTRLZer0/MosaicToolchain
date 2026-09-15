@@ -37,12 +37,22 @@ public:
                       bool& hit, SummaryCacheStats* stats = nullptr) const;
     core::Status store(const std::filesystem::path& artifact, const InspectionReport& report,
                        SummaryCacheStats* stats = nullptr) const;
+    core::Status loadByKey(std::string_view artifactKey, InspectionReport& report,
+                           bool& hit, SummaryCacheStats* stats = nullptr) const;
+    core::Status storeByKey(std::string_view artifactKey, const InspectionReport& report,
+                            SummaryCacheStats* stats = nullptr) const;
     core::Status loadAnalysis(const std::filesystem::path& artifact, std::string_view queryKey,
                               CombinedSummaryIndex& index, bool& hit,
                               SummaryCacheStats* stats = nullptr) const;
     core::Status storeAnalysis(const std::filesystem::path& artifact, std::string_view queryKey,
                                const CombinedSummaryIndex& index,
                                SummaryCacheStats* stats = nullptr) const;
+    core::Status loadAnalysisByKey(std::string_view artifactKey, std::string_view queryKey,
+                                   CombinedSummaryIndex& index, bool& hit,
+                                   SummaryCacheStats* stats = nullptr) const;
+    core::Status storeAnalysisByKey(std::string_view artifactKey, std::string_view queryKey,
+                                    const CombinedSummaryIndex& index,
+                                    SummaryCacheStats* stats = nullptr) const;
     core::Status prune(const SummaryCachePolicy& policy,
                        SummaryCacheStats* stats = nullptr) const;
     core::Status pruneIfNeeded(const SummaryCachePolicy& policy, std::uint64_t intervalSeconds,

@@ -14,6 +14,39 @@ enum class BinaryFormat { Unknown, MachO, ELF, PE, DEX, Archive };
 enum class Platform { Unknown, MacOS, IOS, Android, Windows, Linux };
 enum class Architecture { Unknown, Armv7, Armv7s, Arm64, Arm64e, X86, X86_64, RiscV64 };
 
+// Calling-convention families are deliberately more precise than Architecture.
+// They let the Engine transfer ABI knowledge across OSes without assuming that
+// every binary using the same ISA has the same varargs/aggregate conventions.
+enum class AbiFamily {
+    Unknown,
+    DarwinAapcs32,
+    DarwinAapcs64,
+    Aapcs32,
+    Aapcs64,
+    WindowsArm64,
+    SysVX86,
+    SysVX86_64,
+    WindowsX86,
+    WindowsX86_64,
+    RiscV64,
+};
+
+enum class ContractTransferClass { None, SemanticOnly, ScalarCallShape, ExactABI };
+
+struct AbiProfile {
+    AbiFamily family = AbiFamily::Unknown;
+    std::uint8_t pointerBits = 0;
+    bool littleEndian = true;
+};
+
+struct ContractShape {
+    bool semanticPortable = false;
+    bool variadic = false;
+    bool usesAggregate = false;
+    bool usesLongDouble = false;
+    bool usesVector = false;
+};
+
 struct Target {
     BinaryFormat format = BinaryFormat::Unknown;
     Platform platform = Platform::Unknown;
@@ -130,6 +163,11 @@ struct InspectionReport {
 const char* binaryFormatName(BinaryFormat value) noexcept;
 const char* platformName(Platform value) noexcept;
 const char* architectureName(Architecture value) noexcept;
+const char* abiFamilyName(AbiFamily value) noexcept;
+const char* contractTransferClassName(ContractTransferClass value) noexcept;
+AbiProfile abiProfile(Target target) noexcept;
+ContractTransferClass classifyContractTransfer(Target source, Target destination,
+                                               ContractShape shape = {}) noexcept;
 const char* buildToolName(std::uint32_t identifier) noexcept;
 std::string versionString(const Version& value);
 std::string sourceVersionString(const SourceVersion& value);

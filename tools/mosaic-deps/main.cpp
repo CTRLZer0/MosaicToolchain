@@ -323,6 +323,46 @@ void printRefinementText(const md::RefinementPlan& plan) {
   }
 }
 
+void printImpactJson(const md::ImpactPlan& plan) {
+  std::cout << "{\"traversedEdges\":" << plan.traversedEdges
+            << ",\"actionableSymbols\":" << plan.actionableSymbols
+            << ",\"truncated\":" << (plan.truncated ? "true" : "false")
+            << ",\"nodes\":[";
+  for (std::size_t i = 0; i < plan.nodes.size(); ++i) {
+    if (i) std::cout << ',';
+    const auto& node = plan.nodes[i];
+    std::cout << "{\"symbol\":\"" << jsonEscape(node.symbol)
+              << "\",\"distance\":" << node.distance
+              << ",\"staticReferences\":" << node.staticReferences
+              << ",\"actionable\":" << (node.actionable ? "true" : "false")
+              << ",\"priority\":" << node.priority << '}';
+  }
+  std::cout << "],\"consumers\":[";
+  for (std::size_t i = 0; i < plan.consumers.size(); ++i) {
+    if (i) std::cout << ',';
+    std::cout << '"' << jsonEscape(plan.consumers[i]) << '"';
+  }
+  std::cout << "]}\n";
+}
+
+void printImpactText(const md::ImpactPlan& plan) {
+  std::cout << "nodes=" << plan.nodes.size()
+            << " actionable=" << plan.actionableSymbols
+            << " consumers=" << plan.consumers.size()
+            << " edges=" << plan.traversedEdges
+            << " truncated=" << (plan.truncated ? "yes" : "no") << '\n';
+  for (const auto& node : plan.nodes) {
+    std::cout << "d=" << node.distance
+              << (node.actionable ? " actionable" : "")
+              << " refs=" << node.staticReferences
+              << " p=" << node.priority << ' ' << node.symbol << '\n';
+  }
+  if (!plan.consumers.empty()) {
+    std::cout << "consumers:\n";
+    for (const auto& consumer : plan.consumers) std::cout << "  " << consumer << '\n';
+  }
+}
+
 std::filesystem::path defaultCacheDirectory() {
     if (const char* value = std::getenv("MOSAIC_DEPS_CACHE"); value != nullptr && *value != '\0')
         return value;
@@ -559,6 +599,7 @@ void printUsage() {
   std::cerr << "usage: mosaic-deps inspect [--json] <artifact>\n"
                "       mosaic-deps plan [--json] [--trace FILE] [--entry SYMBOL] [--support FILE] [--rta] <artifact>\n"
                "       mosaic-deps refine [--json] --blocker SYMBOL [--blocker SYMBOL...] [--trace FILE] [--entry SYMBOL] [--support FILE] [--rta] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
+               "       mosaic-deps impact [--json] --symbol SYMBOL [--symbol SYMBOL...] [--trace FILE] [--support FILE] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
                "       common options: --no-cache --cache-stats --jobs N\n"
                "       mosaic-deps backends\n";
@@ -573,7 +614,8 @@ int main(int argc, char **argv) {
   }
   if (argc < 3) { printUsage(); return 2; }
   const std::string_view command = argv[1];
-  if (command != "inspect" && command != "plan" && command != "refine" && command != "corpus") {
+  if (command != "inspect" && command != "plan" && command != "refine" &&
+      command != "impact" && command != "corpus") {
     printUsage(); return 2;
   }
 
@@ -586,6 +628,7 @@ int main(int argc, char **argv) {
   std::vector<std::string> entryPoints;
   std::vector<std::string> supportFiles;
   std::vector<std::string> blockers;
+  std::vector<std::string> impactSymbols;
   bool rapidTypeAnalysis = false;
   std::size_t refinementDepth = 4;
   std::size_t refinementBudget = 4096;
@@ -602,8 +645,9 @@ int main(int argc, char **argv) {
     else if (arg == "--support" && command != "inspect" && index + 1 < argc) supportFiles.emplace_back(argv[++index]);
     else if (arg == "--rta" && command != "inspect" && command != "corpus") rapidTypeAnalysis = true;
     else if (arg == "--blocker" && command == "refine" && index + 1 < argc) blockers.emplace_back(argv[++index]);
-    else if (arg == "--depth" && command == "refine" && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
-    else if (arg == "--budget" && command == "refine" && index + 1 < argc) refinementBudget = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--symbol" && command == "impact" && index + 1 < argc) impactSymbols.emplace_back(argv[++index]);
+    else if (arg == "--depth" && (command == "refine" || command == "impact") && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--budget" && (command == "refine" || command == "impact") && index + 1 < argc) refinementBudget = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (!arg.empty() && arg.front() == '-') { printUsage(); return 2; }
     else artifacts.emplace_back(argv[index]);
   }
@@ -664,7 +708,7 @@ int main(int argc, char **argv) {
     }
   }
   PlanningBase base;
-  const auto detail = command == "refine" ? md::InspectionDetail::Full
+  const auto detail = (command == "refine" || command == "impact") ? md::InspectionDetail::Full
                     : !entryPoints.empty() ? md::InspectionDetail::Reachability
                                            : md::InspectionDetail::Summary;
   auto status = loadOrBuildPlanningBase(engine, artifacts.front(), entryPoints, rapidTypeAnalysis,
@@ -681,6 +725,15 @@ int main(int argc, char **argv) {
     status = md::buildRefinementPlan(base.state, blockers, options, refinement);
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
     if (json) printRefinementJson(refinement); else printRefinementText(refinement);
+  } else if (command == "impact") {
+    if (impactSymbols.empty()) { std::cerr << "mosaic-deps: impact requires at least one --symbol\n"; return 2; }
+    md::ImpactOptions options;
+    options.maximumDepth = refinementDepth;
+    options.maximumSymbols = refinementBudget;
+    md::ImpactPlan impact;
+    status = md::buildImpactPlan(base.state, impactSymbols, options, impact);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+    if (json) printImpactJson(impact); else printImpactText(impact);
   } else {
     md::materializeIncrementalDemandOrder(base.state);
     if (json) printPlanJson(base.state.index); else printPlanText(base.state.index);

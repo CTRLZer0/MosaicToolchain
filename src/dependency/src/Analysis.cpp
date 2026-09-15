@@ -685,6 +685,128 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
     return core::Status::ok();
 }
 
+core::Status buildImpactPlan(const IncrementalDemandState& state,
+                             std::span<const std::string> symbols,
+                             ImpactOptions options,
+                             ImpactPlan& out) {
+    out = {};
+    if (options.maximumSymbols == 0U) {
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency impact symbol budget must be non-zero");
+    }
+
+    const auto demandFor = [&](const std::string& symbol) -> const DemandSummary* {
+        const auto found = state.symbolIndex.find(symbol);
+        return found == state.symbolIndex.end() ? nullptr : &state.index.demands[found->second];
+    };
+    std::unordered_set<std::string> consumers;
+    std::unordered_map<std::string, std::size_t> nodeIndex;
+    nodeIndex.reserve(std::min(options.maximumSymbols, state.index.demands.size()));
+    auto addNode = [&](std::string_view symbol, std::size_t distance) -> bool {
+        if (symbol.empty()) return false;
+        const std::string key(symbol);
+        if (const auto found = nodeIndex.find(key); found != nodeIndex.end()) {
+            out.nodes[found->second].distance = std::min(out.nodes[found->second].distance, distance);
+            return true;
+        }
+        if (out.nodes.size() >= options.maximumSymbols) {
+            out.truncated = true;
+            return false;
+        }
+        ImpactNode node;
+        node.symbol = key;
+        node.distance = distance;
+        if (const auto* demand = demandFor(node.symbol); demand != nullptr) {
+            node.staticReferences = demand->staticReferences;
+            node.actionable = demand->actionable;
+            node.priority = demand->priority;
+            for (const auto& consumer : demand->consumers) consumers.insert(consumer);
+            if (node.actionable) ++out.actionableSymbols;
+        }
+        nodeIndex.emplace(node.symbol, out.nodes.size());
+        out.nodes.push_back(std::move(node));
+        return true;
+    };
+
+    const auto& compact = state.referenceIndex;
+    const bool compactReady = compact.reverseOffsets.size() == compact.symbols.size() + 1U;
+    const auto compactID = [&](std::string_view symbol)
+        -> std::optional<CompactReferenceIndex::SymbolID> {
+        if (!compact.symbolToID.empty()) {
+            const auto found = compact.symbolToID.find(std::string(symbol));
+            if (found != compact.symbolToID.end()) return found->second;
+            return std::nullopt;
+        }
+        const auto found = std::lower_bound(
+            compact.symbols.begin(), compact.symbols.end(), symbol,
+            [](const std::string& lhs, std::string_view rhs) { return lhs < rhs; });
+        if (found == compact.symbols.end() || *found != symbol) return std::nullopt;
+        return static_cast<CompactReferenceIndex::SymbolID>(found - compact.symbols.begin());
+    };
+
+    if (compactReady) {
+        using SymbolID = CompactReferenceIndex::SymbolID;
+        std::queue<std::pair<SymbolID, std::size_t>> pending;
+        std::vector<std::size_t> best(compact.symbols.size(), kUnreachable);
+        for (const auto& symbol : symbols) {
+            if (symbol.empty()) continue;
+            addNode(symbol, 0U);
+            const auto id = compactID(symbol);
+            if (!id.has_value() || best[*id] == 0U) continue;
+            best[*id] = 0U;
+            pending.emplace(*id, 0U);
+        }
+        while (!pending.empty()) {
+            const auto [current, depth] = pending.front(); pending.pop();
+            if (depth >= options.maximumDepth) continue;
+            for (std::uint32_t edge = compact.reverseOffsets[current];
+                 edge < compact.reverseOffsets[current + 1U]; ++edge) {
+                ++out.traversedEdges;
+                const auto caller = compact.reverseTargets[edge];
+                const auto nextDepth = depth + 1U;
+                if (best[caller] <= nextDepth) continue;
+                best[caller] = nextDepth;
+                if (!addNode(compact.symbols[caller], nextDepth)) continue;
+                pending.emplace(caller, nextDepth);
+            }
+        }
+    } else {
+        std::queue<std::pair<std::string, std::size_t>> pending;
+        std::unordered_map<std::string, std::size_t> best;
+        for (const auto& symbol : symbols) {
+            if (symbol.empty()) continue;
+            addNode(symbol, 0U);
+            best.emplace(symbol, 0U);
+            pending.emplace(symbol, 0U);
+        }
+        while (!pending.empty()) {
+            auto [current, depth] = std::move(pending.front()); pending.pop();
+            if (depth >= options.maximumDepth) continue;
+            const auto found = state.reverseReferences.find(current);
+            if (found == state.reverseReferences.end()) continue;
+            for (const auto& caller : found->second) {
+                ++out.traversedEdges;
+                const auto nextDepth = depth + 1U;
+                const auto previous = best.find(caller);
+                if (previous != best.end() && previous->second <= nextDepth) continue;
+                best[caller] = nextDepth;
+                if (!addNode(caller, nextDepth)) continue;
+                pending.emplace(caller, nextDepth);
+            }
+        }
+    }
+
+    std::sort(out.nodes.begin(), out.nodes.end(), [](const auto& lhs, const auto& rhs) {
+        if (lhs.distance != rhs.distance) return lhs.distance < rhs.distance;
+        if (lhs.actionable != rhs.actionable) return lhs.actionable > rhs.actionable;
+        if (lhs.priority != rhs.priority) return lhs.priority > rhs.priority;
+        return lhs.symbol < rhs.symbol;
+    });
+    out.consumers.assign(consumers.begin(), consumers.end());
+    std::sort(out.consumers.begin(), out.consumers.end());
+    return core::Status::ok();
+}
+
 core::Status buildRefinementPlan(const InspectionReport& report,
                                  const CombinedSummaryIndex& summary,
                                  std::span<const std::string> blockers,

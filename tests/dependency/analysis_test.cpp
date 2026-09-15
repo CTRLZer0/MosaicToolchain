@@ -156,6 +156,25 @@ int main() {
         assert(compactPlan.truncated == legacyPlan.truncated);
         assert(compactPlan.frontier == legacyPlan.frontier);
         assert(compactPlan.nodes.size() == legacyPlan.nodes.size());
+
+        const std::vector<std::string> impactRoots{"C"};
+        md::ImpactOptions impactOptions;
+        impactOptions.maximumDepth = 3;
+        impactOptions.maximumSymbols = 32;
+        md::ImpactPlan compactImpact;
+        md::ImpactPlan legacyImpact;
+        assert(md::buildImpactPlan(indexed, impactRoots, impactOptions, compactImpact));
+        assert(md::buildImpactPlan(legacy, impactRoots, impactOptions, legacyImpact));
+        assert(compactImpact.traversedEdges == legacyImpact.traversedEdges);
+        assert(compactImpact.actionableSymbols == legacyImpact.actionableSymbols);
+        assert(compactImpact.consumers == legacyImpact.consumers);
+        assert(compactImpact.nodes.size() == 4U);
+        assert(compactImpact.nodes.size() == legacyImpact.nodes.size());
+        for (std::size_t i = 0; i < compactImpact.nodes.size(); ++i) {
+            assert(compactImpact.nodes[i].symbol == legacyImpact.nodes[i].symbol);
+            assert(compactImpact.nodes[i].distance == legacyImpact.nodes[i].distance);
+        }
+
         for (std::size_t i = 0; i < compactPlan.nodes.size(); ++i) {
             const auto& lhs = compactPlan.nodes[i];
             const auto& rhs = legacyPlan.nodes[i];

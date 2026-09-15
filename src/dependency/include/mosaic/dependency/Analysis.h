@@ -108,6 +108,27 @@ struct RefinementPlan {
     bool truncated = false;
 };
 
+struct ImpactOptions {
+    std::size_t maximumDepth = 8;
+    std::size_t maximumSymbols = 16384;
+};
+
+struct ImpactNode {
+    std::string symbol;
+    std::size_t distance = static_cast<std::size_t>(-1);
+    std::uint64_t staticReferences = 0;
+    bool actionable = false;
+    double priority = 0.0;
+};
+
+struct ImpactPlan {
+    std::vector<ImpactNode> nodes;
+    std::vector<std::string> consumers;
+    std::size_t actionableSymbols = 0;
+    std::size_t traversedEdges = 0;
+    bool truncated = false;
+};
+
 struct CorpusMember {
     std::string identity;
     CombinedSummaryIndex summary;
@@ -188,6 +209,10 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
                                  std::span<const std::string> blockers,
                                  RefinementOptions options,
                                  RefinementPlan& out);
+core::Status buildImpactPlan(const IncrementalDemandState& state,
+                             std::span<const std::string> symbols,
+                             ImpactOptions options,
+                             ImpactPlan& out);
 core::Status buildCorpusPlan(std::span<const CorpusMember> members, CorpusPlan& out);
 
 }  // namespace mosaic::dependency

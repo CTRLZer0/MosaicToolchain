@@ -73,3 +73,10 @@ not persisted. `refine` traverses integer IDs and only materializes names for re
 remain a construction/fallback surface for source compatibility, but cached states use the compact relation as
 the primary representation. This makes graph queries suitable for long-lived Studio sessions and also reduces
 multi-process CLI state load cost.
+
+### Reverse impact queries
+
+The compact reference index also supports reverse-impact traversal. `mosaic-deps impact`
+starts from one or more symbols and follows callers transitively, reporting affected symbols,
+actionable demands, static-reference weight and consumer images. This is intended as the
+foundation for Studio workflows such as “what does this shim unlock?” without rebuilding the graph.

@@ -30,6 +30,9 @@ struct SummaryCacheStats {
     std::size_t semanticStateHits = 0;
     std::size_t semanticStateMisses = 0;
     std::size_t semanticStateStores = 0;
+    std::size_t imageHits = 0;
+    std::size_t imageMisses = 0;
+    std::size_t imageStores = 0;
     std::size_t fingerprintMetadataHits = 0;
     std::size_t fingerprintHashes = 0;
     std::uint64_t fingerprintBytes = 0;
@@ -52,6 +55,16 @@ public:
                            bool& hit, SummaryCacheStats* stats = nullptr) const;
     core::Status storeByKey(std::string_view artifactKey, const InspectionReport& report,
                             SummaryCacheStats* stats = nullptr) const;
+    core::Status loadImage(const std::filesystem::path& artifact, std::string_view queryKey,
+                           Image& image, bool& hit,
+                           SummaryCacheStats* stats = nullptr) const;
+    core::Status storeImage(const std::filesystem::path& artifact, std::string_view queryKey,
+                            const Image& image, SummaryCacheStats* stats = nullptr) const;
+    core::Status loadImageByKey(std::string_view artifactKey, std::string_view queryKey,
+                                Image& image, bool& hit,
+                                SummaryCacheStats* stats = nullptr) const;
+    core::Status storeImageByKey(std::string_view artifactKey, std::string_view queryKey,
+                                 const Image& image, SummaryCacheStats* stats = nullptr) const;
     core::Status loadAnalysis(const std::filesystem::path& artifact, std::string_view queryKey,
                               CombinedSummaryIndex& index, bool& hit,
                               SummaryCacheStats* stats = nullptr) const;

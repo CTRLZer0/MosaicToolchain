@@ -22,3 +22,19 @@ Runtime evidence and support updates can use the deferred APIs to mutate only to
 Backends should report every filesystem observation that can influence resolution. This includes successful reads and failed probes such as `@rpath` candidates. The cache layer is format-independent, so Mach-O, ELF, PE/COFF, DEX/APK and future formats share the same invalidation semantics.
 
 Future per-image/member caches should use the same projection keys to stop propagation when a reparsed child produces an unchanged normalized result.
+
+## Per-image summary cache
+
+Closure inspection now has a second incremental boundary below the root report.
+Each backend may persist a compact normalized `Image` summary keyed by the artifact
+fingerprint plus a backend/query version. Mach-O uses this to reuse unchanged
+dylibs/framework members independently when another member changes.
+
+The normalized image carries dependency search paths and import-completeness state,
+so closure expansion no longer requires retaining the parser-specific Mach-O AST.
+The same model maps naturally to ELF RPATH/RUNPATH and future PE/DEX search data.
+
+This follows the ThinLTO split between cheap per-module summaries and a global
+combined index: local parse work is reused independently and only the global view
+is recomposed. The next storage tier should reduce cold-population cost by pairing
+path/stat or intrinsic binary identities with the strong content-addressed cache.

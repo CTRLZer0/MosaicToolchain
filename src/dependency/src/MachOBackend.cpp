@@ -1,4 +1,5 @@
 #include <mosaic/dependency/Builtins.h>
+#include <mosaic/dependency/SummaryCache.h>
 
 #include <algorithm>
 #include <array>
@@ -51,7 +52,7 @@ struct DependencyResolution {
 };
 
 std::optional<std::filesystem::path>
-resolveRunPath(std::string_view value, const macho::ParsedImage &importer,
+resolveRunPath(std::string_view value, const Image &importer,
                const std::filesystem::path &executableDirectory) {
   const auto loaderDirectory = importer.path.parent_path();
   if (hasPrefix(value, "@loader_path")) {
@@ -68,7 +69,7 @@ resolveRunPath(std::string_view value, const macho::ParsedImage &importer,
 }
 
 DependencyResolution
-resolveDependency(const macho::ParsedImage &importer,
+resolveDependency(const Image &importer,
                   std::string_view dependency,
                   const std::filesystem::path &executableDirectory) {
   if (isSystemInstallName(dependency))
@@ -85,7 +86,7 @@ resolveDependency(const macho::ParsedImage &importer,
   } else if (hasPrefix(dependency, "@rpath")) {
     const std::string suffix = tailAfterPrefix(dependency, "@rpath");
     bool hasSystemCandidate = false;
-    for (const auto &runPath : importer.runPaths) {
+    for (const auto &runPath : importer.dependencySearchPaths) {
       const auto base = resolveRunPath(runPath, importer, executableDirectory);
       if (!base.has_value())
         continue;
@@ -133,7 +134,39 @@ Image normalize(const macho::ParsedImage &parsed) {
   for (const auto &dependency : parsed.dependencies) {
     image.dependencies.push_back({dependency.name, dependency.weak});
   }
+  image.dependencySearchPaths = parsed.runPaths;
+  image.importsComplete = parsed.importsComplete;
+  image.importDiagnostic = parsed.importDiagnostic;
   return image;
+}
+
+std::string imageQueryKey(std::optional<Architecture> preferredArchitecture) {
+  std::string key = "macho-image-summary-v1;arch=";
+  key += preferredArchitecture.has_value() ? architectureName(*preferredArchitecture) : "auto";
+  return key;
+}
+
+core::Status loadOrParseImage(const std::filesystem::path& path,
+                              std::optional<Architecture> preferredArchitecture,
+                              const InspectionRequest& request, Image& image) {
+  const auto queryKey = imageQueryKey(preferredArchitecture);
+  if (!request.incrementalCacheDirectory.empty()) {
+    SummaryCache cache(request.incrementalCacheDirectory);
+    bool hit = false;
+    auto status = cache.loadImage(path, queryKey, image, hit, request.cacheStats);
+    if (!status) return status;
+    if (hit) return core::Status::ok();
+  }
+
+  macho::ParsedImage parsed;
+  auto status = macho::parse(path, {preferredArchitecture}, parsed);
+  if (!status) return status;
+  image = normalize(parsed);
+  if (!request.incrementalCacheDirectory.empty()) {
+    SummaryCache cache(request.incrementalCacheDirectory);
+    (void)cache.storeImage(path, queryKey, image, request.cacheStats);
+  }
+  return core::Status::ok();
 }
 
 bool looksLikeMachO(std::span<const std::byte> prefix) {
@@ -191,10 +224,9 @@ public:
           "Mach-O inspection root is not a regular file");
     }
 
-    macho::ParsedImage rootImage;
-    auto status = macho::parse(*root, {}, rootImage);
-    if (!status)
-      return status;
+    Image rootImage;
+    auto status = loadOrParseImage(*root, std::nullopt, request, rootImage);
+    if (!status) return status;
     const Architecture rootArchitecture = rootImage.target.architecture;
     const Platform rootPlatform = rootImage.target.platform;
     const auto executableDirectory = root->parent_path();
@@ -202,22 +234,20 @@ public:
     InspectionReport inspected;
     inspected.backend = std::string(id());
     inspected.root = *root;
-    std::vector<macho::ParsedImage> parsedImages;
-    parsedImages.push_back(std::move(rootImage));
-    inspected.images.push_back(normalize(parsedImages.front()));
-    if (!parsedImages.front().importsComplete) {
+    inspected.images.push_back(std::move(rootImage));
+    if (!inspected.images.front().importsComplete) {
       inspected.failures.push_back(
-          {parsedImages.front().path, parsedImages.front().importDiagnostic});
+          {inspected.images.front().path, inspected.images.front().importDiagnostic});
     }
 
     std::map<std::filesystem::path, std::size_t> indexes;
     indexes.emplace(*root, 0U);
     for (std::size_t next = 0U;
-         request.expandClosure && next < parsedImages.size(); ++next) {
-      const auto dependencies = parsedImages[next].dependencies;
+         request.expandClosure && next < inspected.images.size(); ++next) {
+      const auto dependencies = inspected.images[next].dependencies;
       for (const auto &dependency : dependencies) {
         const auto resolution = resolveDependency(
-            parsedImages[next], dependency.name, executableDirectory);
+            inspected.images[next], dependency.name, executableDirectory);
         for (const auto& probe : resolution.probes) {
           std::error_code probeError;
           const bool present = std::filesystem::is_regular_file(probe, probeError) && !probeError;
@@ -229,7 +259,7 @@ public:
         if (!resolution.path.has_value()) {
           if (!dependency.weak) {
             inspected.failures.push_back(
-                {parsedImages[next].path,
+                {inspected.images[next].path,
                  "required Mach-O dependency could not be resolved: " +
                      dependency.name});
           }
@@ -237,14 +267,14 @@ public:
         }
         if (indexes.contains(*resolution.path))
           continue;
-        if (parsedImages.size() >= request.maximumImages) {
+        if (inspected.images.size() >= request.maximumImages) {
           return core::Status::error(
               core::StatusCode::ResourceExhausted,
               "Mach-O dependency closure exceeds maximumImages");
         }
 
-        macho::ParsedImage child;
-        status = macho::parse(*resolution.path, {rootArchitecture}, child);
+        Image child;
+        status = loadOrParseImage(*resolution.path, rootArchitecture, request, child);
         if (!status) {
           inspected.failures.push_back({*resolution.path, status.message});
           continue;
@@ -257,13 +287,12 @@ public:
                                  "with the root image"});
           continue;
         }
-        const std::size_t index = parsedImages.size();
+        const std::size_t index = inspected.images.size();
         indexes.emplace(*resolution.path, index);
-        parsedImages.push_back(std::move(child));
-        inspected.images.push_back(normalize(parsedImages.back()));
-        if (!parsedImages.back().importsComplete) {
+        inspected.images.push_back(std::move(child));
+        if (!inspected.images.back().importsComplete) {
           inspected.failures.push_back(
-              {parsedImages.back().path, parsedImages.back().importDiagnostic});
+              {inspected.images.back().path, inspected.images.back().importDiagnostic});
         }
       }
     }

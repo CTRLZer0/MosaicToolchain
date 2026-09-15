@@ -346,7 +346,10 @@ mosaic::core::Status inspectArtifact(md::Engine& engine, const std::filesystem::
     bool hit = false;
     const auto cacheStatus = cache.load(artifact, report, hit, &stats);
     if (cacheStatus && hit) return mosaic::core::Status::ok();
-    auto status = engine.inspect({artifact}, report);
+    md::InspectionRequest request{artifact};
+    request.incrementalCacheDirectory = cacheDirectory;
+    request.cacheStats = &stats;
+    auto status = engine.inspect(request, report);
     if (!status) return status;
     (void)cache.store(artifact, report, &stats);
     md::SummaryCachePolicy policy;
@@ -367,6 +370,9 @@ void printCacheStats(const md::SummaryCacheStats& stats, const std::filesystem::
               << " semantic-state-hits=" << stats.semanticStateHits
               << " semantic-state-misses=" << stats.semanticStateMisses
               << " semantic-state-stores=" << stats.semanticStateStores
+              << " image-hits=" << stats.imageHits
+              << " image-misses=" << stats.imageMisses
+              << " image-stores=" << stats.imageStores
               << " fingerprint-metadata-hits=" << stats.fingerprintMetadataHits
               << " fingerprint-hashes=" << stats.fingerprintHashes
               << " fingerprint-bytes=" << stats.fingerprintBytes
@@ -421,7 +427,10 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
         if (!status) return status;
     }
     if (!reportHit) {
-        status = engine.inspect({artifact}, report);
+        md::InspectionRequest request{artifact};
+        request.incrementalCacheDirectory = cacheDirectory;
+        request.cacheStats = &stats;
+        status = engine.inspect(request, report);
         if (!status) return status;
         if (useCache) (void)cache.storeByKey(artifactKey, report, &stats);
     }

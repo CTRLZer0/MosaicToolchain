@@ -14,12 +14,13 @@
 
 namespace mosaic::dependency {
 namespace {
-constexpr std::array<char, 8> kMagic{{'M','D','S','U','M','0','0','6'}};
+constexpr std::array<char, 8> kMagic{{'M','D','S','U','M','0','0','7'}};
+constexpr std::array<char, 8> kImageMagic{{'M','D','I','M','G','0','0','1'}};
 constexpr std::array<char, 8> kInputMagic{{'M','D','I','N','P','0','0','1'}};
 constexpr std::array<char, 8> kFingerprintMagic{{'M','D','F','P','0','0','0','1'}};
 constexpr std::array<char, 8> kAnalysisMagic{{'M','D','P','L','A','N','0','3'}};
 constexpr std::array<char, 8> kStateMagic{{'M','D','S','T','A','T','0','1'}};
-constexpr std::string_view kSalt = "mosaic-dependency-summary-v6-observed-inputs-v1";
+constexpr std::string_view kSalt = "mosaic-dependency-summary-v7-image-summaries-v1";
 constexpr std::uint32_t kMaximumCollection = 16U * 1024U * 1024U;
 constexpr std::uint32_t kMaximumString = 64U * 1024U * 1024U;
 
@@ -123,12 +124,13 @@ void writeImage(Writer& w, const Image& image) {
     w.string(image.path.string()); w.string(image.identity); w.u8(static_cast<std::uint8_t>(image.target.format));
     w.u8(static_cast<std::uint8_t>(image.target.platform)); w.u8(static_cast<std::uint8_t>(image.target.architecture));
     w.count(image.dependencies); for(const auto& d:image.dependencies){w.string(d.name);w.boolean(d.weak);}
+    w.count(image.dependencySearchPaths); for(const auto& path:image.dependencySearchPaths)w.string(path);
     w.count(image.imports); for(const auto& s:image.imports){w.string(s.name);w.string(s.provider);w.boolean(s.weak);w.u32(s.referenceCount);w.u64(s.runtimeHits);}
     w.count(image.exports); for(const auto& s:image.exports)w.string(s.name);
     w.count(image.references); for(const auto& e:image.references){w.string(e.from);w.string(e.to);w.u8(static_cast<std::uint8_t>(e.kind));w.u32(e.count);w.boolean(e.dynamicDispatch);}
     w.count(image.typeRelations); for(const auto& rel:image.typeRelations){w.string(rel.type);w.string(rel.supertype);w.boolean(rel.interfaceRelation);}
     w.count(image.instantiatedTypes); for(const auto& type:image.instantiatedTypes)w.string(type);
-    writeBuild(w,image.build);
+    writeBuild(w,image.build); w.boolean(image.importsComplete); w.string(image.importDiagnostic);
 }
 
 bool readImage(Reader& r, Image& image) {
@@ -136,12 +138,25 @@ bool readImage(Reader& r, Image& image) {
     if(!r.string(path)||!r.string(image.identity)||!r.u8(format)||!r.u8(platform)||!r.u8(arch))return false;
     image.path=path; image.target={static_cast<BinaryFormat>(format),static_cast<Platform>(platform),static_cast<Architecture>(arch)};
     std::uint32_t n=0;if(!r.count(n))return false;image.dependencies.resize(n);for(auto& d:image.dependencies)if(!r.string(d.name)||!r.boolean(d.weak))return false;
+    if(!r.count(n))return false;image.dependencySearchPaths.resize(n);for(auto& path:image.dependencySearchPaths)if(!r.string(path))return false;
     if(!r.count(n))return false;image.imports.resize(n);for(auto& s:image.imports)if(!r.string(s.name)||!r.string(s.provider)||!r.boolean(s.weak)||!r.u32(s.referenceCount)||!r.u64(s.runtimeHits))return false;
     if(!r.count(n))return false;image.exports.resize(n);for(auto& s:image.exports)if(!r.string(s.name))return false;
     if(!r.count(n))return false;image.references.resize(n);for(auto& e:image.references){std::uint8_t kind=0;if(!r.string(e.from)||!r.string(e.to)||!r.u8(kind)||!r.u32(e.count)||!r.boolean(e.dynamicDispatch))return false;e.kind=static_cast<ReferenceKind>(kind);}
     if(!r.count(n))return false;image.typeRelations.resize(n);for(auto& rel:image.typeRelations)if(!r.string(rel.type)||!r.string(rel.supertype)||!r.boolean(rel.interfaceRelation))return false;
     if(!r.count(n))return false;image.instantiatedTypes.resize(n);for(auto& type:image.instantiatedTypes)if(!r.string(type))return false;
-    return readBuild(r,image.build);
+    return readBuild(r,image.build) && r.boolean(image.importsComplete) && r.string(image.importDiagnostic);
+}
+
+core::Status serializeImage(const std::filesystem::path& path, const Image& image) {
+    Writer w(path);if(!w.good())return ioError("cannot create dependency image cache entry");
+    w.bytes(kImageMagic.data(),kImageMagic.size());writeImage(w,image);
+    return w.close()?core::Status::ok():ioError("failed writing dependency image cache entry");
+}
+core::Status deserializeImage(const std::filesystem::path& path, Image& image) {
+    Reader r(path);if(!r.good())return core::Status::error(core::StatusCode::NotFound,"dependency image cache entry not found");
+    std::array<char,8> magic{};if(!r.bytes(magic.data(),magic.size())||magic!=kImageMagic)return invalid("dependency image cache schema mismatch");
+    image={};if(!readImage(r,image))return invalid("dependency image cache body is malformed");
+    return core::Status::ok();
 }
 
 core::Status serialize(const std::filesystem::path& path, const InspectionReport& report) {
@@ -251,6 +266,9 @@ std::string queryFingerprint(std::string_view query) {
 }
 
 std::filesystem::path cachePath(const std::filesystem::path& directory, std::string_view key) { return directory/(std::string(key)+".mdsum"); }
+std::filesystem::path imageCachePath(const std::filesystem::path& directory, std::string_view artifactKey, std::string_view queryKey) {
+    return directory/"images"/(std::string(artifactKey)+"."+queryFingerprint(queryKey)+".mdimage");
+}
 std::filesystem::path analysisCachePath(const std::filesystem::path& directory, std::string_view artifactKey, std::string_view queryKey) {
     return directory/(std::string(artifactKey)+"."+queryFingerprint(queryKey)+".mdplan");
 }
@@ -467,6 +485,38 @@ core::Status SummaryCache::storeByKey(std::string_view artifactKey, const Inspec
     if(stats)++stats->stores;return core::Status::ok();
 }
 
+core::Status SummaryCache::loadImage(const std::filesystem::path& artifact, std::string_view queryKey,
+                                         Image& image, bool& hit, SummaryCacheStats* stats) const {
+    std::string key;bool metadataHit=false;auto status=resolveContentKey(artifact,key,metadataHit,stats);if(!status)return status;
+    return loadImageByKey(key,queryKey,image,hit,stats);
+}
+
+core::Status SummaryCache::storeImage(const std::filesystem::path& artifact, std::string_view queryKey,
+                                      const Image& image, SummaryCacheStats* stats) const {
+    std::string key;bool metadataHit=false;auto status=resolveContentKey(artifact,key,metadataHit,stats);if(!status)return status;
+    return storeImageByKey(key,queryKey,image,stats);
+}
+
+core::Status SummaryCache::loadImageByKey(std::string_view artifactKey, std::string_view queryKey,
+                                              Image& image, bool& hit, SummaryCacheStats* stats) const {
+    hit=false;const auto path=imageCachePath(directory_,artifactKey,queryKey);std::error_code ec;
+    if(!std::filesystem::is_regular_file(path,ec)){if(stats)++stats->imageMisses;return core::Status::ok();}
+    auto status=deserializeImage(path,image);
+    if(!status){std::filesystem::remove(path,ec);if(stats)++stats->imageMisses;return core::Status::ok();}
+    hit=true;if(stats)++stats->imageHits;std::filesystem::last_write_time(path,std::filesystem::file_time_type::clock::now(),ec);return core::Status::ok();
+}
+
+core::Status SummaryCache::storeImageByKey(std::string_view artifactKey, std::string_view queryKey,
+                                               const Image& image, SummaryCacheStats* stats) const {
+    std::error_code ec;const auto finalPath=imageCachePath(directory_,artifactKey,queryKey);
+    std::filesystem::create_directories(finalPath.parent_path(),ec);if(ec)return ioError("cannot create dependency image cache directory");
+    const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();const auto temp=finalPath.string()+".tmp."+std::to_string(stamp);
+    auto status=serializeImage(temp,image);if(!status){std::filesystem::remove(temp,ec);return status;}
+    std::filesystem::remove(finalPath,ec);ec.clear();std::filesystem::rename(temp,finalPath,ec);
+    if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish dependency image cache entry");}
+    if(stats)++stats->imageStores;return core::Status::ok();
+}
+
 core::Status SummaryCache::loadAnalysis(const std::filesystem::path& artifact, std::string_view queryKey,
                                             CombinedSummaryIndex& index, bool& hit, SummaryCacheStats* stats) const {
     std::string key;bool metadataHit=false;auto status=resolveContentKey(artifact,key,metadataHit,stats);if(!status)return status;
@@ -550,7 +600,7 @@ core::Status SummaryCache::storeSemanticState(std::string_view semanticKey, std:
 core::Status SummaryCache::prune(const SummaryCachePolicy& policy, SummaryCacheStats* stats) const {
     std::error_code ec;if(!std::filesystem::exists(directory_,ec))return core::Status::ok();
     struct Entry{std::filesystem::path path;std::uint64_t size;std::filesystem::file_time_type time;};std::vector<Entry> entries;std::uint64_t total=0;const auto now=std::filesystem::file_time_type::clock::now();
-    for(std::filesystem::recursive_directory_iterator it(directory_,ec),end;!ec&&it!=end;it.increment(ec)){if(!it->is_regular_file(ec))continue;const auto ext=it->path().extension();if(ext!=".mdsum"&&ext!=".mdplan"&&ext!=".mdstate"&&ext!=".mddeps"&&ext!=".mdfp")continue;const auto size=static_cast<std::uint64_t>(it->file_size(ec));if(ec){ec.clear();continue;}const auto time=it->last_write_time(ec);if(ec){ec.clear();continue;}const auto age=now>=time?std::chrono::duration_cast<std::chrono::seconds>(now-time).count():0;if(policy.maximumAgeSeconds!=0&&static_cast<std::uint64_t>(age)>policy.maximumAgeSeconds){std::filesystem::remove(it->path(),ec);if(!ec&&stats){++stats->prunedEntries;stats->prunedBytes+=size;}ec.clear();continue;}entries.push_back({it->path(),size,time});total+=size;}
+    for(std::filesystem::recursive_directory_iterator it(directory_,ec),end;!ec&&it!=end;it.increment(ec)){if(!it->is_regular_file(ec))continue;const auto ext=it->path().extension();if(ext!=".mdsum"&&ext!=".mdplan"&&ext!=".mdstate"&&ext!=".mddeps"&&ext!=".mdfp"&&ext!=".mdimage")continue;const auto size=static_cast<std::uint64_t>(it->file_size(ec));if(ec){ec.clear();continue;}const auto time=it->last_write_time(ec);if(ec){ec.clear();continue;}const auto age=now>=time?std::chrono::duration_cast<std::chrono::seconds>(now-time).count():0;if(policy.maximumAgeSeconds!=0&&static_cast<std::uint64_t>(age)>policy.maximumAgeSeconds){std::filesystem::remove(it->path(),ec);if(!ec&&stats){++stats->prunedEntries;stats->prunedBytes+=size;}ec.clear();continue;}entries.push_back({it->path(),size,time});total+=size;}
     if(ec)return ioError("cannot scan dependency summary cache");std::sort(entries.begin(),entries.end(),[](const auto& x,const auto& y){return x.time<y.time;});std::size_t cursor=0;
     while(cursor<entries.size()&&((policy.maximumEntries!=0&&entries.size()-cursor>policy.maximumEntries)||(policy.maximumBytes!=0&&total>policy.maximumBytes))){const auto& entry=entries[cursor++];std::filesystem::remove(entry.path,ec);if(!ec){total-=std::min(total,entry.size);if(stats){++stats->prunedEntries;stats->prunedBytes+=entry.size;}}ec.clear();}return core::Status::ok();
 }

@@ -10,6 +10,8 @@
 
 namespace mosaic::dependency {
 
+struct SummaryCacheStats;
+
 enum class BinaryFormat { Unknown, MachO, ELF, PE, DEX, Archive };
 enum class Platform { Unknown, MacOS, IOS, Android, Windows, Linux };
 enum class Architecture { Unknown, Armv7, Armv7s, Arm64, Arm64e, X86, X86_64, RiscV64 };
@@ -134,12 +136,18 @@ struct Image {
     std::string identity;
     Target target;
     std::vector<Dependency> dependencies;
+    // Backend-normalized search roots (Mach-O LC_RPATH, ELF RPATH/RUNPATH,
+    // and equivalent future formats). Keeping these in the compact image
+    // summary allows closure expansion without retaining parser-specific ASTs.
+    std::vector<std::string> dependencySearchPaths;
     std::vector<SymbolImport> imports;
     std::vector<SymbolExport> exports;
     std::vector<ReferenceEdge> references;
     std::vector<TypeRelation> typeRelations;
     std::vector<std::string> instantiatedTypes;
     BuildMetadata build;
+    bool importsComplete = true;
+    std::string importDiagnostic;
 };
 
 struct Failure {
@@ -162,6 +170,11 @@ struct InspectionRequest {
     std::filesystem::path root;
     bool expandClosure = true;
     std::size_t maximumImages = 100'000;
+    // Optional persistent cache shared by all format backends. Backends store
+    // compact, content-addressed image summaries here and can therefore reuse
+    // unchanged members when only part of a dependency closure changes.
+    std::filesystem::path incrementalCacheDirectory;
+    SummaryCacheStats* cacheStats = nullptr;
 };
 
 struct InspectionReport {

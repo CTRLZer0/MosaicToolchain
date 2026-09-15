@@ -26,6 +26,7 @@ int main() {
     image.identity = "fixture";
     image.target = {md::BinaryFormat::DEX, md::Platform::Android, md::Architecture::Arm64};
     image.dependencies.push_back({"provider", false});
+    image.dependencySearchPaths = {"@loader_path/Frameworks", "$ORIGIN/lib"};
     image.imports.push_back({"Lapi/Foo;->call()V", "provider", false, 7, 3});
     image.exports.push_back({"Lapp/Main;"});
     image.references.push_back({"Lapp/Main;->start()V", "Lapi/Foo;->call()V",
@@ -33,6 +34,8 @@ int main() {
     image.typeRelations.push_back({"Lapp/Main;", "Landroid/app/Activity;", false});
     image.instantiatedTypes.push_back("Lapp/Main;");
     image.build.minimumOS = md::Version{14, 0, 0};
+    image.importsComplete = false;
+    image.importDiagnostic = "synthetic partial imports";
     source.images.push_back(image);
     source.failures.push_back({artifact, "synthetic"});
     source.inputs.push_back({artifact, md::InputObservationKind::File});
@@ -53,6 +56,18 @@ int main() {
     assert(restored.references.size() == 1 && restored.references[0].dynamicDispatch);
     assert(restored.typeRelations.size() == 1 && restored.instantiatedTypes.size() == 1);
     assert(restored.build.minimumOS && restored.build.minimumOS->major == 14);
+    assert(restored.dependencySearchPaths == image.dependencySearchPaths);
+    assert(!restored.importsComplete && restored.importDiagnostic == image.importDiagnostic);
+
+    md::Image imageSummary;
+    bool imageHit = false;
+    assert(cache.storeImage(artifact, "macho-image-summary-v1;arch=arm64", image, &stats));
+    assert(cache.loadImage(artifact, "macho-image-summary-v1;arch=arm64",
+                           imageSummary, imageHit, &stats));
+    assert(imageHit && stats.imageHits == 1 && stats.imageStores == 1);
+    assert(imageSummary.identity == image.identity);
+    assert(imageSummary.dependencySearchPaths == image.dependencySearchPaths);
+    assert(!imageSummary.importsComplete && imageSummary.importDiagnostic == image.importDiagnostic);
 
     std::string artifactKey;
     assert(md::SummaryCache::contentKey(artifact, artifactKey));

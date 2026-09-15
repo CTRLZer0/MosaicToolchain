@@ -1,4 +1,5 @@
 #include <mosaic/dependency/Engine.h>
+#include <mosaic/dependency/SummaryCache.h>
 
 #include <algorithm>
 #include <cassert>
@@ -422,6 +423,38 @@ int main() {
                    "/System/Library/Frameworks/UIKit.framework/UIKit"));
   assert(hasExport(report.images[0], "_rootExport"));
   assert(report.images[1].target.architecture == md::Architecture::Armv7);
+
+  // Per-image summaries make a closure incrementally reusable. The first run
+  // populates root+child, the second is fully hot, and changing only the child
+  // must keep the root green while reparsing just that child.
+  const auto cacheDirectory = tree.root / "cache";
+  md::SummaryCacheStats imageStats;
+  md::InspectionRequest cachedRequest{root};
+  cachedRequest.incrementalCacheDirectory = cacheDirectory;
+  cachedRequest.cacheStats = &imageStats;
+  md::InspectionReport cachedReport;
+  status = engine.inspect(cachedRequest, cachedReport);
+  assert(status && cachedReport.images.size() == 2U);
+  assert(imageStats.imageMisses == 2U && imageStats.imageStores == 2U);
+
+  imageStats = {};
+  cachedReport = {};
+  status = engine.inspect(cachedRequest, cachedReport);
+  assert(status && cachedReport.images.size() == 2U);
+  assert(imageStats.imageHits == 2U && imageStats.imageMisses == 0U);
+
+  {
+    std::ofstream append(tree.root / "Frameworks/libChild.dylib",
+                         std::ios::binary | std::ios::app);
+    append.put('\0');
+    assert(append);
+  }
+  imageStats = {};
+  cachedReport = {};
+  status = engine.inspect(cachedRequest, cachedReport);
+  assert(status && cachedReport.images.size() == 2U);
+  assert(imageStats.imageHits == 1U && imageStats.imageMisses == 1U &&
+         imageStats.imageStores == 1U);
 
   const auto wrapRoot = writeFile(tree.root / "Wraparound", armv7WraparoundBind());
   md::InspectionReport wrapReport;

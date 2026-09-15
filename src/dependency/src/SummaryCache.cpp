@@ -292,16 +292,11 @@ std::filesystem::path normalizedAbsolutePath(const std::filesystem::path& path) 
     return (ec ? path : absolute).lexically_normal();
 }
 
-struct FileWitness {
-    std::uint64_t size = 0;
-    std::int64_t writeTime = 0;
-};
-
-bool sameWitness(const FileWitness& lhs, const FileWitness& rhs) {
+bool sameWitness(const ArtifactWitness& lhs, const ArtifactWitness& rhs) {
     return lhs.size == rhs.size && lhs.writeTime == rhs.writeTime;
 }
 
-core::Status fileWitness(const std::filesystem::path& path, FileWitness& out) {
+core::Status fileWitness(const std::filesystem::path& path, ArtifactWitness& out) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec)
         return core::Status::error(core::StatusCode::NotFound, "dependency artifact is not a regular file");
@@ -321,7 +316,7 @@ std::filesystem::path fingerprintRecordPath(const std::filesystem::path& directo
 }
 
 bool readFingerprintRecord(const std::filesystem::path& path, std::string& artifactPath,
-                           FileWitness& witness, std::string& key) {
+                           ArtifactWitness& witness, std::string& key) {
     Reader r(path);
     std::array<char,8> magic{};
     std::uint64_t writeBits=0;
@@ -332,7 +327,7 @@ bool readFingerprintRecord(const std::filesystem::path& path, std::string& artif
 }
 
 core::Status writeFingerprintRecord(const std::filesystem::path& path, std::string_view artifactPath,
-                                    const FileWitness& witness, std::string_view key) {
+                                    const ArtifactWitness& witness, std::string_view key) {
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(),ec);
     if(ec)return ioError("cannot create dependency fingerprint cache directory");
@@ -348,30 +343,46 @@ core::Status writeFingerprintRecord(const std::filesystem::path& path, std::stri
     return core::Status::ok();
 }
 
-core::Status resolveContentKeyFast(const std::filesystem::path& directory,
-                                   const std::filesystem::path& artifact, std::string& out,
-                                   bool& metadataHit, SummaryCacheStats* stats) {
-    metadataHit=false;
+core::Status lookupContentKeyWitness(const std::filesystem::path& directory,
+                                          const std::filesystem::path& artifact,
+                                          const ArtifactWitness& current,
+                                          std::string& out, bool& hit,
+                                          SummaryCacheStats* stats) {
+    hit=false;
     const auto normalized=normalizedAbsolutePath(artifact);
-    FileWitness current;auto status=fileWitness(normalized,current);if(!status)return status;
     const auto recordPath=fingerprintRecordPath(directory,normalized);
-    std::string recordedPath,recordedKey;FileWitness recorded;
+    std::string recordedPath,recordedKey;ArtifactWitness recorded;
     if(readFingerprintRecord(recordPath,recordedPath,recorded,recordedKey)&&
        recordedPath==normalized.generic_string()&&sameWitness(current,recorded)) {
         std::error_code ec;
         const auto artifactTime=std::filesystem::last_write_time(normalized,ec);
         if(!ec){
             const auto recordTime=std::filesystem::last_write_time(recordPath,ec);
-            if(!ec&&artifactTime<recordTime){metadataHit=true;out=std::move(recordedKey);if(stats)++stats->fingerprintMetadataHits;return core::Status::ok();}
+            if(!ec&&artifactTime<recordTime){
+                hit=true;out=std::move(recordedKey);
+                if(stats)++stats->fingerprintMetadataHits;
+            }
         }
     }
+    return core::Status::ok();
+}
+
+core::Status resolveContentKeyFast(const std::filesystem::path& directory,
+                                   const std::filesystem::path& artifact, std::string& out,
+                                   bool& metadataHit, SummaryCacheStats* stats) {
+    metadataHit=false;
+    const auto normalized=normalizedAbsolutePath(artifact);
+    ArtifactWitness current;auto status=fileWitness(normalized,current);if(!status)return status;
+    status=lookupContentKeyWitness(directory,normalized,current,out,metadataHit,stats);
+    if(!status||metadataHit)return status;
     for(unsigned attempt=0;attempt<2;++attempt){
-        FileWitness before;status=fileWitness(normalized,before);if(!status)return status;
+        ArtifactWitness before;status=fileWitness(normalized,before);if(!status)return status;
         status=SummaryCache::contentKey(normalized,out);if(!status)return status;
         if(stats){++stats->fingerprintHashes;stats->fingerprintBytes+=before.size;}
-        FileWitness after;status=fileWitness(normalized,after);if(!status)return status;
+        ArtifactWitness after;status=fileWitness(normalized,after);if(!status)return status;
         if(!sameWitness(before,after))continue;
-        status=writeFingerprintRecord(recordPath,normalized.generic_string(),after,out);
+        status=writeFingerprintRecord(fingerprintRecordPath(directory,normalized),
+                                      normalized.generic_string(),after,out);
         return status;
     }
     return ioError("dependency artifact changed while fingerprinting");
@@ -441,6 +452,47 @@ SummaryCache::SummaryCache(std::filesystem::path directory) : directory_(std::mo
 
 core::Status SummaryCache::contentKey(const std::filesystem::path& artifact, std::string& out) {
     return detail::fingerprintArtifact(artifact, kSalt, true, out, nullptr);
+}
+
+core::Status SummaryCache::contentKey(const std::filesystem::path& artifact,
+                                      std::span<const std::byte> bytes, std::string& out) {
+    return detail::fingerprintBytes(artifact, bytes, kSalt, true, out);
+}
+
+core::Status SummaryCache::witnessArtifact(const std::filesystem::path& artifact,
+                                           ArtifactWitness& out) const {
+    return fileWitness(normalizedAbsolutePath(artifact), out);
+}
+
+core::Status SummaryCache::lookupContentKey(const std::filesystem::path& artifact,
+                                            const ArtifactWitness& witness,
+                                            std::string& out, bool& hit,
+                                            SummaryCacheStats* stats) const {
+    return lookupContentKeyWitness(directory_, artifact, witness, out, hit, stats);
+}
+
+core::Status SummaryCache::resolveContentKeyFromBytes(
+    const std::filesystem::path& artifact, const ArtifactWitness& witness,
+    std::span<const std::byte> bytes, std::string& out,
+    SummaryCacheStats* stats) const {
+    const auto normalized = normalizedAbsolutePath(artifact);
+    if (bytes.size() != witness.size)
+        return ioError("dependency artifact size changed while snapshotting");
+    ArtifactWitness current;
+    auto status = fileWitness(normalized, current);
+    if (!status) return status;
+    if (!sameWitness(current, witness))
+        return ioError("dependency artifact changed while snapshotting");
+    status = contentKey(normalized, bytes, out);
+    if (!status) return status;
+    if (stats) { ++stats->fingerprintHashes; stats->fingerprintBytes += bytes.size(); }
+    ArtifactWitness after;
+    status = fileWitness(normalized, after);
+    if (!status) return status;
+    if (!sameWitness(after, witness))
+        return ioError("dependency artifact changed while snapshotting");
+    return writeFingerprintRecord(fingerprintRecordPath(directory_, normalized),
+                                  normalized.generic_string(), after, out);
 }
 
 core::Status SummaryCache::resolveContentKey(const std::filesystem::path& artifact, std::string& out,

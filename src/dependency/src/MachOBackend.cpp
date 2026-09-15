@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "macho/MachOFile.h"
 #include "macho/MachOParser.h"
 
 namespace mosaic::dependency {
@@ -159,27 +160,70 @@ core::Status loadOrParseImage(const std::filesystem::path& path,
                               std::optional<Architecture> preferredArchitecture,
                               const InspectionRequest& request, Image& image) {
   const auto queryKey = imageQueryKey(preferredArchitecture, request.detail);
-  if (!request.incrementalCacheDirectory.empty()) {
-    SummaryCache cache(request.incrementalCacheDirectory);
-    bool hit = false;
-    auto status = cache.loadImage(path, queryKey, image, hit, request.cacheStats);
-    if (!status) return status;
-    if (hit) return core::Status::ok();
-  }
-
-  macho::ParsedImage parsed;
   macho::ParseOptions parseOptions;
   parseOptions.preferredArchitecture = preferredArchitecture;
   parseOptions.analyzeCallsites = request.detail == InspectionDetail::Full;
   parseOptions.materializeSymbols = request.detail != InspectionDetail::Summary;
-  auto status = macho::parse(path, parseOptions, parsed);
-  if (!status) return status;
-  image = normalize(parsed);
-  if (!request.incrementalCacheDirectory.empty()) {
-    SummaryCache cache(request.incrementalCacheDirectory);
-    (void)cache.storeImage(path, queryKey, image, request.cacheStats);
+
+  if (request.incrementalCacheDirectory.empty()) {
+    macho::ParsedImage parsed;
+    auto status = macho::parse(path, parseOptions, parsed);
+    if (!status) return status;
+    image = normalize(parsed);
+    return core::Status::ok();
   }
-  return core::Status::ok();
+
+  SummaryCache cache(request.incrementalCacheDirectory);
+  // A warm invocation stays metadata-only. On a fingerprint miss, read the
+  // artifact once and share that immutable snapshot between hashing and parsing.
+  for (unsigned attempt = 0; attempt < 2U; ++attempt) {
+    ArtifactWitness witness;
+    auto status = cache.witnessArtifact(path, witness);
+    if (!status) return status;
+
+    std::string artifactKey;
+    bool metadataHit = false;
+    status = cache.lookupContentKey(path, witness, artifactKey, metadataHit,
+                                    request.cacheStats);
+    if (!status) return status;
+    if (metadataHit) {
+      bool imageHit = false;
+      status = cache.loadImageByKey(artifactKey, queryKey, image, imageHit,
+                                    request.cacheStats);
+      if (!status || imageHit) return status;
+    }
+
+    std::vector<std::byte> bytes;
+    status = macho::readFile(path, bytes);
+    if (!status) return status;
+
+    ArtifactWitness afterRead;
+    status = cache.witnessArtifact(path, afterRead);
+    if (!status) return status;
+    if (!(afterRead == witness)) continue;
+
+    if (!metadataHit) {
+      status = cache.resolveContentKeyFromBytes(path, witness, bytes, artifactKey,
+                                                request.cacheStats);
+      if (!status) {
+        if (attempt == 0U) continue;
+        return status;
+      }
+      bool imageHit = false;
+      status = cache.loadImageByKey(artifactKey, queryKey, image, imageHit,
+                                    request.cacheStats);
+      if (!status || imageHit) return status;
+    }
+
+    macho::ParsedImage parsed;
+    status = macho::parse(std::span<const std::byte>(bytes), path, parseOptions, parsed);
+    if (!status) return status;
+    image = normalize(parsed);
+    (void)cache.storeImageByKey(artifactKey, queryKey, image, request.cacheStats);
+    return core::Status::ok();
+  }
+  return core::Status::error(core::StatusCode::InternalError,
+                             "Mach-O artifact changed repeatedly while snapshotting");
 }
 
 

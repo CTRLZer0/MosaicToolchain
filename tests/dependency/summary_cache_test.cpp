@@ -3,7 +3,9 @@
 #include <cassert>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace md = mosaic::dependency;
 
@@ -72,6 +74,29 @@ int main() {
 
     std::string artifactKey;
     assert(md::SummaryCache::contentKey(artifact, artifactKey));
+    const std::string fixtureBytes = "mosaic-cache-fixture-v1";
+    const auto byteView = std::as_bytes(std::span<const char>(fixtureBytes.data(), fixtureBytes.size()));
+    std::string snapshotKey;
+    assert(md::SummaryCache::contentKey(artifact, byteView, snapshotKey));
+    assert(snapshotKey == artifactKey);
+
+    // A freshly captured snapshot can publish the same witness used by the
+    // metadata-only warm path without rereading the artifact.
+    const auto snapshotArtifact = base / "snapshot.bin";
+    { std::ofstream out(snapshotArtifact, std::ios::binary); out << fixtureBytes; }
+    md::ArtifactWitness snapshotWitness;
+    assert(cache.witnessArtifact(snapshotArtifact, snapshotWitness));
+    std::string snapshotArtifactKey;
+    md::SummaryCacheStats snapshotStats;
+    assert(cache.resolveContentKeyFromBytes(snapshotArtifact, snapshotWitness, byteView,
+                                            snapshotArtifactKey, &snapshotStats));
+    assert(snapshotStats.fingerprintHashes == 1 &&
+           snapshotStats.fingerprintBytes == fixtureBytes.size());
+    bool snapshotMetadataHit = false;
+    std::string recoveredSnapshotKey;
+    assert(cache.lookupContentKey(snapshotArtifact, snapshotWitness, recoveredSnapshotKey,
+                                  snapshotMetadataHit, &snapshotStats));
+    assert(snapshotMetadataHit && recoveredSnapshotKey == snapshotArtifactKey);
     md::SummaryCacheStats keyStats;
     md::InspectionReport keyedReport;
     bool keyedHit = false;

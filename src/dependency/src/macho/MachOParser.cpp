@@ -597,20 +597,25 @@ core::Status parseThin(std::span<const std::byte> slice,
 
 } // namespace
 
+core::Status parse(std::span<const std::byte> file,
+                   const std::filesystem::path &path,
+                   const ParseOptions &options, ParsedImage &out) {
+  SliceSelection selection;
+  auto status = selectSlice(file, options, selection);
+  if (!status)
+    return status;
+  const auto slice = file.subspan(static_cast<std::size_t>(selection.offset),
+                                  static_cast<std::size_t>(selection.size));
+  return parseThin(slice, path, selection, options, out);
+}
+
 core::Status parse(const std::filesystem::path &path,
                    const ParseOptions &options, ParsedImage &out) {
   std::vector<std::byte> file;
   auto status = readFile(path, file);
   if (!status)
     return status;
-  SliceSelection selection;
-  status = selectSlice(file, options, selection);
-  if (!status)
-    return status;
-  const auto slice = std::span<const std::byte>(file).subspan(
-      static_cast<std::size_t>(selection.offset),
-      static_cast<std::size_t>(selection.size));
-  return parseThin(slice, path, selection, options, out);
+  return parse(file, path, options, out);
 }
 
 } // namespace mosaic::dependency::macho

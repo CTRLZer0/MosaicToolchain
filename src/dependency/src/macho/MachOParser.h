@@ -105,6 +105,10 @@ struct ParseOptions {
   std::span<const std::string> referenceRoots;
 };
 
+core::Status parse(std::span<const std::byte> file,
+                   const std::filesystem::path &path,
+                   const ParseOptions &options, ParsedImage &out);
+
 core::Status parse(const std::filesystem::path &path,
                    const ParseOptions &options, ParsedImage &out);
 

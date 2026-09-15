@@ -58,3 +58,9 @@ Full symbol universe but scans only functions reachable from the query entry poi
 across image boundaries through exported symbols and is query-keyed by its roots. This
 keeps partial reference graphs from being reused as exhaustive graphs while allowing
 entry-point planning to avoid scanning unrelated executable code.
+
+### Single-read artifact snapshots
+
+On a cold image-cache miss, hashing and parsing share the same immutable byte snapshot. The cache first tries the stat witness without opening the artifact; only a witness miss reads bytes. Those bytes produce the same stable SHA-256 content key and are then passed directly to the backend parser if the image summary is also absent.
+
+The snapshot path validates the file witness before and after the read/hash operation, so a concurrently modified artifact is never published under a stale fingerprint. This keeps warm runs metadata-only while eliminating duplicate cold reads. The API is backend-neutral at the cache/fingerprint boundary and can be reused by ELF, PE/COFF, DEX and archive-member loaders.

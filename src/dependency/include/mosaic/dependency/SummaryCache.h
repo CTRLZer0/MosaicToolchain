@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <span>
 #include <string>
 
 #include <mosaic/core/Status.h>
@@ -10,6 +11,13 @@
 #include <mosaic/dependency/Model.h>
 
 namespace mosaic::dependency {
+
+struct ArtifactWitness {
+    std::uint64_t size = 0;
+    std::int64_t writeTime = 0;
+
+    bool operator==(const ArtifactWitness&) const = default;
+};
 
 struct SummaryCachePolicy {
     std::uint64_t maximumBytes = 1024ULL * 1024ULL * 1024ULL;
@@ -121,7 +129,24 @@ public:
     core::Status resolveContentKey(const std::filesystem::path& artifact, std::string& out,
                                    bool& metadataHit, SummaryCacheStats* stats = nullptr) const;
 
+    // Snapshot-oriented fingerprint API. It lets a backend reuse bytes it has
+    // already read for parsing while preserving the same racy-file checks as
+    // resolveContentKey().
+    core::Status witnessArtifact(const std::filesystem::path& artifact,
+                                 ArtifactWitness& out) const;
+    core::Status lookupContentKey(const std::filesystem::path& artifact,
+                                  const ArtifactWitness& witness,
+                                  std::string& out, bool& hit,
+                                  SummaryCacheStats* stats = nullptr) const;
+    core::Status resolveContentKeyFromBytes(const std::filesystem::path& artifact,
+                                            const ArtifactWitness& witness,
+                                            std::span<const std::byte> bytes,
+                                            std::string& out,
+                                            SummaryCacheStats* stats = nullptr) const;
+
     static core::Status contentKey(const std::filesystem::path& artifact, std::string& out);
+    static core::Status contentKey(const std::filesystem::path& artifact,
+                                   std::span<const std::byte> bytes, std::string& out);
 
 private:
     std::filesystem::path directory_;

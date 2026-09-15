@@ -125,4 +125,32 @@ core::Status fingerprintArtifact(const std::filesystem::path& artifact, std::str
     if(bytesRead)*bytesRead=total;return core::Status::ok();
 }
 
+
+core::Status fingerprintBytes(const std::filesystem::path& artifact,
+                              std::span<const std::byte> bytes,
+                              std::string_view domainSalt,
+                              bool includeNormalizedPath,
+                              std::string& out) {
+#if defined(__APPLE__) && !defined(MOSAIC_FORCE_PORTABLE_SHA256)
+    CC_SHA256_CTX context; CC_SHA256_Init(&context);
+    auto update=[&](const void* data,std::size_t size){ CC_SHA256_Update(&context,data,static_cast<CC_LONG>(size)); };
+#else
+    PortableSha256 context; auto update=[&](const void* data,std::size_t size){ context.update(data,size); };
+#endif
+    update(domainSalt.data(),domainSalt.size());
+    if(includeNormalizedPath){const auto path=normalizedAbsolutePath(artifact).generic_string();update(path.data(),path.size());}
+    if(!bytes.empty()) update(bytes.data(), bytes.size());
+    std::array<std::uint8_t,32> digest{};
+#if defined(__APPLE__) && !defined(MOSAIC_FORCE_PORTABLE_SHA256)
+    CC_SHA256_Final(digest.data(),&context);
+#else
+    digest=context.finish();
+#endif
+    std::ostringstream text; text<<std::hex<<std::setfill('0');
+    for(const auto byte:digest) text<<std::setw(2)<<static_cast<unsigned>(byte);
+    text<<'-'<<std::setw(16)<<static_cast<std::uint64_t>(bytes.size());
+    out=text.str();
+    return core::Status::ok();
+}
+
 }  // namespace mosaic::dependency::detail

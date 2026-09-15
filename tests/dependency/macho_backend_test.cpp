@@ -101,6 +101,29 @@ void appendIOSVersion(std::vector<std::uint8_t> &commands) {
   appendLE32(commands, 0x000a0304U);
 }
 
+void appendBuildVersion(std::vector<std::uint8_t> &commands) {
+  appendLE32(commands, 0x32U);
+  appendLE32(commands, 48U);
+  appendLE32(commands, 2U);
+  appendLE32(commands, 0x000d0200U);
+  appendLE32(commands, 0x00120400U);
+  appendLE32(commands, 3U);
+  appendLE32(commands, 1U);
+  appendLE32(commands, 0x000f0100U);
+  appendLE32(commands, 2U);
+  appendLE32(commands, 0x00060000U);
+  appendLE32(commands, 3U);
+  appendLE32(commands, 0x000a0201U);
+}
+
+void appendSourceVersion(std::vector<std::uint8_t> &commands) {
+  constexpr std::uint64_t value =
+      (1ULL << 40U) | (2ULL << 30U) | (3ULL << 20U) | (4ULL << 10U) | 5ULL;
+  appendLE32(commands, 0x2aU);
+  appendLE32(commands, 16U);
+  appendLE64(commands, value);
+}
+
 std::vector<std::uint8_t> simpleThin(std::uint32_t cpu, std::uint32_t subtype,
                                      bool is64) {
   std::vector<std::uint8_t> commands;
@@ -131,6 +154,28 @@ std::vector<std::uint8_t> simpleThin(std::uint32_t cpu, std::uint32_t subtype,
     writeLE32(image, headerSize + 36U,
               static_cast<std::uint32_t>(image.size()));
   }
+  return image;
+}
+
+std::vector<std::uint8_t> modernArm64() {
+  std::vector<std::uint8_t> commands;
+  appendSegment64(commands);
+  appendBuildVersion(commands);
+  appendSourceVersion(commands);
+
+  std::vector<std::uint8_t> image;
+  appendLE32(image, 0xfeedfacfU);
+  appendLE32(image, 0x0100000cU);
+  appendLE32(image, 0U);
+  appendLE32(image, 2U);
+  appendLE32(image, 3U);
+  appendLE32(image, static_cast<std::uint32_t>(commands.size()));
+  appendLE32(image, 0U);
+  appendLE32(image, 0U);
+  image.insert(image.end(), commands.begin(), commands.end());
+  const std::uint64_t size = image.size();
+  for (unsigned index = 0; index < 8U; ++index)
+    image[32U + 48U + index] = static_cast<std::uint8_t>(size >> (index * 8U));
   return image;
 }
 
@@ -295,6 +340,10 @@ int main() {
   assert(report.images[0].target.format == md::BinaryFormat::MachO);
   assert(report.images[0].target.platform == md::Platform::IOS);
   assert(report.images[0].target.architecture == md::Architecture::Armv7);
+  assert(report.images[0].build.platformIdentifier == 2U);
+  assert((report.images[0].build.minimumOS == md::Version{10U, 0U, 0U}));
+  assert((report.images[0].build.sdk == md::Version{10U, 3U, 4U}));
+  assert(report.images[0].build.tools.empty());
   assert(report.images[0].dependencies.size() == 2U);
   assert(hasImport(report.images[0], "_UIApplicationMain",
                    "/System/Library/Frameworks/UIKit.framework/UIKit"));
@@ -305,6 +354,32 @@ int main() {
   status = engine.inspect({tree.root / "Frameworks/libChild.dylib"}, fatRoot);
   assert(status && fatRoot.images.size() == 1U);
   assert(fatRoot.images[0].target.architecture == md::Architecture::Arm64);
+
+  const auto modern = writeFile(tree.root / "ModernArm64", modernArm64());
+  md::InspectionReport modernReport;
+  status = engine.inspect({modern, false}, modernReport);
+  assert(status && modernReport.images.size() == 1U);
+  const auto &modernImage = modernReport.images[0];
+  assert(modernImage.target.architecture == md::Architecture::Arm64);
+  assert(modernImage.build.platformIdentifier == 2U);
+  assert((modernImage.build.minimumOS == md::Version{13U, 2U, 0U}));
+  assert((modernImage.build.sdk == md::Version{18U, 4U, 0U}));
+  assert((modernImage.build.source == md::SourceVersion{1U, 2U, 3U, 4U, 5U}));
+  assert(modernImage.build.tools.size() == 3U);
+  assert(modernImage.build.tools[0].identifier == 1U);
+  assert((modernImage.build.tools[0].version == md::Version{15U, 1U, 0U}));
+  assert(modernImage.build.tools[1].identifier == 2U);
+  assert((modernImage.build.tools[1].version == md::Version{6U, 0U, 0U}));
+  assert(modernImage.build.tools[2].identifier == 3U);
+  assert((modernImage.build.tools[2].version == md::Version{10U, 2U, 1U}));
+
+  auto malformedBuild = modernArm64();
+  writeLE32(malformedBuild, 32U + 72U + 20U, 100U);
+  const auto malformedBuildPath =
+      writeFile(tree.root / "MalformedBuildVersion", malformedBuild);
+  md::InspectionReport malformedBuildReport;
+  status = engine.inspect({malformedBuildPath, false}, malformedBuildReport);
+  assert(!status && status.code == mosaic::core::StatusCode::InvalidFormat);
 
   const auto chained = writeFile(tree.root / "Chained", armv7ChainedFixups());
   md::InspectionReport chainedReport;

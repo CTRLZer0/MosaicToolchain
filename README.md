@@ -37,8 +37,10 @@ cmake --build .build/core
 ctest --test-dir .build/core --output-on-failure
 
 .build/core/mosaic-deps backends
-.build/core/mosaic-deps inspect /path/to/artifact
+.build/core/mosaic-deps inspect --json /path/to/artifact
 ```
+
+Build-version fingerprints and verified on-demand metadata packs are documented in [`docs/METADATA.md`](docs/METADATA.md).
 
 ## Run the Python engine tests
 
@@ -48,6 +50,8 @@ python3 -m pytest -q \
   scripts/test_compatibility_workflow.py \
   scripts/test_objc_abi_catalog.py \
   scripts/test_objc_abi_oracle.py \
+  scripts/test_dependency_metadata.py \
+  scripts/test_apple_bundle_metadata.py \
   scripts/test_build_initialization_corpus.py \
   tools/shimgen/test_shimgen.py
 ```

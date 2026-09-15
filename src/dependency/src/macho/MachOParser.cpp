@@ -26,6 +26,7 @@ constexpr std::uint32_t kVersionMinMacOSX = 0x24U;
 constexpr std::uint32_t kVersionMinIPhoneOS = 0x25U;
 constexpr std::uint32_t kVersionMinTVOS = 0x2fU;
 constexpr std::uint32_t kVersionMinWatchOS = 0x30U;
+constexpr std::uint32_t kSourceVersion = 0x2aU;
 constexpr std::uint32_t kBuildVersion = 0x32U;
 constexpr std::uint32_t kLoadWeakDylib = 0x80000018U;
 constexpr std::uint32_t kRPath = 0x8000001cU;
@@ -70,6 +71,18 @@ core::Status commandString(std::span<const std::byte> slice,
   if (out.empty())
     return invalid("Mach-O load-command string is empty");
   return core::Status::ok();
+}
+
+Version packedVersion(std::uint32_t value) {
+  return {value >> 16U, (value >> 8U) & 0xffU, value & 0xffU};
+}
+
+SourceVersion packedSourceVersion(std::uint64_t value) {
+  return {static_cast<std::uint32_t>(value >> 40U),
+          static_cast<std::uint32_t>((value >> 30U) & 0x3ffU),
+          static_cast<std::uint32_t>((value >> 20U) & 0x3ffU),
+          static_cast<std::uint32_t>((value >> 10U) & 0x3ffU),
+          static_cast<std::uint32_t>(value & 0x3ffU)};
 }
 
 Platform platformForBuildVersion(std::uint32_t value) {
@@ -193,6 +206,9 @@ core::Status parseThin(std::span<const std::byte> slice,
   parsed.sliceSize = selection.size;
   parsed.pointerSize = header->is64 ? 8U : 4U;
 
+  bool sawBuildVersion = false;
+  bool sawVersionMin = false;
+  bool sawSourceVersion = false;
   std::uint64_t commandOffset = headerSize;
   const std::uint64_t commandsEnd = headerSize + commandsSize;
   for (std::uint32_t index = 0; index < commandCount; ++index) {
@@ -313,15 +329,99 @@ core::Status parseThin(std::span<const std::byte> slice,
                       u32(slice, commandOffset + 16U, header->endian),
                       u32(slice, commandOffset + 20U, header->endian)};
     } else if (command == kBuildVersion) {
+      if (sawBuildVersion)
+        return invalid("Mach-O contains multiple LC_BUILD_VERSION commands");
+      if (sawVersionMin)
+        return invalid("Mach-O mixes LC_BUILD_VERSION with version-min commands");
+      sawBuildVersion = true;
       if (commandSize < 24U)
         return invalid("LC_BUILD_VERSION command is truncated");
-      parsed.target.platform = platformForBuildVersion(
-          u32(slice, commandOffset + 8U, header->endian));
-    } else if (command == kVersionMinMacOSX) {
-      parsed.target.platform = Platform::MacOS;
-    } else if (command == kVersionMinIPhoneOS || command == kVersionMinTVOS ||
+      const std::uint32_t toolCount =
+          u32(slice, commandOffset + 20U, header->endian);
+      const std::uint64_t toolsBytes =
+          static_cast<std::uint64_t>(toolCount) * 8U;
+      if (toolsBytes > commandSize - 24U)
+        return invalid("LC_BUILD_VERSION tool table is truncated");
+      const std::uint32_t platformIdentifier =
+          u32(slice, commandOffset + 8U, header->endian);
+      const Platform platform = platformForBuildVersion(platformIdentifier);
+      parsed.build.platformIdentifier = platformIdentifier;
+      if (parsed.target.platform != Platform::Unknown &&
+          platform != Platform::Unknown && parsed.target.platform != platform) {
+        return invalid("Mach-O build platform conflicts with version-min command");
+      }
+      if (platform != Platform::Unknown)
+        parsed.target.platform = platform;
+      const Version minimumOS =
+          packedVersion(u32(slice, commandOffset + 12U, header->endian));
+      const Version sdk =
+          packedVersion(u32(slice, commandOffset + 16U, header->endian));
+      if (parsed.build.minimumOS.has_value() &&
+          *parsed.build.minimumOS != minimumOS)
+        return invalid("Mach-O contains conflicting minimum OS versions");
+      if (parsed.build.sdk.has_value() && *parsed.build.sdk != sdk)
+        return invalid("Mach-O contains conflicting SDK versions");
+      parsed.build.minimumOS = minimumOS;
+      parsed.build.sdk = sdk;
+      parsed.build.tools.clear();
+      parsed.build.tools.reserve(toolCount);
+      for (std::uint32_t toolIndex = 0; toolIndex < toolCount; ++toolIndex) {
+        const std::uint64_t toolOffset = commandOffset + 24U + toolIndex * 8U;
+        const std::uint32_t identifier =
+            u32(slice, toolOffset, header->endian);
+        if (std::any_of(parsed.build.tools.begin(), parsed.build.tools.end(),
+                        [identifier](const auto &tool) {
+                          return tool.identifier == identifier;
+                        })) {
+          return invalid("LC_BUILD_VERSION contains duplicate tool identifiers");
+        }
+        parsed.build.tools.push_back(
+            {identifier, packedVersion(
+                             u32(slice, toolOffset + 4U, header->endian))});
+      }
+    } else if (command == kSourceVersion) {
+      if (sawSourceVersion)
+        return invalid("Mach-O contains multiple LC_SOURCE_VERSION commands");
+      sawSourceVersion = true;
+      if (commandSize < 16U)
+        return invalid("LC_SOURCE_VERSION command is truncated");
+      const SourceVersion source = packedSourceVersion(
+          u64(slice, commandOffset + 8U, header->endian));
+      if (parsed.build.source.has_value() && *parsed.build.source != source)
+        return invalid("Mach-O contains conflicting source versions");
+      parsed.build.source = source;
+    } else if (command == kVersionMinMacOSX ||
+               command == kVersionMinIPhoneOS ||
+               command == kVersionMinTVOS ||
                command == kVersionMinWatchOS) {
-      parsed.target.platform = Platform::IOS;
+      if (sawVersionMin)
+        return invalid("Mach-O contains multiple version-min commands");
+      if (sawBuildVersion)
+        return invalid("Mach-O mixes LC_BUILD_VERSION with version-min commands");
+      sawVersionMin = true;
+      if (commandSize < 16U)
+        return invalid("Mach-O version-min command is truncated");
+      const Platform platform = command == kVersionMinMacOSX
+                                    ? Platform::MacOS
+                                    : Platform::IOS;
+      if (parsed.target.platform != Platform::Unknown &&
+          parsed.target.platform != platform)
+        return invalid("Mach-O contains conflicting platform commands");
+      parsed.target.platform = platform;
+      parsed.build.platformIdentifier = command == kVersionMinMacOSX ? 1U :
+                                        command == kVersionMinIPhoneOS ? 2U :
+                                        command == kVersionMinTVOS ? 3U : 4U;
+      const Version minimumOS =
+          packedVersion(u32(slice, commandOffset + 8U, header->endian));
+      const Version sdk =
+          packedVersion(u32(slice, commandOffset + 12U, header->endian));
+      if (parsed.build.minimumOS.has_value() &&
+          *parsed.build.minimumOS != minimumOS)
+        return invalid("Mach-O contains conflicting minimum OS versions");
+      if (parsed.build.sdk.has_value() && *parsed.build.sdk != sdk)
+        return invalid("Mach-O contains conflicting SDK versions");
+      parsed.build.minimumOS = minimumOS;
+      parsed.build.sdk = sdk;
     }
     commandOffset += commandSize;
   }

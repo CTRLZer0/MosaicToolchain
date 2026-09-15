@@ -133,40 +133,4 @@ std::unique_ptr<Backend> makeHeaderProbeBackend() {
     return std::make_unique<HeaderProbeBackend>();
 }
 
-const char* binaryFormatName(BinaryFormat value) noexcept {
-    switch (value) {
-        case BinaryFormat::MachO: return "Mach-O";
-        case BinaryFormat::ELF: return "ELF";
-        case BinaryFormat::PE: return "PE/COFF";
-        case BinaryFormat::DEX: return "DEX";
-        case BinaryFormat::Archive: return "archive";
-        case BinaryFormat::Unknown: return "unknown";
-    }
-    return "unknown";
-}
-const char* platformName(Platform value) noexcept {
-    switch (value) {
-        case Platform::MacOS: return "macOS";
-        case Platform::IOS: return "iOS";
-        case Platform::Android: return "Android";
-        case Platform::Windows: return "Windows";
-        case Platform::Linux: return "Linux";
-        case Platform::Unknown: return "unknown";
-    }
-    return "unknown";
-}
-const char* architectureName(Architecture value) noexcept {
-    switch (value) {
-        case Architecture::Armv7: return "armv7";
-        case Architecture::Armv7s: return "armv7s";
-        case Architecture::Arm64: return "arm64";
-        case Architecture::Arm64e: return "arm64e";
-        case Architecture::X86: return "x86";
-        case Architecture::X86_64: return "x86_64";
-        case Architecture::RiscV64: return "riscv64";
-        case Architecture::Unknown: return "unknown";
-    }
-    return "unknown";
-}
-
 }  // namespace mosaic::dependency

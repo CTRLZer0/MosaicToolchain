@@ -81,6 +81,7 @@ core::Status Engine::inspect(const InspectionRequest& request, InspectionReport&
 Engine makeDefaultEngine() {
     Engine engine;
     (void)engine.registerBackend(makeMachOBackend());
+    (void)engine.registerBackend(makeAndroidBackend());
     (void)engine.registerBackend(makeHeaderProbeBackend());
     return engine;
 }

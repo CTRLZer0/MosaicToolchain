@@ -1,0 +1,159 @@
+#include "ZipArchive.h"
+
+#include <algorithm>
+#include <array>
+#include <fstream>
+#include <limits>
+#include <optional>
+
+#include <zlib.h>
+
+namespace mosaic::dependency::android_detail {
+namespace {
+
+std::uint16_t u16(std::span<const std::byte> b, std::size_t o) {
+    return static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(b[o])) |
+           (static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(b[o + 1])) << 8U);
+}
+std::uint32_t u32(std::span<const std::byte> b, std::size_t o) {
+    return static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(b[o])) |
+           (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(b[o + 1])) << 8U) |
+           (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(b[o + 2])) << 16U) |
+           (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(b[o + 3])) << 24U);
+}
+bool within(std::uint64_t offset, std::uint64_t size, std::uint64_t limit) {
+    return offset <= limit && size <= limit - offset;
+}
+core::Status invalid(std::string message) {
+    return core::Status::error(core::StatusCode::InvalidFormat, std::move(message));
+}
+bool safeName(std::string_view name) {
+    if (name.empty() || name.front() == '/' || name.find('\\') != std::string_view::npos) return false;
+    std::size_t start = 0;
+    while (start <= name.size()) {
+        const auto end = name.find('/', start);
+        const auto part = name.substr(start, end == std::string_view::npos ? name.size() - start : end - start);
+        if (part == "..") return false;
+        if (end == std::string_view::npos) break;
+        start = end + 1;
+    }
+    return true;
+}
+
+}  // namespace
+
+core::Status ZipArchive::open(const std::filesystem::path& path, ZipArchive& out) {
+    out = {};
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return core::Status::error(core::StatusCode::NotFound, "APK archive could not be opened");
+    input.seekg(0, std::ios::end);
+    const auto end = input.tellg();
+    if (end < 22) return invalid("ZIP archive is too small for EOCD");
+    const std::uint64_t fileSize = static_cast<std::uint64_t>(end);
+    const std::size_t tailSize = static_cast<std::size_t>(std::min<std::uint64_t>(fileSize, 22U + 65535U));
+    std::vector<std::byte> tail(tailSize);
+    input.seekg(static_cast<std::streamoff>(fileSize - tailSize), std::ios::beg);
+    input.read(reinterpret_cast<char*>(tail.data()), static_cast<std::streamsize>(tail.size()));
+    if (static_cast<std::size_t>(input.gcount()) != tail.size()) return invalid("ZIP EOCD tail is truncated");
+
+    std::optional<std::size_t> eocd;
+    for (std::size_t i = tail.size() - 22U + 1U; i-- > 0;) {
+        if (u32(tail, i) == 0x06054b50U) { eocd = i; break; }
+    }
+    if (!eocd) return invalid("ZIP EOCD record was not found");
+    const auto e = *eocd;
+    if (u16(tail, e + 4) != 0 || u16(tail, e + 6) != 0)
+        return core::Status::error(core::StatusCode::Unsupported, "multi-disk ZIP archives are unsupported");
+    const std::uint16_t entriesDisk = u16(tail, e + 8);
+    const std::uint16_t entriesTotal = u16(tail, e + 10);
+    const std::uint32_t centralSize = u32(tail, e + 12);
+    const std::uint32_t centralOffset = u32(tail, e + 16);
+    if (entriesDisk == 0xffffU || entriesTotal == 0xffffU || centralSize == 0xffffffffU || centralOffset == 0xffffffffU)
+        return core::Status::error(core::StatusCode::Unsupported, "ZIP64 APK archives are not implemented yet");
+    if (entriesDisk != entriesTotal || !within(centralOffset, centralSize, fileSize))
+        return invalid("ZIP central directory bounds/count are inconsistent");
+
+    std::vector<std::byte> central(centralSize);
+    input.clear();
+    input.seekg(static_cast<std::streamoff>(centralOffset), std::ios::beg);
+    input.read(reinterpret_cast<char*>(central.data()), static_cast<std::streamsize>(central.size()));
+    if (static_cast<std::size_t>(input.gcount()) != central.size()) return invalid("ZIP central directory is truncated");
+
+    std::size_t cursor = 0;
+    std::vector<ZipEntry> entries;
+    entries.reserve(entriesTotal);
+    while (cursor < central.size()) {
+        if (!within(cursor, 46, central.size()) || u32(central, cursor) != 0x02014b50U)
+            return invalid("ZIP central directory entry header is invalid");
+        const std::uint16_t flags = u16(central, cursor + 8);
+        const std::uint16_t method = u16(central, cursor + 10);
+        const std::uint16_t nameLength = u16(central, cursor + 28);
+        const std::uint16_t extraLength = u16(central, cursor + 30);
+        const std::uint16_t commentLength = u16(central, cursor + 32);
+        const std::uint64_t recordSize = 46ULL + nameLength + extraLength + commentLength;
+        if (!within(cursor, recordSize, central.size())) return invalid("ZIP central directory entry is truncated");
+        if ((flags & 0x1U) != 0) return core::Status::error(core::StatusCode::Unsupported, "encrypted APK entries are unsupported");
+        std::string name(reinterpret_cast<const char*>(central.data() + cursor + 46), nameLength);
+        if (!safeName(name)) return invalid("ZIP entry contains an unsafe path");
+        entries.push_back({std::move(name), method, u32(central, cursor + 16), u32(central, cursor + 20),
+                           u32(central, cursor + 24), u32(central, cursor + 42)});
+        cursor += static_cast<std::size_t>(recordSize);
+    }
+    if (cursor != central.size() || entries.size() != entriesTotal)
+        return invalid("ZIP central directory does not match EOCD entry count");
+    out.path_ = path;
+    out.entries_ = std::move(entries);
+    return core::Status::ok();
+}
+
+const ZipEntry* ZipArchive::find(std::string_view name) const noexcept {
+    const auto it = std::find_if(entries_.begin(), entries_.end(), [name](const ZipEntry& e) { return e.name == name; });
+    return it == entries_.end() ? nullptr : &*it;
+}
+
+core::Status ZipArchive::read(const ZipEntry& entry, std::size_t maximumBytes,
+                              std::vector<std::byte>& out) const {
+    out.clear();
+    if (entry.uncompressedSize > maximumBytes)
+        return core::Status::error(core::StatusCode::ResourceExhausted, "APK entry exceeds configured uncompressed limit");
+    std::ifstream input(path_, std::ios::binary);
+    if (!input) return core::Status::error(core::StatusCode::NotFound, "APK archive could not be reopened");
+    std::array<std::byte, 30> local{};
+    input.seekg(static_cast<std::streamoff>(entry.localHeaderOffset), std::ios::beg);
+    input.read(reinterpret_cast<char*>(local.data()), static_cast<std::streamsize>(local.size()));
+    if (static_cast<std::size_t>(input.gcount()) != local.size() || u32(local, 0) != 0x04034b50U)
+        return invalid("APK local entry header is invalid");
+    const std::uint16_t nameLength = u16(local, 26);
+    const std::uint16_t extraLength = u16(local, 28);
+    const std::uint64_t dataOffset = static_cast<std::uint64_t>(entry.localHeaderOffset) + 30ULL + nameLength + extraLength;
+    std::vector<std::byte> compressed(entry.compressedSize);
+    input.seekg(static_cast<std::streamoff>(dataOffset), std::ios::beg);
+    input.read(reinterpret_cast<char*>(compressed.data()), static_cast<std::streamsize>(compressed.size()));
+    if (static_cast<std::size_t>(input.gcount()) != compressed.size()) return invalid("APK compressed entry data is truncated");
+
+    if (entry.compressionMethod == 0) {
+        if (entry.compressedSize != entry.uncompressedSize) return invalid("stored ZIP entry has mismatched sizes");
+        out = std::move(compressed);
+    } else if (entry.compressionMethod == 8) {
+        out.resize(entry.uncompressedSize);
+        z_stream stream{};
+        stream.next_in = reinterpret_cast<Bytef*>(compressed.data());
+        stream.avail_in = static_cast<uInt>(compressed.size());
+        stream.next_out = reinterpret_cast<Bytef*>(out.data());
+        stream.avail_out = static_cast<uInt>(out.size());
+        if (inflateInit2(&stream, -MAX_WBITS) != Z_OK)
+            return invalid("zlib could not initialize raw DEFLATE stream");
+        const int result = inflate(&stream, Z_FINISH);
+        inflateEnd(&stream);
+        if (result != Z_STREAM_END || stream.total_out != entry.uncompressedSize)
+            return invalid("APK DEFLATE entry failed to inflate to declared size");
+    } else {
+        return core::Status::error(core::StatusCode::Unsupported,
+                                   "APK entry compression method is unsupported");
+    }
+    const auto crc = static_cast<std::uint32_t>(::crc32(0L, reinterpret_cast<const Bytef*>(out.data()), static_cast<uInt>(out.size())));
+    if (crc != entry.crc32) { out.clear(); return invalid("APK entry CRC32 does not match central directory"); }
+    return core::Status::ok();
+}
+
+}  // namespace mosaic::dependency::android_detail

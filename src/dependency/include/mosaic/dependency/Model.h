@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstddef>
+#include <compare>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,6 +18,37 @@ struct Target {
     BinaryFormat format = BinaryFormat::Unknown;
     Platform platform = Platform::Unknown;
     Architecture architecture = Architecture::Unknown;
+};
+
+struct Version {
+    std::uint32_t major = 0;
+    std::uint32_t minor = 0;
+    std::uint32_t patch = 0;
+
+    auto operator<=>(const Version&) const = default;
+};
+
+struct SourceVersion {
+    std::uint32_t major = 0;
+    std::uint32_t minor = 0;
+    std::uint32_t patch = 0;
+    std::uint32_t build = 0;
+    std::uint32_t revision = 0;
+
+    auto operator<=>(const SourceVersion&) const = default;
+};
+
+struct BuildToolVersion {
+    std::uint32_t identifier = 0;
+    Version version;
+};
+
+struct BuildMetadata {
+    std::optional<std::uint32_t> platformIdentifier;
+    std::optional<Version> minimumOS;
+    std::optional<Version> sdk;
+    std::optional<SourceVersion> source;
+    std::vector<BuildToolVersion> tools;
 };
 
 struct Dependency {
@@ -40,6 +73,7 @@ struct Image {
     std::vector<Dependency> dependencies;
     std::vector<SymbolImport> imports;
     std::vector<SymbolExport> exports;
+    BuildMetadata build;
 };
 
 struct Failure {
@@ -63,5 +97,8 @@ struct InspectionReport {
 const char* binaryFormatName(BinaryFormat value) noexcept;
 const char* platformName(Platform value) noexcept;
 const char* architectureName(Architecture value) noexcept;
+const char* buildToolName(std::uint32_t identifier) noexcept;
+std::string versionString(const Version& value);
+std::string sourceVersionString(const SourceVersion& value);
 
 }  // namespace mosaic::dependency

@@ -47,6 +47,7 @@ struct ParsedImage {
   std::filesystem::path path;
   std::string identity;
   Target target;
+  BuildMetadata build;
   std::uint64_t sliceOffset = 0;
   std::uint64_t sliceSize = 0;
   std::uint8_t pointerSize = 0;

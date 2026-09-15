@@ -1,0 +1,111 @@
+#include <mosaic/dependency/Engine.h>
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace md = mosaic::dependency;
+namespace {
+
+void append16(std::vector<std::uint8_t>& b, std::uint16_t v) {
+    b.push_back(static_cast<std::uint8_t>(v)); b.push_back(static_cast<std::uint8_t>(v >> 8U));
+}
+void append32(std::vector<std::uint8_t>& b, std::uint32_t v) {
+    for (unsigned s = 0; s < 32; s += 8) b.push_back(static_cast<std::uint8_t>(v >> s));
+}
+void append64(std::vector<std::uint8_t>& b, std::uint64_t v) {
+    for (unsigned s = 0; s < 64; s += 8) b.push_back(static_cast<std::uint8_t>(v >> s));
+}
+void put16(std::vector<std::uint8_t>& b, std::size_t o, std::uint16_t v) {
+    b[o] = static_cast<std::uint8_t>(v); b[o + 1] = static_cast<std::uint8_t>(v >> 8U);
+}
+void put32(std::vector<std::uint8_t>& b, std::size_t o, std::uint32_t v) {
+    for (unsigned i = 0; i < 4; ++i) b[o + i] = static_cast<std::uint8_t>(v >> (i * 8U));
+}
+void put64(std::vector<std::uint8_t>& b, std::size_t o, std::uint64_t v) {
+    for (unsigned i = 0; i < 8; ++i) b[o + i] = static_cast<std::uint8_t>(v >> (i * 8U));
+}
+std::uint32_t crc32(std::span<const std::uint8_t> bytes) {
+    std::uint32_t crc = 0xffffffffU;
+    for (auto byte : bytes) {
+        crc ^= byte;
+        for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1U) ^ (0xedb88320U & (0U - (crc & 1U)));
+    }
+    return ~crc;
+}
+std::vector<std::uint8_t> arm64Elf() {
+    constexpr std::size_t shoff = 64, shsize = 64, stringsOff = 256, dynamicOff = 272;
+    std::vector<std::uint8_t> out(304, 0);
+    out[0]=0x7f; out[1]='E'; out[2]='L'; out[3]='F'; out[4]=2; out[5]=1; out[6]=1;
+    put16(out, 16, 3); put16(out, 18, 183); put32(out, 20, 1); put64(out, 40, shoff);
+    put16(out, 52, 64); put16(out, 58, shsize); put16(out, 60, 3);
+    const std::size_t str = shoff + shsize;
+    put32(out, str + 4, 3); put64(out, str + 24, stringsOff); put64(out, str + 32, 9); put64(out, str + 48, 1);
+    const std::size_t dyn = shoff + shsize * 2;
+    put32(out, dyn + 4, 6); put64(out, dyn + 24, dynamicOff); put64(out, dyn + 32, 32);
+    put32(out, dyn + 40, 1); put64(out, dyn + 48, 8); put64(out, dyn + 56, 16);
+    const std::array<std::uint8_t,9> strings{{0,'l','i','b','c','.','s','o',0}};
+    std::copy(strings.begin(), strings.end(), out.begin() + stringsOff);
+    put64(out, dynamicOff, 1); put64(out, dynamicOff + 8, 1);
+    return out;
+}
+struct Member { std::string name; std::vector<std::uint8_t> bytes; std::uint32_t crc = 0, offset = 0; };
+std::filesystem::path writeApk(const std::filesystem::path& path) {
+    std::vector<Member> members{
+        {"AndroidManifest.xml", {1,2,3,4}},
+        {"classes.dex", {'d','e','x','\n','0','3','5',0}},
+        {"lib/arm64-v8a/libfoo.so", arm64Elf()},
+    };
+    std::vector<std::uint8_t> zip;
+    for (auto& m : members) {
+        m.offset = static_cast<std::uint32_t>(zip.size()); m.crc = crc32(m.bytes);
+        append32(zip, 0x04034b50U); append16(zip, 20); append16(zip, 0); append16(zip, 0);
+        append16(zip, 0); append16(zip, 0); append32(zip, m.crc);
+        append32(zip, static_cast<std::uint32_t>(m.bytes.size())); append32(zip, static_cast<std::uint32_t>(m.bytes.size()));
+        append16(zip, static_cast<std::uint16_t>(m.name.size())); append16(zip, 0);
+        zip.insert(zip.end(), m.name.begin(), m.name.end()); zip.insert(zip.end(), m.bytes.begin(), m.bytes.end());
+    }
+    const std::uint32_t centralOffset = static_cast<std::uint32_t>(zip.size());
+    for (const auto& m : members) {
+        append32(zip, 0x02014b50U); append16(zip, 20); append16(zip, 20); append16(zip, 0); append16(zip, 0);
+        append16(zip, 0); append16(zip, 0); append32(zip, m.crc);
+        append32(zip, static_cast<std::uint32_t>(m.bytes.size())); append32(zip, static_cast<std::uint32_t>(m.bytes.size()));
+        append16(zip, static_cast<std::uint16_t>(m.name.size())); append16(zip, 0); append16(zip, 0); append16(zip, 0); append16(zip, 0);
+        append32(zip, 0); append32(zip, m.offset); zip.insert(zip.end(), m.name.begin(), m.name.end());
+    }
+    const std::uint32_t centralSize = static_cast<std::uint32_t>(zip.size()) - centralOffset;
+    append32(zip, 0x06054b50U); append16(zip, 0); append16(zip, 0);
+    append16(zip, static_cast<std::uint16_t>(members.size())); append16(zip, static_cast<std::uint16_t>(members.size()));
+    append32(zip, centralSize); append32(zip, centralOffset); append16(zip, 0);
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(zip.data()), static_cast<std::streamsize>(zip.size())); assert(f);
+    return path;
+}
+const md::Image* image(const md::InspectionReport& r, std::string_view id) {
+    auto it = std::find_if(r.images.begin(), r.images.end(), [id](const auto& i){ return i.identity == id; });
+    return it == r.images.end() ? nullptr : &*it;
+}
+}
+
+int main() {
+    const auto nonce = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto path = writeApk(std::filesystem::temp_directory_path() / ("mosaic-toolchain-android-" + nonce + ".apk"));
+    auto engine = md::makeDefaultEngine();
+    md::InspectionReport report;
+    auto status = engine.inspect({path}, report);
+    assert(status); assert(report.backend == "android-apk"); assert(report.failures.empty()); assert(report.images.size() == 3);
+    assert(report.images[0].target.format == md::BinaryFormat::Archive && report.images[0].target.platform == md::Platform::Android);
+    const auto* dex = image(report, "classes.dex"); assert(dex && dex->target.format == md::BinaryFormat::DEX);
+    const auto* elf = image(report, "lib/arm64-v8a/libfoo.so"); assert(elf && elf->target.architecture == md::Architecture::Arm64);
+    assert(elf->dependencies.size() == 1 && elf->dependencies[0].name == "libc.so");
+    md::InspectionReport rootOnly; status = engine.inspect({path, false}, rootOnly);
+    assert(status && rootOnly.images.size() == 1);
+    std::filesystem::remove(path);
+    return 0;
+}

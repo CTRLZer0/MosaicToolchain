@@ -3,11 +3,18 @@ project(MosaicToolchain VERSION 0.1.0 LANGUAGES CXX)
 
 option(MOSAIC_TOOLCHAIN_BUILD_TESTS "Build portable engine tests" ON)
 
+find_package(ZLIB REQUIRED)
+
 add_library(mosaic_dependency_engine
     src/core/src/Status.cpp
+    src/dependency/src/Model.cpp
     src/dependency/src/Engine.cpp
     src/dependency/src/ObjCABICatalog.cpp
     src/dependency/src/HeaderProbeBackend.cpp
+    src/dependency/src/AndroidBackend.cpp
+    src/dependency/src/android/ZipArchive.cpp
+    src/dependency/src/android/ElfImage.cpp
+    src/dependency/src/android/DexImage.cpp
     src/dependency/src/MachOBackend.cpp
     src/dependency/src/macho/DyldBindDecoder.cpp
     src/dependency/src/macho/ExportTrie.cpp
@@ -16,6 +23,7 @@ add_library(mosaic_dependency_engine
 )
 add_library(Mosaic::DependencyEngine ALIAS mosaic_dependency_engine)
 target_compile_features(mosaic_dependency_engine PUBLIC cxx_std_20)
+target_link_libraries(mosaic_dependency_engine PRIVATE ZLIB::ZLIB)
 target_include_directories(mosaic_dependency_engine PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/core/include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/dependency/include>
@@ -35,6 +43,10 @@ if(MOSAIC_TOOLCHAIN_BUILD_TESTS)
     add_executable(mosaic_dependency_engine_test tests/dependency/engine_test.cpp)
     target_link_libraries(mosaic_dependency_engine_test PRIVATE Mosaic::DependencyEngine)
     add_test(NAME dependency.engine COMMAND mosaic_dependency_engine_test)
+
+    add_executable(mosaic_dependency_android_test tests/dependency/android_backend_test.cpp)
+    target_link_libraries(mosaic_dependency_android_test PRIVATE Mosaic::DependencyEngine)
+    add_test(NAME dependency.android COMMAND mosaic_dependency_android_test)
 
     add_executable(mosaic_dependency_macho_test tests/dependency/macho_backend_test.cpp)
     target_link_libraries(mosaic_dependency_macho_test PRIVATE Mosaic::DependencyEngine)

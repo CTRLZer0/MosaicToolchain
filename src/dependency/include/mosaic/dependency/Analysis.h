@@ -2,8 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -61,12 +63,44 @@ struct CompactReferenceIndex {
     using SymbolID = std::uint32_t;
     static constexpr SymbolID invalidSymbol = static_cast<SymbolID>(-1);
 
+    // Cold-built states keep the vector form for cheap construction. Persisted
+    // warm states use one contiguous byte blob plus offsets, avoiding one heap
+    // allocation per symbol while preserving the same stable numeric IDs.
     std::vector<std::string> symbols;
+    std::string symbolStorage;
+    std::vector<std::uint32_t> symbolOffsets;
     std::unordered_map<std::string, SymbolID> symbolToID;
     std::vector<std::uint32_t> forwardOffsets;
     std::vector<SymbolID> forwardTargets;
     std::vector<std::uint32_t> reverseOffsets;
     std::vector<SymbolID> reverseTargets;
+
+    [[nodiscard]] std::size_t symbolCount() const noexcept {
+        if (!symbols.empty()) return symbols.size();
+        return symbolOffsets.empty() ? 0U : symbolOffsets.size() - 1U;
+    }
+    [[nodiscard]] std::string_view symbol(SymbolID id) const noexcept {
+        if (!symbols.empty()) return symbols[id];
+        const auto begin = symbolOffsets[id];
+        const auto end = symbolOffsets[id + 1U];
+        return std::string_view(symbolStorage.data() + begin, end - begin);
+    }
+    [[nodiscard]] std::optional<SymbolID> findSymbol(std::string_view value) const {
+        if (!symbolToID.empty()) {
+            const auto found = symbolToID.find(std::string(value));
+            if (found != symbolToID.end()) return found->second;
+            return std::nullopt;
+        }
+        std::size_t first = 0U, last = symbolCount();
+        while (first < last) {
+            const auto middle = first + (last - first) / 2U;
+            if (symbol(static_cast<SymbolID>(middle)) < value) first = middle + 1U;
+            else last = middle;
+        }
+        if (first == symbolCount() || symbol(static_cast<SymbolID>(first)) != value)
+            return std::nullopt;
+        return static_cast<SymbolID>(first);
+    }
 };
 
 struct IncrementalDemandState {

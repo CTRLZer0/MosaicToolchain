@@ -547,25 +547,16 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
     }
 
     const auto& compact = state.referenceIndex;
-    const bool compactReady = compact.forwardOffsets.size() == compact.symbols.size() + 1U &&
-                              compact.reverseOffsets.size() == compact.symbols.size() + 1U;
+    const bool compactReady = compact.forwardOffsets.size() == compact.symbolCount() + 1U &&
+                              compact.reverseOffsets.size() == compact.symbolCount() + 1U;
     const auto compactID = [&](std::string_view symbol)
         -> std::optional<CompactReferenceIndex::SymbolID> {
-        if (!compact.symbolToID.empty()) {
-            const auto found = compact.symbolToID.find(std::string(symbol));
-            if (found != compact.symbolToID.end()) return found->second;
-            return std::nullopt;
-        }
-        const auto found = std::lower_bound(
-            compact.symbols.begin(), compact.symbols.end(), symbol,
-            [](const std::string& lhs, std::string_view rhs) { return lhs < rhs; });
-        if (found == compact.symbols.end() || *found != symbol) return std::nullopt;
-        return static_cast<CompactReferenceIndex::SymbolID>(found - compact.symbols.begin());
+        return compact.findSymbol(symbol);
     };
     auto traverseCompact = [&](bool upstream) {
         using SymbolID = CompactReferenceIndex::SymbolID;
         std::queue<std::pair<SymbolID, std::size_t>> pending;
-        std::vector<std::size_t> best(compact.symbols.size(), kUnreachable);
+        std::vector<std::size_t> best(compact.symbolCount(), kUnreachable);
         for (const auto& root : roots) {
             const auto found = compactID(root);
             if (!found.has_value() || best[*found] == 0U) continue;
@@ -583,7 +574,7 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
                 const std::size_t nextDepth = depth + 1U;
                 if (best[target] <= nextDepth) continue;
                 best[target] = nextDepth;
-                if (!addNode(compact.symbols[target], nextDepth, false, upstream, !upstream,
+                if (!addNode(compact.symbol(target), nextDepth, false, upstream, !upstream,
                              false, false)) continue;
                 pending.emplace(target, nextDepth);
             }
@@ -632,8 +623,8 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
                 for (std::uint32_t edge = compact.forwardOffsets[id];
                      edge < compact.forwardOffsets[id + 1U]; ++edge) {
                     ++out.traversedEdges;
-                    const auto& target = compact.symbols[compact.forwardTargets[edge]];
-                    if (rootSet.contains(target)) continue;
+                    const auto target = compact.symbol(compact.forwardTargets[edge]);
+                    if (rootSet.contains(std::string(target))) continue;
                     addNode(target, distance + 1U, false, false, true, true, false);
                 }
             } else {
@@ -641,7 +632,7 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
                 if (edges == state.forwardReferences.end()) continue;
                 for (const auto& target : edges->second) {
                     ++out.traversedEdges;
-                    if (rootSet.contains(target)) continue;
+                    if (rootSet.contains(std::string(target))) continue;
                     addNode(target, distance + 1U, false, false, true, true, false);
                 }
             }
@@ -729,25 +720,16 @@ core::Status buildImpactPlan(const IncrementalDemandState& state,
     };
 
     const auto& compact = state.referenceIndex;
-    const bool compactReady = compact.reverseOffsets.size() == compact.symbols.size() + 1U;
+    const bool compactReady = compact.reverseOffsets.size() == compact.symbolCount() + 1U;
     const auto compactID = [&](std::string_view symbol)
         -> std::optional<CompactReferenceIndex::SymbolID> {
-        if (!compact.symbolToID.empty()) {
-            const auto found = compact.symbolToID.find(std::string(symbol));
-            if (found != compact.symbolToID.end()) return found->second;
-            return std::nullopt;
-        }
-        const auto found = std::lower_bound(
-            compact.symbols.begin(), compact.symbols.end(), symbol,
-            [](const std::string& lhs, std::string_view rhs) { return lhs < rhs; });
-        if (found == compact.symbols.end() || *found != symbol) return std::nullopt;
-        return static_cast<CompactReferenceIndex::SymbolID>(found - compact.symbols.begin());
+        return compact.findSymbol(symbol);
     };
 
     if (compactReady) {
         using SymbolID = CompactReferenceIndex::SymbolID;
         std::queue<std::pair<SymbolID, std::size_t>> pending;
-        std::vector<std::size_t> best(compact.symbols.size(), kUnreachable);
+        std::vector<std::size_t> best(compact.symbolCount(), kUnreachable);
         for (const auto& symbol : symbols) {
             if (symbol.empty()) continue;
             addNode(symbol, 0U);
@@ -766,7 +748,7 @@ core::Status buildImpactPlan(const IncrementalDemandState& state,
                 const auto nextDepth = depth + 1U;
                 if (best[caller] <= nextDepth) continue;
                 best[caller] = nextDepth;
-                if (!addNode(compact.symbols[caller], nextDepth)) continue;
+                if (!addNode(compact.symbol(caller), nextDepth)) continue;
                 pending.emplace(caller, nextDepth);
             }
         }
@@ -963,8 +945,8 @@ core::Status buildLeveragePlan(const IncrementalDemandState& state,
     IncrementalDemandState rebuilt;
     const CompactReferenceIndex* graph = &state.referenceIndex;
     const auto graphReady = [](const CompactReferenceIndex& index) {
-        return index.forwardOffsets.size() == index.symbols.size() + 1U &&
-               index.reverseOffsets.size() == index.symbols.size() + 1U;
+        return index.forwardOffsets.size() == index.symbolCount() + 1U &&
+               index.reverseOffsets.size() == index.symbolCount() + 1U;
     };
     if (!graphReady(*graph) && !state.forwardReferences.empty()) {
         rebuilt = state;
@@ -972,28 +954,18 @@ core::Status buildLeveragePlan(const IncrementalDemandState& state,
         graph = &rebuilt.referenceIndex;
     }
     const bool hasGraph = graphReady(*graph);
-    out.graphSymbols = hasGraph ? graph->symbols.size() : 0U;
+    out.graphSymbols = hasGraph ? graph->symbolCount() : 0U;
     out.graphEdges = hasGraph ? graph->forwardTargets.size() : 0U;
 
     using SymbolID = CompactReferenceIndex::SymbolID;
     const auto symbolID = [&](std::string_view symbol) -> std::optional<SymbolID> {
-        if (!hasGraph) return std::nullopt;
-        if (!graph->symbolToID.empty()) {
-            const auto found = graph->symbolToID.find(std::string(symbol));
-            if (found != graph->symbolToID.end()) return found->second;
-            return std::nullopt;
-        }
-        const auto found = std::lower_bound(
-            graph->symbols.begin(), graph->symbols.end(), symbol,
-            [](const std::string& lhs, std::string_view rhs) { return lhs < rhs; });
-        if (found == graph->symbols.end() || *found != symbol) return std::nullopt;
-        return static_cast<SymbolID>(found - graph->symbols.begin());
+        return hasGraph ? graph->findSymbol(symbol) : std::nullopt;
     };
 
     std::vector<std::uint32_t> componentOf;
     std::vector<std::uint32_t> componentSizes;
-    if (hasGraph && !graph->symbols.empty()) {
-        const auto count = graph->symbols.size();
+    if (hasGraph && graph->symbolCount() != 0U) {
+        const auto count = graph->symbolCount();
         std::vector<std::uint8_t> visited(count, 0U);
         std::vector<SymbolID> finish;
         finish.reserve(count);
@@ -1086,7 +1058,7 @@ core::Status buildLeveragePlan(const IncrementalDemandState& state,
     out.rerankedCandidates = work.size();
 
     if (hasGraph && !work.empty()) {
-        const auto graphCount = graph->symbols.size();
+        const auto graphCount = graph->symbolCount();
         constexpr std::size_t noDemand = std::numeric_limits<std::size_t>::max();
         std::vector<std::size_t> demandByID(graphCount, noDemand);
         for (std::size_t i = 0; i < state.index.demands.size(); ++i) {

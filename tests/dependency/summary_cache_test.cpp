@@ -147,7 +147,13 @@ int main() {
     assert(stateHit && stats.stateHits == 1);
     assert(restoredState.referenceEdges == 1);
     assert(restoredState.forwardReferences.empty() && restoredState.reverseReferences.empty());
-    assert(restoredState.referenceIndex.symbols.size() == 2U);
+    assert(restoredState.referenceIndex.symbolCount() == 2U);
+    assert(restoredState.referenceIndex.symbols.empty());
+    assert(!restoredState.referenceIndex.symbolStorage.empty());
+    assert(restoredState.referenceIndex.symbolOffsets.size() == 3U);
+    assert(restoredState.referenceIndex.findSymbol("Lapi/Foo;->call()V").has_value());
+    assert(restoredState.referenceIndex.symbol(0U) == "Lapi/Foo;->call()V" ||
+           restoredState.referenceIndex.symbol(1U) == "Lapi/Foo;->call()V");
     assert(restoredState.referenceIndex.forwardTargets.size() == 1U);
     assert(restoredState.referenceIndex.reverseTargets.size() == 1U);
     assert(restoredState.symbolIndex.contains("Lapi/Foo;->call()V"));

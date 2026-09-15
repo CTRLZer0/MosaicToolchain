@@ -21,10 +21,11 @@ constexpr std::array<char, 8> kImageMagic{{'M','D','I','M','G','0','0','2'}};
 constexpr std::array<char, 8> kInputMagic{{'M','D','I','N','P','0','0','1'}};
 constexpr std::array<char, 8> kFingerprintMagic{{'M','D','F','P','0','0','0','2'}};
 constexpr std::array<char, 8> kAnalysisMagic{{'M','D','P','L','A','N','0','3'}};
-constexpr std::array<char, 8> kStateMagic{{'M','D','S','T','A','T','0','3'}};
+constexpr std::array<char, 8> kStateMagic{{'M','D','S','T','A','T','0','4'}};
 constexpr std::string_view kSalt = "mosaic-dependency-summary-v7-image-summaries-v1";
 constexpr std::uint32_t kMaximumCollection = 16U * 1024U * 1024U;
 constexpr std::uint32_t kMaximumString = 64U * 1024U * 1024U;
+constexpr std::uint32_t kMaximumSymbolStorage = 1024U * 1024U * 1024U;
 
 core::Status invalid(std::string message) {
     return core::Status::error(core::StatusCode::InvalidFormat, std::move(message));
@@ -92,7 +93,7 @@ public:
     bool u32(std::uint32_t& value) { value=0; for(unsigned i=0;i<4;++i){std::uint8_t b=0;if(!u8(b))return false;value|=static_cast<std::uint32_t>(b)<<(i*8U);} return true; }
     bool u64(std::uint64_t& value) { value=0; for(unsigned i=0;i<8;++i){std::uint8_t b=0;if(!u8(b))return false;value|=static_cast<std::uint64_t>(b)<<(i*8U);} return true; }
     bool boolean(bool& value) { std::uint8_t b=0; if(!u8(b)||b>1)return false; value=b!=0; return true; }
-    bool string(std::string& value) { std::uint32_t n=0;if(!u32(n)||n>kMaximumString)return false; value.resize(n); return n==0 || bytes(value.data(),n); }
+    bool string(std::string& value, std::uint32_t maximum = kMaximumString) { std::uint32_t n=0;if(!u32(n)||n>maximum)return false; value.resize(n); return n==0 || bytes(value.data(),n); }
     bool count(std::uint32_t& value) { return u32(value) && value <= kMaximumCollection; }
 private:
     gzFile input_ = nullptr;
@@ -242,21 +243,56 @@ core::Status deserializeAnalysis(const std::filesystem::path& path, CombinedSumm
     return core::Status::ok();
 }
 
+void writeCompactSymbols(Writer& w, const CompactReferenceIndex& index) {
+    if (!index.symbols.empty()) {
+        std::size_t bytes = 0U;
+        for (const auto& symbol : index.symbols) bytes += symbol.size();
+        std::string storage;
+        storage.reserve(bytes);
+        std::vector<std::uint32_t> offsets;
+        offsets.reserve(index.symbols.size() + 1U);
+        offsets.push_back(0U);
+        for (const auto& symbol : index.symbols) {
+            storage.append(symbol);
+            offsets.push_back(static_cast<std::uint32_t>(storage.size()));
+        }
+        w.string(storage);
+        writeU32Vector(w, offsets);
+        return;
+    }
+    w.string(index.symbolStorage);
+    writeU32Vector(w, index.symbolOffsets);
+}
+
 bool validCompactReferenceIndex(const CompactReferenceIndex& index) {
-    if (index.symbols.empty())
+    const auto count = index.symbolCount();
+    if (!index.symbols.empty()) {
+        if (!index.symbolStorage.empty() || !index.symbolOffsets.empty()) return false;
+        if (!std::is_sorted(index.symbols.begin(), index.symbols.end()) ||
+            std::adjacent_find(index.symbols.begin(), index.symbols.end()) != index.symbols.end())
+            return false;
+    } else if (!index.symbolOffsets.empty()) {
+        if (index.symbolOffsets.front() != 0U ||
+            index.symbolOffsets.back() != index.symbolStorage.size() ||
+            !std::is_sorted(index.symbolOffsets.begin(), index.symbolOffsets.end())) return false;
+        for (std::size_t i = 1; i < count; ++i)
+            if (!(index.symbol(static_cast<CompactReferenceIndex::SymbolID>(i - 1U)) <
+                  index.symbol(static_cast<CompactReferenceIndex::SymbolID>(i)))) return false;
+    } else if (!index.symbolStorage.empty()) {
+        return false;
+    }
+    if (count == 0U)
         return index.forwardOffsets.empty() && index.forwardTargets.empty() &&
                index.reverseOffsets.empty() && index.reverseTargets.empty();
-    if (index.forwardOffsets.size() != index.symbols.size() + 1U ||
-        index.reverseOffsets.size() != index.symbols.size() + 1U ||
+    if (index.forwardOffsets.size() != count + 1U ||
+        index.reverseOffsets.size() != count + 1U ||
         index.forwardOffsets.front() != 0U || index.reverseOffsets.front() != 0U ||
         index.forwardOffsets.back() != index.forwardTargets.size() ||
         index.reverseOffsets.back() != index.reverseTargets.size()) return false;
-    if (!std::is_sorted(index.symbols.begin(), index.symbols.end()) ||
-        std::adjacent_find(index.symbols.begin(), index.symbols.end()) != index.symbols.end()) return false;
     if (!std::is_sorted(index.forwardOffsets.begin(), index.forwardOffsets.end()) ||
         !std::is_sorted(index.reverseOffsets.begin(), index.reverseOffsets.end())) return false;
-    for (const auto target : index.forwardTargets) if (target >= index.symbols.size()) return false;
-    for (const auto target : index.reverseTargets) if (target >= index.symbols.size()) return false;
+    for (const auto target : index.forwardTargets) if (target >= count) return false;
+    for (const auto target : index.reverseTargets) if (target >= count) return false;
     return true;
 }
 
@@ -279,7 +315,7 @@ core::Status serializeState(const std::filesystem::path& path, const Incremental
     }
     if (!validCompactReferenceIndex(*compact))
         return invalid("dependency compact reference index cannot be serialized");
-    writeStrings(w, compact->symbols);
+    writeCompactSymbols(w, *compact);
     writeU32Vector(w, compact->forwardOffsets);
     writeU32Vector(w, compact->forwardTargets);
     writeU32Vector(w, compact->reverseOffsets);
@@ -291,7 +327,8 @@ core::Status deserializeState(const std::filesystem::path& path, IncrementalDema
     Reader r(path);if(!r.good())return core::Status::error(core::StatusCode::NotFound,"dependency incremental state cache entry not found");
     std::array<char,8> magic{};if(!r.bytes(magic.data(),magic.size())||magic!=kStateMagic)return invalid("dependency incremental state cache schema mismatch");
     state={};if(!readCombinedSummaryBody(r,state.index)||!r.boolean(state.priorityOrderDirty))return invalid("dependency incremental state cache body is malformed");
-    if(!readStrings(r,state.referenceIndex.symbols) ||
+    if(!r.string(state.referenceIndex.symbolStorage, kMaximumSymbolStorage) ||
+       !readU32Vector(r,state.referenceIndex.symbolOffsets) ||
        !readU32Vector(r,state.referenceIndex.forwardOffsets) ||
        !readU32Vector(r,state.referenceIndex.forwardTargets) ||
        !readU32Vector(r,state.referenceIndex.reverseOffsets) ||

@@ -103,3 +103,8 @@ The compact reference index can be condensed into strongly connected components 
 This avoids recursive graph walks, prevents recursive cycles from inflating unlock estimates, and makes the output directly useful for prioritizing shims or compatibility work. The query reports affected/actionable symbols, consumer images, SCC size, static/runtime evidence, and truncation.
 
 On the Xcode `swift-frontend` corpus used during development, a 145k-symbol / 746k-edge warm state can rank 128 exact candidates in roughly 0.3 seconds on the development machine.
+### Packed warm-state symbol tables
+
+`MDSTAT04` stores the compact reference-index symbol table as one contiguous byte blob plus numeric offsets. Cold-built states may still use `vector<string>` while constructing the graph, but persisted warm states avoid one heap allocation per symbol and expose stable ID-based `symbol()` / `findSymbol()` accessors.
+
+On the development `swift-frontend` state (about 145k graph symbols), this reduced a warm `refine` from roughly 0.36 s to 0.21 s and a 30-process batch from roughly 10.59 s to 6.89 s, with byte-identical refinement output.

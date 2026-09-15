@@ -565,7 +565,7 @@ core::Status parseThin(std::span<const std::byte> slice,
       return status;
   }
   const bool completeLinkeditSummary =
-      !options.analyzeCallsites && authoritativeChainedImports &&
+      !options.materializeSymbols && !options.analyzeCallsites && authoritativeChainedImports &&
       parsed.exportsTrie.has_value() && parsed.exportsTrie->size != 0U;
   core::Status status = core::Status::ok();
   if (!completeLinkeditSummary) {
@@ -588,7 +588,7 @@ core::Status parseThin(std::span<const std::byte> slice,
   parsed.exports = std::move(exports);
   parsed.referencesComplete = options.analyzeCallsites;
   if (options.analyzeCallsites) {
-    status = analyzeCallsites(slice, parsed, parsed.references);
+    status = analyzeCallsites(slice, parsed, parsed.references, options.referenceRoots);
     if (!status) return status;
   }
   out = std::move(parsed);

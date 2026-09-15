@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <queue>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -229,28 +230,66 @@ std::optional<std::uint64_t> arm64BranchTarget(std::uint32_t instruction,
 
 core::Status analyzeCallsites(std::span<const std::byte> slice,
                               const ParsedImage& image,
-                              std::vector<ReferenceEdge>& out) {
+                              std::vector<ReferenceEdge>& out,
+                              std::span<const std::string> roots) {
   out.clear();
   auto targets = stubTargets(image);
   const auto functionRanges = functions(image);
   for (const auto& function : functionRanges) targets.try_emplace(function.start, function.name);
   if (targets.empty()) return core::Status::ok();
+
   std::unordered_map<std::string, std::size_t> indexes;
-  for (const auto& function : functionRanges) {
-    if (function.end <= function.start) continue;
+  std::unordered_map<std::uint64_t, std::size_t> functionAt;
+  std::unordered_map<std::string_view, std::vector<std::size_t>> functionsByName;
+  std::vector<bool> scheduled;
+  std::queue<std::size_t> pending;
+  const bool selective = !roots.empty();
+  if (selective) {
+    functionAt.reserve(functionRanges.size());
+    functionsByName.reserve(functionRanges.size());
+    scheduled.resize(functionRanges.size(), false);
+    for (std::size_t index = 0; index < functionRanges.size(); ++index) {
+      functionAt.try_emplace(functionRanges[index].start, index);
+      functionsByName[functionRanges[index].name].push_back(index);
+    }
+    for (const auto& root : roots) {
+      const auto found = functionsByName.find(root);
+      if (found == functionsByName.end()) continue;
+      for (const auto index : found->second) {
+        if (scheduled[index]) continue;
+        scheduled[index] = true;
+        pending.push(index);
+      }
+    }
+  }
+
+  auto scan = [&](std::size_t functionIndex) -> core::Status {
+    const auto& function = functionRanges[functionIndex];
+    if (function.end <= function.start) return core::Status::ok();
     const std::uint64_t relative = function.start - function.section->address;
     const std::uint64_t bytes = function.end - function.start;
     const std::uint64_t fileOffset = function.section->fileOffset + relative;
     if (!rangeFits(fileOffset, bytes, slice.size()))
       return invalid("Mach-O executable section exceeds selected slice");
+
+    const auto record = [&](std::uint64_t target) {
+      const auto found = targets.find(target);
+      if (found == targets.end()) return;
+      addEdge(function.name, found->second, out, indexes);
+      if (!selective) return;
+      const auto local = functionAt.find(target);
+      if (local == functionAt.end() || scheduled[local->second]) return;
+      scheduled[local->second] = true;
+      pending.push(local->second);
+    };
+
     if (image.target.architecture == Architecture::Arm64 ||
         image.target.architecture == Architecture::Arm64e) {
       for (std::uint64_t offset = 0; offset + 4U <= bytes; offset += 4U) {
-        const auto target = arm64BranchTarget(le32(slice, static_cast<std::size_t>(fileOffset + offset)),
-                                              function.start + offset);
-        if (!target) continue;
-        if (const auto found = targets.find(*target); found != targets.end())
-          addEdge(function.name, found->second, out, indexes);
+        const auto target = arm64BranchTarget(
+            le32(slice, static_cast<std::size_t>(fileOffset + offset)),
+            function.start + offset);
+        if (target) record(*target);
       }
     } else if (image.target.architecture == Architecture::Armv7 ||
                image.target.architecture == Architecture::Armv7s) {
@@ -260,20 +299,32 @@ core::Status analyzeCallsites(std::span<const std::byte> slice,
               le16(slice, static_cast<std::size_t>(fileOffset + offset)),
               le16(slice, static_cast<std::size_t>(fileOffset + offset + 2U)),
               function.start + offset);
-          if (!target) continue;
-          if (const auto found = targets.find(*target); found != targets.end())
-            addEdge(function.name, found->second, out, indexes);
+          if (target) record(*target);
         }
       }
       if (function.arm32Mode != Arm32Mode::Thumb) {
         for (std::uint64_t offset = 0; offset + 4U <= bytes; offset += 4U) {
-          const auto target = armBranchTarget(le32(slice, static_cast<std::size_t>(fileOffset + offset)),
-                                              function.start + offset);
-          if (!target) continue;
-          if (const auto found = targets.find(*target); found != targets.end())
-            addEdge(function.name, found->second, out, indexes);
+          const auto target = armBranchTarget(
+              le32(slice, static_cast<std::size_t>(fileOffset + offset)),
+              function.start + offset);
+          if (target) record(*target);
         }
       }
+    }
+    return core::Status::ok();
+  };
+
+  if (!selective) {
+    for (std::size_t index = 0; index < functionRanges.size(); ++index) {
+      auto status = scan(index);
+      if (!status) return status;
+    }
+  } else {
+    while (!pending.empty()) {
+      const auto index = pending.front();
+      pending.pop();
+      auto status = scan(index);
+      if (!status) return status;
     }
   }
   return core::Status::ok();

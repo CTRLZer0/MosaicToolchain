@@ -48,3 +48,13 @@ upper bound; zero enables a conservative auto policy, while `mosaic-deps --jobs 
 override. Auto mode accounts for aggregate frontier bytes because binary parsing and callsite scans
 can become memory-bandwidth bound; small frontiers stay sequential instead of paying thread/cache
 contention for no useful latency reduction.
+
+### Demand-driven reference projections
+
+Planning now distinguishes `Summary`, `Reachability`, and `Full` inspection detail.
+`Summary` materializes closure and symbols without callsites, `Reachability` preserves the
+Full symbol universe but scans only functions reachable from the query entry points, and
+`Full` remains the exhaustive graph required by refinement. Reachability is propagated
+across image boundaries through exported symbols and is query-keyed by its roots. This
+keeps partial reference graphs from being reused as exhaustive graphs while allowing
+entry-point planning to avoid scanning unrelated executable code.

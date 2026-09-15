@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -100,6 +101,8 @@ struct ParsedImage {
 struct ParseOptions {
   std::optional<Architecture> preferredArchitecture;
   bool analyzeCallsites = true;
+  bool materializeSymbols = true;
+  std::span<const std::string> referenceRoots;
 };
 
 core::Status parse(const std::filesystem::path &path,

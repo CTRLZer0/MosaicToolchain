@@ -13,6 +13,7 @@ namespace mosaic::dependency::macho {
 
 core::Status analyzeCallsites(std::span<const std::byte> slice,
                               const ParsedImage& image,
-                              std::vector<ReferenceEdge>& out);
+                              std::vector<ReferenceEdge>& out,
+                              std::span<const std::string> roots = {});
 
 }  // namespace mosaic::dependency::macho

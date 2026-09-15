@@ -10,6 +10,9 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <queue>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -145,9 +148,10 @@ Image normalize(const macho::ParsedImage &parsed) {
 
 std::string imageQueryKey(std::optional<Architecture> preferredArchitecture,
                           InspectionDetail detail) {
-  std::string key = "macho-image-summary-v2;arch=";
+  std::string key = "macho-image-summary-v3;arch=";
   key += preferredArchitecture.has_value() ? architectureName(*preferredArchitecture) : "auto";
   key += detail == InspectionDetail::Full ? ";refs=1" : ";refs=0";
+  key += detail == InspectionDetail::Summary ? ";symbols=0" : ";symbols=1";
   return key;
 }
 
@@ -167,12 +171,69 @@ core::Status loadOrParseImage(const std::filesystem::path& path,
   macho::ParseOptions parseOptions;
   parseOptions.preferredArchitecture = preferredArchitecture;
   parseOptions.analyzeCallsites = request.detail == InspectionDetail::Full;
+  parseOptions.materializeSymbols = request.detail != InspectionDetail::Summary;
   auto status = macho::parse(path, parseOptions, parsed);
   if (!status) return status;
   image = normalize(parsed);
   if (!request.incrementalCacheDirectory.empty()) {
     SummaryCache cache(request.incrementalCacheDirectory);
     (void)cache.storeImage(path, queryKey, image, request.cacheStats);
+  }
+  return core::Status::ok();
+}
+
+
+core::Status materializeReachabilityProjection(
+    InspectionReport& report, std::span<const std::string> roots,
+    Architecture architecture) {
+  if (roots.empty() || report.images.empty()) return core::Status::ok();
+
+  std::unordered_map<std::string, std::vector<std::size_t>> exporters;
+  for (std::size_t imageIndex = 0; imageIndex < report.images.size(); ++imageIndex) {
+    for (const auto& symbol : report.images[imageIndex].exports) {
+      if (!symbol.name.empty()) exporters[symbol.name].push_back(imageIndex);
+    }
+  }
+
+  std::vector<std::unordered_set<std::string>> imageRoots(report.images.size());
+  std::vector<bool> queued(report.images.size(), false);
+  std::queue<std::size_t> pending;
+  const auto schedule = [&](std::size_t imageIndex, std::string_view symbol) {
+    if (symbol.empty()) return;
+    if (!imageRoots[imageIndex].emplace(symbol).second) return;
+    if (!queued[imageIndex]) {
+      queued[imageIndex] = true;
+      pending.push(imageIndex);
+    }
+  };
+  for (const auto& root : roots) schedule(0U, root);
+
+  while (!pending.empty()) {
+    const auto imageIndex = pending.front();
+    pending.pop();
+    queued[imageIndex] = false;
+
+    std::vector<std::string> localRoots(imageRoots[imageIndex].begin(),
+                                        imageRoots[imageIndex].end());
+    std::sort(localRoots.begin(), localRoots.end());
+    macho::ParsedImage parsed;
+    macho::ParseOptions options;
+    options.preferredArchitecture = architecture;
+    options.analyzeCallsites = true;
+    options.materializeSymbols = true;
+    options.referenceRoots = localRoots;
+    auto status = macho::parse(report.images[imageIndex].path, options, parsed);
+    if (!status) return status;
+
+    report.images[imageIndex].references = std::move(parsed.references);
+    // Reachability is deliberately a partial reference projection. The query
+    // key carries its roots, so it can never masquerade as Full.
+    report.images[imageIndex].referencesComplete = false;
+    for (const auto& edge : report.images[imageIndex].references) {
+      const auto found = exporters.find(edge.to);
+      if (found == exporters.end()) continue;
+      for (const auto provider : found->second) schedule(provider, edge.to);
+    }
   }
   return core::Status::ok();
 }
@@ -360,6 +421,12 @@ public:
         }
       }
       frontierBegin = frontierEnd;
+    }
+
+    if (request.detail == InspectionDetail::Reachability) {
+      status = materializeReachabilityProjection(inspected, request.referenceRoots,
+                                                 rootArchitecture);
+      if (!status) return status;
     }
 
     report = std::move(inspected);

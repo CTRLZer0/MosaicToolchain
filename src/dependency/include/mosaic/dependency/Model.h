@@ -169,7 +169,7 @@ struct InputObservation {
     InputObservationKind kind = InputObservationKind::File;
 };
 
-enum class InspectionDetail { Summary, Full };
+enum class InspectionDetail { Summary, Reachability, Full };
 
 struct InspectionRequest {
     std::filesystem::path root;
@@ -186,6 +186,10 @@ struct InspectionRequest {
     // Summary omits expensive reference/callsite materialization while
     // preserving closure, imports, exports and build metadata.
     InspectionDetail detail = InspectionDetail::Full;
+    // Optional roots for the Reachability projection. Backends may materialize
+    // only the call graph reachable from these symbols while Full remains the
+    // exhaustive reference projection.
+    std::vector<std::string> referenceRoots;
 };
 
 struct InspectionReport {

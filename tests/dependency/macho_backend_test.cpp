@@ -472,6 +472,42 @@ int main() {
     assert(edges[0].from == "@macho:0xc5aba6" && edges[0].to == "_memchr");
     assert(edges[0].kind == md::ReferenceKind::Call && edges[0].count == 1U);
   }
+  {
+    // Reachability projection must scan local callees reached from the roots
+    // while excluding unrelated functions. Full still sees both edges.
+    std::vector<std::byte> code(12U);
+    const auto put32 = [&](std::size_t offset, std::uint32_t value) {
+      for (unsigned byte = 0; byte < 4U; ++byte)
+        code[offset + byte] = std::byte((value >> (byte * 8U)) & 0xffU);
+    };
+    put32(0U, 0x94000001U);  // _entry -> _reachable
+    put32(4U, 0xd503201fU);  // nop
+    put32(8U, 0x97fffffeU);  // _dead -> _entry
+    mm::ParsedImage parsed;
+    parsed.target = {md::BinaryFormat::MachO, md::Platform::MacOS, md::Architecture::Arm64};
+    mm::Section text;
+    text.sectionName = "__text"; text.segmentName = "__TEXT";
+    text.address = 0x1000U; text.size = code.size(); text.fileOffset = 0U;
+    text.flags = 0x80000400U;
+    parsed.sections = {text};
+    parsed.functionStarts = {0x1000U, 0x1004U, 0x1008U};
+    for (const auto [name, address] :
+         std::vector<std::pair<std::string, std::uint64_t>>{{"_entry", 0x1000U},
+                                                            {"_reachable", 0x1004U},
+                                                            {"_dead", 0x1008U}}) {
+      mm::ParsedSymbol symbol;
+      symbol.name = name; symbol.value = address; symbol.type = 0x0eU; symbol.section = 1U;
+      parsed.symbols.push_back(std::move(symbol));
+    }
+    std::vector<md::ReferenceEdge> fullEdges;
+    assert(mm::analyzeCallsites(code, parsed, fullEdges));
+    assert(fullEdges.size() == 2U);
+    std::vector<md::ReferenceEdge> reachableEdges;
+    const std::vector<std::string> roots{"_entry"};
+    assert(mm::analyzeCallsites(code, parsed, reachableEdges, roots));
+    assert(reachableEdges.size() == 1U);
+    assert(reachableEdges[0].from == "_entry" && reachableEdges[0].to == "_reachable");
+  }
   const auto nonce = std::to_string(
       std::chrono::steady_clock::now().time_since_epoch().count());
   TemporaryTree tree{std::filesystem::temp_directory_path() /

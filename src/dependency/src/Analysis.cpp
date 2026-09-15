@@ -849,6 +849,106 @@ core::Status applyRuntimeEvidenceDifferential(
     return buildIncrementalDelta(state, changed, options, out);
 }
 
+core::Status buildPrewarmPlan(const InspectionReport& report,
+                              std::span<const RuntimeEvidence> evidence,
+                              PrewarmOptions options,
+                              PrewarmPlan& out) {
+    out = {};
+    if (options.maximumImages == 0U || options.maximumSymbols == 0U) {
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency prewarm budgets must be non-zero");
+    }
+    if (!(options.hitCoverage > 0.0 && options.hitCoverage <= 1.0)) {
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency prewarm hit coverage must be in (0, 1]");
+    }
+
+    std::unordered_map<std::string, std::uint64_t> hitsBySymbol;
+    for (const auto& observation : evidence) {
+        if (observation.symbol.empty() || observation.hits == 0U) continue;
+        auto& hits = hitsBySymbol[observation.symbol];
+        hits = saturatingAdd(hits, observation.hits);
+    }
+    std::vector<std::pair<std::string, std::uint64_t>> rankedHits(
+        hitsBySymbol.begin(), hitsBySymbol.end());
+    std::sort(rankedHits.begin(), rankedHits.end(), [](const auto& lhs, const auto& rhs) {
+        return lhs.second == rhs.second ? lhs.first < rhs.first : lhs.second > rhs.second;
+    });
+    for (const auto& [_, hits] : rankedHits)
+        out.totalRuntimeHits = saturatingAdd(out.totalRuntimeHits, hits);
+    if (out.totalRuntimeHits == 0U) return core::Status::ok();
+
+    const long double target = static_cast<long double>(out.totalRuntimeHits) *
+                               static_cast<long double>(options.hitCoverage);
+    std::uint64_t selectedHitMass = 0U;
+    std::unordered_map<std::string, std::uint64_t> selectedHits;
+    selectedHits.reserve(std::min(options.maximumSymbols, rankedHits.size()));
+    for (const auto& [symbol, hits] : rankedHits) {
+        if (out.hotSymbols.size() >= options.maximumSymbols) break;
+        out.hotSymbols.push_back(symbol);
+        selectedHits.emplace(symbol, hits);
+        selectedHitMass = saturatingAdd(selectedHitMass, hits);
+        if (static_cast<long double>(selectedHitMass) >= target) break;
+    }
+
+    std::vector<PrewarmImage> candidates;
+    candidates.reserve(report.images.size());
+    for (const auto& image : report.images) {
+        std::unordered_map<std::string, std::uint64_t> referencesByHotSymbol;
+        for (const auto& imported : image.imports) {
+            if (!selectedHits.contains(imported.name)) continue;
+            auto& refs = referencesByHotSymbol[imported.name];
+            refs = saturatingAdd(refs, std::max<std::uint32_t>(1U, imported.referenceCount));
+        }
+        if (referencesByHotSymbol.empty()) continue;
+        PrewarmImage candidate;
+        candidate.path = image.path;
+        candidate.identity = image.identity;
+        candidate.architecture = image.target.architecture;
+        candidate.symbols.reserve(referencesByHotSymbol.size());
+        for (const auto& [symbol, refs] : referencesByHotSymbol) {
+            const auto hits = selectedHits.at(symbol);
+            candidate.symbols.push_back(symbol);
+            candidate.runtimeHits = saturatingAdd(candidate.runtimeHits, hits);
+            candidate.staticReferences = saturatingAdd(candidate.staticReferences, refs);
+            candidate.score += static_cast<double>(hits) *
+                               (1.0 + std::log2(static_cast<double>(refs) + 1.0));
+        }
+        std::sort(candidate.symbols.begin(), candidate.symbols.end());
+        std::error_code sizeError;
+        if (std::filesystem::is_regular_file(candidate.path, sizeError) && !sizeError) {
+            const auto bytes = std::filesystem::file_size(candidate.path, sizeError);
+            if (!sizeError) candidate.estimatedBytes = static_cast<std::uint64_t>(bytes);
+        }
+        // Prewarming only pays off when a hot image is also expensive to
+        // materialize. File bytes are an operational cost hint and never enter
+        // semantic projection keys. Log scaling avoids starving small hot images.
+        const double mebibytes = static_cast<double>(candidate.estimatedBytes) /
+                                 (1024.0 * 1024.0);
+        candidate.score *= 1.0 + std::log2(mebibytes + 1.0);
+        candidates.push_back(std::move(candidate));
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const auto& lhs, const auto& rhs) {
+        if (lhs.score != rhs.score) return lhs.score > rhs.score;
+        if (lhs.runtimeHits != rhs.runtimeHits) return lhs.runtimeHits > rhs.runtimeHits;
+        if (lhs.staticReferences != rhs.staticReferences)
+            return lhs.staticReferences > rhs.staticReferences;
+        return lhs.identity < rhs.identity;
+    });
+    if (candidates.size() > options.maximumImages) candidates.resize(options.maximumImages);
+    out.images = std::move(candidates);
+
+    std::unordered_set<std::string> coveredSymbols;
+    for (const auto& image : out.images)
+        coveredSymbols.insert(image.symbols.begin(), image.symbols.end());
+    for (const auto& symbol : coveredSymbols) {
+        const auto found = selectedHits.find(symbol);
+        if (found != selectedHits.end())
+            out.selectedRuntimeHits = saturatingAdd(out.selectedRuntimeHits, found->second);
+    }
+    return core::Status::ok();
+}
+
 core::Status buildRefinementPlan(const InspectionReport& report,
                                  const CombinedSummaryIndex& summary,
                                  std::span<const std::string> blockers,

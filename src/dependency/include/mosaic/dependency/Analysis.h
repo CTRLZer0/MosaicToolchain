@@ -138,6 +138,30 @@ struct IncrementalDelta {
     ImpactPlan impact;
 };
 
+struct PrewarmOptions {
+    std::size_t maximumImages = 8;
+    std::size_t maximumSymbols = 128;
+    double hitCoverage = 0.95;
+};
+
+struct PrewarmImage {
+    std::filesystem::path path;
+    std::string identity;
+    Architecture architecture = Architecture::Unknown;
+    std::vector<std::string> symbols;
+    std::uint64_t runtimeHits = 0;
+    std::uint64_t staticReferences = 0;
+    std::uint64_t estimatedBytes = 0;
+    double score = 0.0;
+};
+
+struct PrewarmPlan {
+    std::vector<std::string> hotSymbols;
+    std::vector<PrewarmImage> images;
+    std::uint64_t totalRuntimeHits = 0;
+    std::uint64_t selectedRuntimeHits = 0;
+};
+
 struct CorpusMember {
     std::string identity;
     CombinedSummaryIndex summary;
@@ -234,6 +258,10 @@ core::Status applyRuntimeEvidenceDifferential(IncrementalDemandState& state,
                                               std::span<const RuntimeEvidence> evidence,
                                               ImpactOptions options,
                                               IncrementalDelta& out);
+core::Status buildPrewarmPlan(const InspectionReport& report,
+                              std::span<const RuntimeEvidence> evidence,
+                              PrewarmOptions options,
+                              PrewarmPlan& out);
 core::Status buildCorpusPlan(std::span<const CorpusMember> members, CorpusPlan& out);
 
 }  // namespace mosaic::dependency

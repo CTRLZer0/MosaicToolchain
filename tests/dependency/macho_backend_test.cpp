@@ -592,6 +592,13 @@ int main() {
   assert(status && fatRoot.images.size() == 1U);
   assert(fatRoot.images[0].target.architecture == md::Architecture::Arm64);
 
+  md::InspectionRequest preferredChild{tree.root / "Frameworks/libChild.dylib", false};
+  preferredChild.preferredArchitecture = md::Architecture::Armv7;
+  md::InspectionReport preferredChildReport;
+  status = engine.inspect(preferredChild, preferredChildReport);
+  assert(status && preferredChildReport.images.size() == 1U);
+  assert(preferredChildReport.images[0].target.architecture == md::Architecture::Armv7);
+
   const auto modern = writeFile(tree.root / "ModernArm64", modernArm64());
   md::InspectionReport modernReport;
   status = engine.inspect({modern, false}, modernReport);

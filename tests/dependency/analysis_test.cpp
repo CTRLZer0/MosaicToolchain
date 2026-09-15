@@ -123,6 +123,37 @@ int main() {
 
     {
         md::InspectionReport report;
+        report.backend = "prewarm-test";
+        md::Image root;
+        root.path = "/tmp/root";
+        root.identity = "root";
+        root.target = {md::BinaryFormat::MachO, md::Platform::MacOS, md::Architecture::Arm64};
+        root.imports = {{"hot.a", {}, false, 2, 0}, {"cold", {}, false, 100, 0}};
+        md::Image child;
+        child.path = "/tmp/child";
+        child.identity = "child";
+        child.target = root.target;
+        child.imports = {{"hot.a", {}, false, 10, 0}, {"hot.b", {}, false, 5, 0}};
+        report.images = {root, child};
+        const std::vector<md::RuntimeEvidence> evidence{
+            {"hot.a", 100}, {"hot.b", 20}, {"cold", 1}};
+        md::PrewarmOptions options;
+        options.maximumImages = 1;
+        options.maximumSymbols = 2;
+        options.hitCoverage = 0.99;
+        md::PrewarmPlan prewarm;
+        assert(md::buildPrewarmPlan(report, evidence, options, prewarm));
+        assert(prewarm.totalRuntimeHits == 121U);
+        assert((prewarm.hotSymbols == std::vector<std::string>{"hot.a", "hot.b"}));
+        assert(prewarm.images.size() == 1U && prewarm.images[0].identity == "child");
+        assert(prewarm.images[0].architecture == md::Architecture::Arm64);
+        assert(prewarm.images[0].runtimeHits == 120U);
+        assert(prewarm.images[0].staticReferences == 15U);
+        assert(prewarm.selectedRuntimeHits == 120U);
+    }
+
+    {
+        md::InspectionReport report;
         report.backend = "compact-reference-index-test";
         md::Image image;
         image.identity = "root";

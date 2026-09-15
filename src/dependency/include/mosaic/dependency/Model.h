@@ -190,6 +190,9 @@ struct InspectionRequest {
     // only the call graph reachable from these symbols while Full remains the
     // exhaustive reference projection.
     std::vector<std::string> referenceRoots;
+    // Optional architecture hint for root-only/prewarm inspections. Backends
+    // may ignore it when the artifact format has no architecture selection.
+    std::optional<Architecture> preferredArchitecture;
 };
 
 struct InspectionReport {

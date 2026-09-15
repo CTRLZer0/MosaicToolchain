@@ -390,7 +390,7 @@ public:
     }
 
     Image rootImage;
-    auto status = loadOrParseImage(*root, std::nullopt, request, rootImage);
+    auto status = loadOrParseImage(*root, request.preferredArchitecture, request, rootImage);
     if (!status) return status;
     const Architecture rootArchitecture = rootImage.target.architecture;
     const Platform rootPlatform = rootImage.target.platform;

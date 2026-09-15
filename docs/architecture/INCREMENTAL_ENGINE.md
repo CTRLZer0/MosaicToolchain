@@ -87,3 +87,11 @@ Support and runtime updates can be represented as an `IncrementalDelta`. Only sy
 facts changed seed the propagation frontier; reverse dependencies are then visited from that delta
 until a fixed point, budget or depth boundary is reached. The full demand set is not rescanned.
 `mosaic-deps delta` exposes the same update model for tooling and Studio integrations.
+
+### Profile-guided prewarming
+
+Runtime evidence can be converted into a bounded prewarm plan. Hot symbols are selected by hit
+coverage, then candidate images are ranked by hotness, static reference density and estimated parse
+cost. `mosaic-deps prewarm` materializes only the selected images with closure expansion disabled,
+using the target architecture as a cache key hint for fat binaries. Operational size hints never enter
+semantic projection fingerprints.

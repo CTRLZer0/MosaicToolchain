@@ -420,6 +420,55 @@ void printDeltaText(const md::IncrementalDelta& delta) {
   }
 }
 
+void printPrewarmJson(const md::PrewarmPlan& plan, std::size_t warmedImages) {
+  std::cout << "{\"totalRuntimeHits\":" << plan.totalRuntimeHits
+            << ",\"selectedRuntimeHits\":" << plan.selectedRuntimeHits
+            << ",\"warmedImages\":" << warmedImages
+            << ",\"hotSymbols\":[";
+  for (std::size_t i = 0; i < plan.hotSymbols.size(); ++i) {
+    if (i) std::cout << ',';
+    std::cout << '"' << jsonEscape(plan.hotSymbols[i]) << '"';
+  }
+  std::cout << "],\"images\":[";
+  for (std::size_t i = 0; i < plan.images.size(); ++i) {
+    if (i) std::cout << ',';
+    const auto& image = plan.images[i];
+    std::cout << "{\"identity\":\"" << jsonEscape(image.identity)
+              << "\",\"path\":\"" << jsonEscape(image.path.string())
+              << "\",\"architecture\":\"" << md::architectureName(image.architecture)
+              << "\",\"runtimeHits\":" << image.runtimeHits
+              << ",\"staticReferences\":" << image.staticReferences
+              << ",\"estimatedBytes\":" << image.estimatedBytes
+              << ",\"score\":" << image.score
+              << ",\"symbols\":[";
+    for (std::size_t j = 0; j < image.symbols.size(); ++j) {
+      if (j) std::cout << ',';
+      std::cout << '"' << jsonEscape(image.symbols[j]) << '"';
+    }
+    std::cout << "]}";
+  }
+  std::cout << "]}\n";
+}
+
+void printPrewarmText(const md::PrewarmPlan& plan, std::size_t warmedImages) {
+  const double coverage = plan.totalRuntimeHits == 0U ? 0.0
+      : 100.0 * static_cast<double>(plan.selectedRuntimeHits) /
+            static_cast<double>(plan.totalRuntimeHits);
+  std::cout << "hot-symbols=" << plan.hotSymbols.size()
+            << " images=" << plan.images.size()
+            << " warmed=" << warmedImages
+            << " hits=" << plan.selectedRuntimeHits << '/' << plan.totalRuntimeHits
+            << " coverage=" << coverage << "%\n";
+  for (const auto& image : plan.images) {
+    std::cout << image.score << " hits=" << image.runtimeHits
+              << " refs=" << image.staticReferences
+              << " bytes=" << image.estimatedBytes
+              << " symbols=" << image.symbols.size()
+              << " arch=" << md::architectureName(image.architecture)
+              << ' ' << image.identity << " [" << image.path.string() << "]\n";
+  }
+}
+
 std::filesystem::path defaultCacheDirectory() {
     if (const char* value = std::getenv("MOSAIC_DEPS_CACHE"); value != nullptr && *value != '\0')
         return value;
@@ -658,6 +707,7 @@ void printUsage() {
                "       mosaic-deps refine [--json] --blocker SYMBOL [--blocker SYMBOL...] [--trace FILE] [--entry SYMBOL] [--support FILE] [--rta] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps impact [--json] --symbol SYMBOL [--symbol SYMBOL...] [--trace FILE] [--support FILE] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps delta [--json] [--trace FILE] [--support FILE] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
+               "       mosaic-deps prewarm [--json] --trace FILE [--images N] [--budget N] [--coverage FRACTION] [--cache DIR] <artifact>\n"
                "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
                "       common options: --no-cache --cache-stats --jobs N\n"
                "       mosaic-deps backends\n";
@@ -673,7 +723,8 @@ int main(int argc, char **argv) {
   if (argc < 3) { printUsage(); return 2; }
   const std::string_view command = argv[1];
   if (command != "inspect" && command != "plan" && command != "refine" &&
-      command != "impact" && command != "delta" && command != "corpus") {
+      command != "impact" && command != "delta" && command != "prewarm" &&
+      command != "corpus") {
     printUsage(); return 2;
   }
 
@@ -690,6 +741,8 @@ int main(int argc, char **argv) {
   bool rapidTypeAnalysis = false;
   std::size_t refinementDepth = 4;
   std::size_t refinementBudget = 4096;
+  std::size_t prewarmImages = 8;
+  double prewarmCoverage = 0.95;
   std::size_t maximumParallelism = 0;
   for (int index = 2; index < argc; ++index) {
     const std::string_view arg = argv[index];
@@ -705,7 +758,9 @@ int main(int argc, char **argv) {
     else if (arg == "--blocker" && command == "refine" && index + 1 < argc) blockers.emplace_back(argv[++index]);
     else if (arg == "--symbol" && command == "impact" && index + 1 < argc) impactSymbols.emplace_back(argv[++index]);
     else if (arg == "--depth" && (command == "refine" || command == "impact" || command == "delta") && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
-    else if (arg == "--budget" && (command == "refine" || command == "impact" || command == "delta") && index + 1 < argc) refinementBudget = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--budget" && (command == "refine" || command == "impact" || command == "delta" || command == "prewarm") && index + 1 < argc) refinementBudget = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--images" && command == "prewarm" && index + 1 < argc) prewarmImages = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--coverage" && command == "prewarm" && index + 1 < argc) prewarmCoverage = std::stod(argv[++index]);
     else if (!arg.empty() && arg.front() == '-') { printUsage(); return 2; }
     else artifacts.emplace_back(argv[index]);
   }
@@ -765,6 +820,49 @@ int main(int argc, char **argv) {
       if (!probe) { std::cerr << "mosaic-deps: cannot read trace file\n"; return 1; }
     }
   }
+  if (command == "prewarm") {
+    if (!useCache) { std::cerr << "mosaic-deps: prewarm requires cache support\n"; return 2; }
+    if (tracePath.empty()) { std::cerr << "mosaic-deps: prewarm requires --trace\n"; return 2; }
+    md::InspectionRequest summaryRequest{artifacts.front()};
+    summaryRequest.detail = md::InspectionDetail::Summary;
+    summaryRequest.incrementalCacheDirectory = cacheDirectory;
+    summaryRequest.cacheStats = &cacheStats;
+    summaryRequest.maximumParallelism = maximumParallelism;
+    md::InspectionReport report;
+    auto status = engine.inspect(summaryRequest, report);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+
+    md::PrewarmOptions options;
+    options.maximumImages = prewarmImages;
+    options.maximumSymbols = refinementBudget;
+    options.hitCoverage = prewarmCoverage;
+    md::PrewarmPlan plan;
+    status = md::buildPrewarmPlan(report, evidence, options, plan);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+
+    std::size_t warmedImages = 0;
+    for (const auto& selected : plan.images) {
+      std::error_code ec;
+      if (!std::filesystem::is_regular_file(selected.path, ec) || ec) continue;
+      md::InspectionRequest warmRequest{selected.path, false};
+      warmRequest.detail = md::InspectionDetail::Full;
+      warmRequest.incrementalCacheDirectory = cacheDirectory;
+      warmRequest.cacheStats = &cacheStats;
+      warmRequest.maximumParallelism = maximumParallelism;
+      if (selected.path.lexically_normal() != report.root.lexically_normal() &&
+          selected.architecture != md::Architecture::Unknown)
+        warmRequest.preferredArchitecture = selected.architecture;
+      md::InspectionReport warmed;
+      status = engine.inspect(warmRequest, warmed);
+      if (!status) { std::cerr << "mosaic-deps: prewarm " << selected.path.string()
+                               << ": " << status.message << '\n'; return 1; }
+      ++warmedImages;
+    }
+    if (json) printPrewarmJson(plan, warmedImages); else printPrewarmText(plan, warmedImages);
+    if (showCacheStats) printCacheStats(cacheStats, cacheDirectory);
+    return 0;
+  }
+
   PlanningBase base;
   const auto detail = (command == "refine" || command == "impact" || command == "delta")
                           ? md::InspectionDetail::Full

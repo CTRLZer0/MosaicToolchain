@@ -1,10 +1,12 @@
 #include "MachOParser.h"
 
 #include "MachOFile.h"
+#include "CallsiteAnalyzer.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -17,12 +19,14 @@ namespace {
 
 constexpr std::uint32_t kSegment32 = 0x1U;
 constexpr std::uint32_t kSymtab = 0x2U;
+constexpr std::uint32_t kDysymtab = 0xbU;
 constexpr std::uint32_t kLoadDylib = 0xcU;
 constexpr std::uint32_t kIdDylib = 0xdU;
 constexpr std::uint32_t kSegment64 = 0x19U;
 constexpr std::uint32_t kLazyLoadDylib = 0x20U;
 constexpr std::uint32_t kDyldInfo = 0x22U;
 constexpr std::uint32_t kVersionMinMacOSX = 0x24U;
+constexpr std::uint32_t kFunctionStarts = 0x26U;
 constexpr std::uint32_t kVersionMinIPhoneOS = 0x25U;
 constexpr std::uint32_t kVersionMinTVOS = 0x2fU;
 constexpr std::uint32_t kVersionMinWatchOS = 0x30U;
@@ -71,6 +75,12 @@ core::Status commandString(std::span<const std::byte> slice,
   if (out.empty())
     return invalid("Mach-O load-command string is empty");
   return core::Status::ok();
+}
+
+std::string fixedName(std::span<const std::byte> slice, std::uint64_t offset) {
+  std::size_t length = 0;
+  while (length < 16U && u8(slice, offset + length) != 0U) ++length;
+  return std::string(reinterpret_cast<const char*>(slice.data() + offset), length);
 }
 
 Version packedVersion(std::uint32_t value) {
@@ -122,9 +132,12 @@ bool containsExportName(const std::vector<SymbolExport> &exports,
 core::Status parseSymbolTable(std::span<const std::byte> slice, Endian endian,
                               const ParsedImage &image,
                               std::vector<SymbolImport> &imports,
-                              std::vector<SymbolExport> &exports) {
-  if (!image.symbolTable.has_value())
+                              std::vector<SymbolExport> &exports,
+                              std::vector<ParsedSymbol> &symbols) {
+  if (!image.symbolTable.has_value()) {
+    symbols.clear();
     return core::Status::ok();
+  }
   const auto &table = *image.symbolTable;
   const std::uint64_t entrySize = image.pointerSize == 8U ? 16U : 12U;
   if (!rangeFits(table.symbolOffset,
@@ -133,33 +146,41 @@ core::Status parseSymbolTable(std::span<const std::byte> slice, Endian endian,
       !rangeFits(table.stringOffset, table.stringSize, slice.size())) {
     return invalid("Mach-O symbol table exceeds selected slice bounds");
   }
+  symbols.clear();
+  symbols.resize(table.symbolCount);
   for (std::uint32_t index = 0; index < table.symbolCount; ++index) {
     const std::uint64_t entry =
         table.symbolOffset + static_cast<std::uint64_t>(index) * entrySize;
     const std::uint32_t stringIndex = u32(slice, entry, endian);
     const std::uint8_t type = u8(slice, entry + 4U);
+    const std::uint8_t section = u8(slice, entry + 5U);
     const std::uint16_t description = u16(slice, entry + 6U, endian);
-    if ((type & kNStab) != 0U || (type & kNExt) == 0U || stringIndex == 0U)
-      continue;
+    const std::uint64_t value = image.pointerSize == 8U
+                                    ? u64(slice, entry + 8U, endian)
+                                    : u32(slice, entry + 8U, endian);
+    auto &stored = symbols[index];
+    stored.type = type;
+    stored.section = section;
+    stored.description = description;
+    stored.value = value;
+    if (stringIndex == 0U) continue;
     if (stringIndex >= table.stringSize)
       return invalid("Mach-O symbol name exceeds string table bounds");
-    const std::uint64_t start = table.stringOffset + stringIndex;
-    const std::uint64_t end = table.stringOffset + table.stringSize;
-    std::uint64_t cursor = start;
-    while (cursor < end && u8(slice, cursor) != 0U)
-      ++cursor;
-    if (cursor >= end)
+    const std::uint64_t nameStart = table.stringOffset + stringIndex;
+    const std::uint64_t nameEnd = table.stringOffset + table.stringSize;
+    std::uint64_t cursor = nameStart;
+    while (cursor < nameEnd && u8(slice, cursor) != 0U) ++cursor;
+    if (cursor >= nameEnd)
       return invalid("Mach-O symbol name is not terminated");
-    const std::string name(reinterpret_cast<const char *>(slice.data() + start),
-                           static_cast<std::size_t>(cursor - start));
-    if (name.empty())
+    stored.name.assign(reinterpret_cast<const char *>(slice.data() + nameStart),
+                       static_cast<std::size_t>(cursor - nameStart));
+    if (stored.name.empty() || (type & kNStab) != 0U || (type & kNExt) == 0U)
       continue;
     if ((type & kNType) == kNUndef) {
-      if (!containsImportName(imports, name)) {
-        imports.push_back({name, {}, (description & kNWeakRef) != 0U});
-      }
-    } else if (!containsExportName(exports, name)) {
-      exports.push_back({name});
+      if (!containsImportName(imports, stored.name))
+        imports.push_back({stored.name, {}, (description & kNWeakRef) != 0U});
+    } else if (!containsExportName(exports, stored.name)) {
+      exports.push_back({stored.name});
     }
   }
   return core::Status::ok();
@@ -231,6 +252,7 @@ core::Status parseThin(std::span<const std::byte> slice,
         return invalid("LC_SEGMENT section table exceeds load command bounds");
       }
       Segment segment;
+      segment.name = fixedName(slice, commandOffset + 8U);
       segment.virtualAddress = u32(slice, commandOffset + 24U, header->endian);
       segment.virtualSize = u32(slice, commandOffset + 28U, header->endian);
       segment.fileOffset = u32(slice, commandOffset + 32U, header->endian);
@@ -238,6 +260,20 @@ core::Status parseThin(std::span<const std::byte> slice,
       if (segment.fileSize != 0U &&
           !rangeFits(segment.fileOffset, segment.fileSize, slice.size())) {
         return invalid("LC_SEGMENT file range exceeds selected slice");
+      }
+      const std::uint64_t sectionBase = commandOffset + 56U;
+      for (std::uint32_t sectionIndex = 0; sectionIndex < sectionCount; ++sectionIndex) {
+        const std::uint64_t offset = sectionBase + static_cast<std::uint64_t>(sectionIndex) * 68U;
+        Section section;
+        section.sectionName = fixedName(slice, offset);
+        section.segmentName = fixedName(slice, offset + 16U);
+        section.address = u32(slice, offset + 32U, header->endian);
+        section.size = u32(slice, offset + 36U, header->endian);
+        section.fileOffset = u32(slice, offset + 40U, header->endian);
+        section.flags = u32(slice, offset + 56U, header->endian);
+        section.reserved1 = u32(slice, offset + 60U, header->endian);
+        section.reserved2 = u32(slice, offset + 64U, header->endian);
+        parsed.sections.push_back(std::move(section));
       }
       parsed.segments.push_back(segment);
     } else if (command == kSegment64) {
@@ -250,6 +286,7 @@ core::Status parseThin(std::span<const std::byte> slice,
             "LC_SEGMENT_64 section table exceeds load command bounds");
       }
       Segment segment;
+      segment.name = fixedName(slice, commandOffset + 8U);
       segment.virtualAddress = u64(slice, commandOffset + 24U, header->endian);
       segment.virtualSize = u64(slice, commandOffset + 32U, header->endian);
       segment.fileOffset = u64(slice, commandOffset + 40U, header->endian);
@@ -257,6 +294,20 @@ core::Status parseThin(std::span<const std::byte> slice,
       if (segment.fileSize != 0U &&
           !rangeFits(segment.fileOffset, segment.fileSize, slice.size())) {
         return invalid("LC_SEGMENT_64 file range exceeds selected slice");
+      }
+      const std::uint64_t sectionBase = commandOffset + 72U;
+      for (std::uint32_t sectionIndex = 0; sectionIndex < sectionCount; ++sectionIndex) {
+        const std::uint64_t offset = sectionBase + static_cast<std::uint64_t>(sectionIndex) * 80U;
+        Section section;
+        section.sectionName = fixedName(slice, offset);
+        section.segmentName = fixedName(slice, offset + 16U);
+        section.address = u64(slice, offset + 32U, header->endian);
+        section.size = u64(slice, offset + 40U, header->endian);
+        section.fileOffset = u32(slice, offset + 48U, header->endian);
+        section.flags = u32(slice, offset + 64U, header->endian);
+        section.reserved1 = u32(slice, offset + 68U, header->endian);
+        section.reserved2 = u32(slice, offset + 72U, header->endian);
+        parsed.sections.push_back(std::move(section));
       }
       parsed.segments.push_back(segment);
     } else if (isDependencyCommand(command) || command == kIdDylib) {
@@ -300,7 +351,8 @@ core::Status parseThin(std::span<const std::byte> slice,
         }
       }
       parsed.dyldInfo = info;
-    } else if (command == kDyldExportsTrie || command == kDyldChainedFixups) {
+    } else if (command == kDyldExportsTrie || command == kDyldChainedFixups ||
+               command == kFunctionStarts) {
       if (commandSize < 16U)
         return invalid("Mach-O linkedit data command is truncated");
       DataRange range{u32(slice, commandOffset + 8U, header->endian),
@@ -313,10 +365,14 @@ core::Status parseThin(std::span<const std::byte> slice,
         if (parsed.exportsTrie.has_value())
           return invalid("Mach-O contains multiple export tries");
         parsed.exportsTrie = range;
-      } else {
+      } else if (command == kDyldChainedFixups) {
         if (parsed.chainedFixups.has_value())
           return invalid("Mach-O contains multiple chained-fixup commands");
         parsed.chainedFixups = range;
+      } else {
+        if (parsed.functionStartsRange.has_value())
+          return invalid("Mach-O contains multiple LC_FUNCTION_STARTS commands");
+        parsed.functionStartsRange = range;
       }
     } else if (command == kSymtab) {
       if (commandSize < 24U)
@@ -328,6 +384,14 @@ core::Status parseThin(std::span<const std::byte> slice,
                       u32(slice, commandOffset + 12U, header->endian),
                       u32(slice, commandOffset + 16U, header->endian),
                       u32(slice, commandOffset + 20U, header->endian)};
+    } else if (command == kDysymtab) {
+      if (commandSize < 80U)
+        return invalid("LC_DYSYMTAB command is truncated");
+      if (parsed.dynamicSymbolTable.has_value())
+        return invalid("Mach-O contains multiple LC_DYSYMTAB commands");
+      parsed.dynamicSymbolTable = DynamicSymbolTable{
+          u32(slice, commandOffset + 56U, header->endian),
+          u32(slice, commandOffset + 60U, header->endian)};
     } else if (command == kBuildVersion) {
       if (sawBuildVersion)
         return invalid("Mach-O contains multiple LC_BUILD_VERSION commands");
@@ -447,6 +511,39 @@ core::Status parseThin(std::span<const std::byte> slice,
     if (!status)
       return status;
   }
+  if (parsed.functionStartsRange.has_value() && parsed.functionStartsRange->size != 0U) {
+    const auto text = std::find_if(parsed.segments.begin(), parsed.segments.end(),
+                                   [](const auto &segment) { return segment.name == "__TEXT"; });
+    if (text != parsed.segments.end()) {
+      const auto &range = *parsed.functionStartsRange;
+      std::size_t cursor = static_cast<std::size_t>(range.offset);
+      const std::size_t end = cursor + static_cast<std::size_t>(range.size);
+      std::uint64_t address = text->virtualAddress;
+      while (cursor < end) {
+        std::uint64_t delta = 0U;
+        unsigned shift = 0U;
+        bool terminated = false;
+        for (unsigned count = 0; count < 10U && cursor < end; ++count) {
+          const std::uint8_t current = u8(slice, cursor++);
+          const std::uint64_t payload = current & 0x7fU;
+          if (shift >= 64U || payload > (std::numeric_limits<std::uint64_t>::max() >> shift))
+            return invalid("LC_FUNCTION_STARTS ULEB128 overflows");
+          delta |= payload << shift;
+          if ((current & 0x80U) == 0U) { terminated = true; break; }
+          shift += 7U;
+        }
+        if (!terminated) return invalid("LC_FUNCTION_STARTS ULEB128 is truncated");
+        if (delta == 0U) break;
+        if (delta > std::numeric_limits<std::uint64_t>::max() - address)
+          return invalid("LC_FUNCTION_STARTS address overflows");
+        address += delta;
+        if (address < text->virtualAddress || address >= text->virtualAddress + text->virtualSize)
+          return invalid("LC_FUNCTION_STARTS address exceeds __TEXT");
+        parsed.functionStarts.push_back(address);
+      }
+    }
+  }
+
   std::vector<SymbolExport> exports;
   if (parsed.exportsTrie.has_value() && parsed.exportsTrie->size != 0U) {
     const auto &range = *parsed.exportsTrie;
@@ -457,12 +554,24 @@ core::Status parseThin(std::span<const std::byte> slice,
     if (!status)
       return status;
   }
-  auto status =
-      parseSymbolTable(slice, header->endian, parsed, imports, exports);
-  if (!status)
-    return status;
+  auto status = parseSymbolTable(slice, header->endian, parsed, imports, exports,
+                                 parsed.symbols);
+  if (!status) return status;
+  if (parsed.dynamicSymbolTable.has_value()) {
+    const auto &table = *parsed.dynamicSymbolTable;
+    const std::uint64_t bytes = static_cast<std::uint64_t>(table.indirectSymbolCount) * 4U;
+    if (!rangeFits(table.indirectSymbolOffset, bytes, slice.size()))
+      return invalid("Mach-O indirect symbol table exceeds selected slice bounds");
+    parsed.indirectSymbols.resize(table.indirectSymbolCount);
+    for (std::uint32_t index = 0; index < table.indirectSymbolCount; ++index)
+      parsed.indirectSymbols[index] = u32(slice, table.indirectSymbolOffset +
+                                              static_cast<std::uint64_t>(index) * 4U,
+                                          header->endian);
+  }
   parsed.imports = std::move(imports);
   parsed.exports = std::move(exports);
+  status = analyzeCallsites(slice, parsed, parsed.references);
+  if (!status) return status;
   out = std::move(parsed);
   return core::Status::ok();
 }

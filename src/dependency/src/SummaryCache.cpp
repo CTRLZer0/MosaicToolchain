@@ -14,9 +14,9 @@
 
 namespace mosaic::dependency {
 namespace {
-constexpr std::array<char, 8> kMagic{{'M','D','S','U','M','0','0','4'}};
+constexpr std::array<char, 8> kMagic{{'M','D','S','U','M','0','0','5'}};
 constexpr std::array<char, 8> kAnalysisMagic{{'M','D','P','L','A','N','0','2'}};
-constexpr std::string_view kSalt = "mosaic-dependency-summary-v4";
+constexpr std::string_view kSalt = "mosaic-dependency-summary-v5-callsite-index-v1";
 constexpr std::uint32_t kMaximumCollection = 16U * 1024U * 1024U;
 constexpr std::uint32_t kMaximumString = 64U * 1024U * 1024U;
 

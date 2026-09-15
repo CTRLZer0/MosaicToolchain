@@ -9,7 +9,10 @@
 #include <string>
 #include <vector>
 
+#include "../../src/dependency/src/macho/CallsiteAnalyzer.h"
+
 namespace md = mosaic::dependency;
+namespace mm = mosaic::dependency::macho;
 
 namespace {
 
@@ -365,6 +368,34 @@ bool hasExport(const md::Image &image, std::string_view name) {
 } // namespace
 
 int main() {
+  {
+    // Old ARMv7 LC_FUNCTION_STARTS stores the Thumb state in bit zero. Verify
+    // that a stripped Thumb-2 BLX call is still attributed to a stable
+    // synthetic function and resolved through S_SYMBOL_STUBS/indirect symbols.
+    std::vector<std::byte> code(0x20U);
+    code[0] = std::byte{0x10}; code[1] = std::byte{0xf3};
+    code[2] = std::byte{0x02}; code[3] = std::byte{0xeb};
+    mm::ParsedImage parsed;
+    parsed.target = {md::BinaryFormat::MachO, md::Platform::IOS, md::Architecture::Armv7};
+    mm::Section text;
+    text.sectionName = "__text"; text.segmentName = "__TEXT";
+    text.address = 0x00c5aba6U; text.size = 4U; text.fileOffset = 0U;
+    text.flags = 0x80000400U;
+    mm::Section stubs;
+    stubs.sectionName = "__picsymbolstub4"; stubs.segmentName = "__TEXT";
+    stubs.address = 0x00f6b1acU; stubs.size = 16U; stubs.fileOffset = 4U;
+    stubs.flags = 0x80000408U; stubs.reserved1 = 0U; stubs.reserved2 = 16U;
+    parsed.sections = {text, stubs};
+    parsed.functionStarts = {0x00c5aba7U};
+    parsed.indirectSymbols = {1U};
+    parsed.symbols.resize(2U);
+    parsed.symbols[1].name = "_memchr";
+    std::vector<md::ReferenceEdge> edges;
+    assert(mm::analyzeCallsites(code, parsed, edges));
+    assert(edges.size() == 1U);
+    assert(edges[0].from == "@macho:0xc5aba6" && edges[0].to == "_memchr");
+    assert(edges[0].kind == md::ReferenceKind::Call && edges[0].count == 1U);
+  }
   const auto nonce = std::to_string(
       std::chrono::steady_clock::now().time_since_epoch().count());
   TemporaryTree tree{std::filesystem::temp_directory_path() /

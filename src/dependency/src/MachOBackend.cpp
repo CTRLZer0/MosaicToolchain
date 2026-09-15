@@ -122,6 +122,7 @@ Image normalize(const macho::ParsedImage &parsed) {
   image.target = parsed.target;
   image.imports = parsed.imports;
   image.exports = parsed.exports;
+  image.references = parsed.references;
   image.build = parsed.build;
   image.dependencies.reserve(parsed.dependencies.size());
   for (const auto &dependency : parsed.dependencies) {

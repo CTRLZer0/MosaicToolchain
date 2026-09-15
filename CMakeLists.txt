@@ -18,6 +18,7 @@ add_library(mosaic_dependency_engine
     src/dependency/src/android/ElfImage.cpp
     src/dependency/src/android/DexImage.cpp
     src/dependency/src/MachOBackend.cpp
+    src/dependency/src/macho/CallsiteAnalyzer.cpp
     src/dependency/src/macho/DyldBindDecoder.cpp
     src/dependency/src/macho/ExportTrie.cpp
     src/dependency/src/macho/MachOFile.cpp

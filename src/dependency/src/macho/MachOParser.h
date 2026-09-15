@@ -18,10 +18,30 @@ struct DataRange {
 };
 
 struct Segment {
+  std::string name;
   std::uint64_t virtualAddress = 0;
   std::uint64_t virtualSize = 0;
   std::uint64_t fileOffset = 0;
   std::uint64_t fileSize = 0;
+};
+
+struct Section {
+  std::string sectionName;
+  std::string segmentName;
+  std::uint64_t address = 0;
+  std::uint64_t size = 0;
+  std::uint64_t fileOffset = 0;
+  std::uint32_t flags = 0;
+  std::uint32_t reserved1 = 0;
+  std::uint32_t reserved2 = 0;
+};
+
+struct ParsedSymbol {
+  std::string name;
+  std::uint64_t value = 0;
+  std::uint8_t type = 0;
+  std::uint8_t section = 0;
+  std::uint16_t description = 0;
 };
 
 struct ParsedDependency {
@@ -34,6 +54,11 @@ struct SymbolTable {
   std::uint32_t symbolCount = 0;
   std::uint64_t stringOffset = 0;
   std::uint64_t stringSize = 0;
+};
+
+struct DynamicSymbolTable {
+  std::uint64_t indirectSymbolOffset = 0;
+  std::uint32_t indirectSymbolCount = 0;
 };
 
 struct DyldInfo {
@@ -52,14 +77,21 @@ struct ParsedImage {
   std::uint64_t sliceSize = 0;
   std::uint8_t pointerSize = 0;
   std::vector<Segment> segments;
+  std::vector<Section> sections;
   std::vector<ParsedDependency> dependencies;
   std::vector<std::string> runPaths;
   std::optional<DyldInfo> dyldInfo;
   std::optional<DataRange> exportsTrie;
   std::optional<DataRange> chainedFixups;
+  std::optional<DataRange> functionStartsRange;
   std::optional<SymbolTable> symbolTable;
+  std::optional<DynamicSymbolTable> dynamicSymbolTable;
+  std::vector<std::uint32_t> indirectSymbols;
+  std::vector<std::uint64_t> functionStarts;
+  std::vector<ParsedSymbol> symbols;
   std::vector<SymbolImport> imports;
   std::vector<SymbolExport> exports;
+  std::vector<ReferenceEdge> references;
   bool importsComplete = true;
   std::string importDiagnostic;
 };

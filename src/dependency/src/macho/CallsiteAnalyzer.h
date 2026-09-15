@@ -1,0 +1,18 @@
+#pragma once
+
+#include <cstddef>
+#include <span>
+#include <vector>
+
+#include <mosaic/core/Status.h>
+#include <mosaic/dependency/Model.h>
+
+#include "MachOParser.h"
+
+namespace mosaic::dependency::macho {
+
+core::Status analyzeCallsites(std::span<const std::byte> slice,
+                              const ParsedImage& image,
+                              std::vector<ReferenceEdge>& out);
+
+}  // namespace mosaic::dependency::macho

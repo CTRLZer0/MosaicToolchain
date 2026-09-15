@@ -16,6 +16,7 @@ set(_mosaic_dependency_sources
     src/android/ZipArchive.cpp
     src/android/ElfImage.cpp
     src/android/DexImage.cpp
+    src/macho/CallsiteAnalyzer.cpp
     src/macho/DyldBindDecoder.cpp
     src/macho/ExportTrie.cpp
     src/macho/MachOFile.cpp

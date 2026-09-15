@@ -143,8 +143,10 @@ core::Status parseSymbolTable(std::span<const std::byte> slice, Endian endian,
   // repeatedly scanning ever-growing vectors (quadratic on large toolchains).
   std::unordered_set<std::string> importNames;
   std::unordered_set<std::string> exportNames;
-  importNames.reserve(imports.size());
-  exportNames.reserve(exports.size());
+  const auto expectedNames = static_cast<std::size_t>(
+      std::min<std::uint32_t>(table.symbolCount, 64U * 1024U));
+  importNames.reserve(imports.size() + expectedNames);
+  exportNames.reserve(exports.size() + expectedNames);
   for (const auto& imported : imports) importNames.insert(imported.name);
   for (const auto& exported : exports) exportNames.insert(exported.name);
   for (std::uint32_t index = 0; index < table.symbolCount; ++index) {
@@ -167,12 +169,12 @@ core::Status parseSymbolTable(std::span<const std::byte> slice, Endian endian,
       return invalid("Mach-O symbol name exceeds string table bounds");
     const std::uint64_t nameStart = table.stringOffset + stringIndex;
     const std::uint64_t nameEnd = table.stringOffset + table.stringSize;
-    std::uint64_t cursor = nameStart;
-    while (cursor < nameEnd && u8(slice, cursor) != 0U) ++cursor;
-    if (cursor >= nameEnd)
+    const auto* begin = reinterpret_cast<const char *>(slice.data() + nameStart);
+    const auto available = static_cast<std::size_t>(nameEnd - nameStart);
+    const auto* terminator = static_cast<const char*>(std::memchr(begin, 0, available));
+    if (terminator == nullptr)
       return invalid("Mach-O symbol name is not terminated");
-    stored.name.assign(reinterpret_cast<const char *>(slice.data() + nameStart),
-                       static_cast<std::size_t>(cursor - nameStart));
+    stored.name.assign(begin, static_cast<std::size_t>(terminator - begin));
     if (stored.name.empty() || (type & kNStab) != 0U || (type & kNExt) == 0U)
       continue;
     if ((type & kNType) == kNUndef) {

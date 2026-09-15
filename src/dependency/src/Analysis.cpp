@@ -807,6 +807,48 @@ core::Status buildImpactPlan(const IncrementalDemandState& state,
     return core::Status::ok();
 }
 
+core::Status buildIncrementalDelta(const IncrementalDemandState& state,
+                                   std::span<const std::string> changedSymbols,
+                                   ImpactOptions options,
+                                   IncrementalDelta& out) {
+    out = {};
+    out.changedSymbols.assign(changedSymbols.begin(), changedSymbols.end());
+    out.changedSymbols.erase(
+        std::remove_if(out.changedSymbols.begin(), out.changedSymbols.end(),
+                       [](const auto& symbol) { return symbol.empty(); }),
+        out.changedSymbols.end());
+    std::sort(out.changedSymbols.begin(), out.changedSymbols.end());
+    out.changedSymbols.erase(std::unique(out.changedSymbols.begin(), out.changedSymbols.end()),
+                             out.changedSymbols.end());
+
+    std::unordered_set<std::string> families;
+    for (const auto& symbol : out.changedSymbols) {
+        const auto found = state.symbolIndex.find(symbol);
+        if (found != state.symbolIndex.end())
+            families.insert(state.index.demands[found->second].family);
+        else
+            families.insert(familyOf(symbol));
+    }
+    out.changedFamilies.assign(families.begin(), families.end());
+    std::sort(out.changedFamilies.begin(), out.changedFamilies.end());
+    if (out.changedSymbols.empty()) return core::Status::ok();
+    return buildImpactPlan(state, out.changedSymbols, options, out.impact);
+}
+
+core::Status applySupportedSymbolsDifferential(
+    IncrementalDemandState& state, std::span<const std::string> supportedSymbols,
+    ImpactOptions options, IncrementalDelta& out) {
+    const auto changed = applySupportedSymbolsDeferred(state, supportedSymbols);
+    return buildIncrementalDelta(state, changed, options, out);
+}
+
+core::Status applyRuntimeEvidenceDifferential(
+    IncrementalDemandState& state, std::span<const RuntimeEvidence> evidence,
+    ImpactOptions options, IncrementalDelta& out) {
+    const auto changed = applyRuntimeEvidenceDeferred(state, evidence);
+    return buildIncrementalDelta(state, changed, options, out);
+}
+
 core::Status buildRefinementPlan(const InspectionReport& report,
                                  const CombinedSummaryIndex& summary,
                                  std::span<const std::string> blockers,

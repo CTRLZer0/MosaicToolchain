@@ -363,6 +363,63 @@ void printImpactText(const md::ImpactPlan& plan) {
   }
 }
 
+void printDeltaJson(const md::IncrementalDelta& delta) {
+  std::cout << "{\"changedSymbols\":[";
+  for (std::size_t i = 0; i < delta.changedSymbols.size(); ++i) {
+    if (i) std::cout << ',';
+    std::cout << '"' << jsonEscape(delta.changedSymbols[i]) << '"';
+  }
+  std::cout << "],\"changedFamilies\":[";
+  for (std::size_t i = 0; i < delta.changedFamilies.size(); ++i) {
+    if (i) std::cout << ',';
+    std::cout << '"' << jsonEscape(delta.changedFamilies[i]) << '"';
+  }
+  const auto& impact = delta.impact;
+  std::cout << "],\"impact\":{\"traversedEdges\":" << impact.traversedEdges
+            << ",\"actionableSymbols\":" << impact.actionableSymbols
+            << ",\"truncated\":" << (impact.truncated ? "true" : "false")
+            << ",\"nodes\":[";
+  for (std::size_t i = 0; i < impact.nodes.size(); ++i) {
+    if (i) std::cout << ',';
+    const auto& node = impact.nodes[i];
+    std::cout << "{\"symbol\":\"" << jsonEscape(node.symbol)
+              << "\",\"distance\":" << node.distance
+              << ",\"staticReferences\":" << node.staticReferences
+              << ",\"actionable\":" << (node.actionable ? "true" : "false")
+              << ",\"priority\":" << node.priority << '}';
+  }
+  std::cout << "],\"consumers\":[";
+  for (std::size_t i = 0; i < impact.consumers.size(); ++i) {
+    if (i) std::cout << ',';
+    std::cout << '"' << jsonEscape(impact.consumers[i]) << '"';
+  }
+  std::cout << "]}}\n";
+}
+
+void printDeltaText(const md::IncrementalDelta& delta) {
+  std::cout << "changed=" << delta.changedSymbols.size()
+            << " families=" << delta.changedFamilies.size()
+            << " affected=" << delta.impact.nodes.size()
+            << " actionable=" << delta.impact.actionableSymbols
+            << " consumers=" << delta.impact.consumers.size()
+            << " edges=" << delta.impact.traversedEdges
+            << " truncated=" << (delta.impact.truncated ? "yes" : "no") << '\n';
+  if (!delta.changedSymbols.empty()) {
+    std::cout << "changed symbols:\n";
+    for (const auto& symbol : delta.changedSymbols) std::cout << "  " << symbol << '\n';
+  }
+  if (!delta.changedFamilies.empty()) {
+    std::cout << "changed families:\n";
+    for (const auto& family : delta.changedFamilies) std::cout << "  " << family << '\n';
+  }
+  for (const auto& node : delta.impact.nodes) {
+    std::cout << "d=" << node.distance
+              << (node.actionable ? " actionable" : "")
+              << " refs=" << node.staticReferences
+              << " p=" << node.priority << ' ' << node.symbol << '\n';
+  }
+}
+
 std::filesystem::path defaultCacheDirectory() {
     if (const char* value = std::getenv("MOSAIC_DEPS_CACHE"); value != nullptr && *value != '\0')
         return value;
@@ -600,6 +657,7 @@ void printUsage() {
                "       mosaic-deps plan [--json] [--trace FILE] [--entry SYMBOL] [--support FILE] [--rta] <artifact>\n"
                "       mosaic-deps refine [--json] --blocker SYMBOL [--blocker SYMBOL...] [--trace FILE] [--entry SYMBOL] [--support FILE] [--rta] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps impact [--json] --symbol SYMBOL [--symbol SYMBOL...] [--trace FILE] [--support FILE] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
+               "       mosaic-deps delta [--json] [--trace FILE] [--support FILE] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
                "       common options: --no-cache --cache-stats --jobs N\n"
                "       mosaic-deps backends\n";
@@ -615,7 +673,7 @@ int main(int argc, char **argv) {
   if (argc < 3) { printUsage(); return 2; }
   const std::string_view command = argv[1];
   if (command != "inspect" && command != "plan" && command != "refine" &&
-      command != "impact" && command != "corpus") {
+      command != "impact" && command != "delta" && command != "corpus") {
     printUsage(); return 2;
   }
 
@@ -646,8 +704,8 @@ int main(int argc, char **argv) {
     else if (arg == "--rta" && command != "inspect" && command != "corpus") rapidTypeAnalysis = true;
     else if (arg == "--blocker" && command == "refine" && index + 1 < argc) blockers.emplace_back(argv[++index]);
     else if (arg == "--symbol" && command == "impact" && index + 1 < argc) impactSymbols.emplace_back(argv[++index]);
-    else if (arg == "--depth" && (command == "refine" || command == "impact") && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
-    else if (arg == "--budget" && (command == "refine" || command == "impact") && index + 1 < argc) refinementBudget = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--depth" && (command == "refine" || command == "impact" || command == "delta") && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--budget" && (command == "refine" || command == "impact" || command == "delta") && index + 1 < argc) refinementBudget = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (!arg.empty() && arg.front() == '-') { printUsage(); return 2; }
     else artifacts.emplace_back(argv[index]);
   }
@@ -708,14 +766,33 @@ int main(int argc, char **argv) {
     }
   }
   PlanningBase base;
-  const auto detail = (command == "refine" || command == "impact") ? md::InspectionDetail::Full
+  const auto detail = (command == "refine" || command == "impact" || command == "delta")
+                          ? md::InspectionDetail::Full
                     : !entryPoints.empty() ? md::InspectionDetail::Reachability
                                            : md::InspectionDetail::Summary;
   auto status = loadOrBuildPlanningBase(engine, artifacts.front(), entryPoints, rapidTypeAnalysis,
                                         detail, useCache, cacheDirectory, maximumParallelism,
                                         cacheStats, base);
   if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
-  applyDynamicPlanningFacts(base.state, supportedSymbols, evidence);
+  if (command == "delta") {
+    if (supportFiles.empty() && tracePath.empty()) {
+      std::cerr << "mosaic-deps: delta requires --support and/or --trace\n";
+      return 2;
+    }
+    auto changed = md::applySupportedSymbolsDeferred(base.state, supportedSymbols);
+    auto runtimeChanged = md::applyRuntimeEvidenceDeferred(base.state, evidence);
+    changed.insert(changed.end(), runtimeChanged.begin(), runtimeChanged.end());
+    std::sort(changed.begin(), changed.end());
+    changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
+    md::ImpactOptions options;
+    options.maximumDepth = refinementDepth;
+    options.maximumSymbols = refinementBudget;
+    md::IncrementalDelta delta;
+    status = md::buildIncrementalDelta(base.state, changed, options, delta);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+    if (json) printDeltaJson(delta); else printDeltaText(delta);
+  } else {
+    applyDynamicPlanningFacts(base.state, supportedSymbols, evidence);
   if (command == "refine") {
     if (blockers.empty()) { std::cerr << "mosaic-deps: refine requires at least one --blocker\n"; return 2; }
     md::RefinementOptions options;
@@ -737,6 +814,7 @@ int main(int argc, char **argv) {
   } else {
     md::materializeIncrementalDemandOrder(base.state);
     if (json) printPlanJson(base.state.index); else printPlanText(base.state.index);
+  }
   }
   if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
   return 0;

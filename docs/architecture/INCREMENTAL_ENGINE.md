@@ -80,3 +80,10 @@ The compact reference index also supports reverse-impact traversal. `mosaic-deps
 starts from one or more symbols and follows callers transitively, reporting affected symbols,
 actionable demands, static-reference weight and consumer images. This is intended as the
 foundation for Studio workflows such as “what does this shim unlock?” without rebuilding the graph.
+
+### Differential fact propagation
+
+Support and runtime updates can be represented as an `IncrementalDelta`. Only symbols whose
+facts changed seed the propagation frontier; reverse dependencies are then visited from that delta
+until a fixed point, budget or depth boundary is reached. The full demand set is not rescanned.
+`mosaic-deps delta` exposes the same update model for tooling and Studio integrations.

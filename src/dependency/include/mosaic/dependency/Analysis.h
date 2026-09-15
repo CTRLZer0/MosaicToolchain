@@ -129,6 +129,15 @@ struct ImpactPlan {
     bool truncated = false;
 };
 
+// A differential update records only facts that changed in this iteration, then
+// propagates that delta through the reverse reference graph. Consumers can use
+// this to invalidate UI/query results without recomputing the full plan.
+struct IncrementalDelta {
+    std::vector<std::string> changedSymbols;
+    std::vector<std::string> changedFamilies;
+    ImpactPlan impact;
+};
+
 struct CorpusMember {
     std::string identity;
     CombinedSummaryIndex summary;
@@ -213,6 +222,18 @@ core::Status buildImpactPlan(const IncrementalDemandState& state,
                              std::span<const std::string> symbols,
                              ImpactOptions options,
                              ImpactPlan& out);
+core::Status buildIncrementalDelta(const IncrementalDemandState& state,
+                                  std::span<const std::string> changedSymbols,
+                                  ImpactOptions options,
+                                  IncrementalDelta& out);
+core::Status applySupportedSymbolsDifferential(IncrementalDemandState& state,
+                                               std::span<const std::string> supportedSymbols,
+                                               ImpactOptions options,
+                                               IncrementalDelta& out);
+core::Status applyRuntimeEvidenceDifferential(IncrementalDemandState& state,
+                                              std::span<const RuntimeEvidence> evidence,
+                                              ImpactOptions options,
+                                              IncrementalDelta& out);
 core::Status buildCorpusPlan(std::span<const CorpusMember> members, CorpusPlan& out);
 
 }  // namespace mosaic::dependency

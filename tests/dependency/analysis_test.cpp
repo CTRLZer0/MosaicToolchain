@@ -183,6 +183,29 @@ int main() {
             assert(lhs.downstream == rhs.downstream && lhs.contextPeer == rhs.contextPeer);
             assert(lhs.familyRelated == rhs.familyRelated && lhs.actionable == rhs.actionable);
         }
+
+        auto supportState = indexed;
+        md::IncrementalDelta supportDelta;
+        const std::vector<std::string> supportedC{"C"};
+        assert(md::applySupportedSymbolsDifferential(
+            supportState, supportedC, impactOptions, supportDelta));
+        assert(supportDelta.changedSymbols == supportedC);
+        assert(supportDelta.changedFamilies == supportedC);
+        assert(supportDelta.impact.nodes.size() == 4U);
+        assert(supportDelta.impact.actionableSymbols == 3U);
+        assert(supportDelta.impact.consumers == std::vector<std::string>{"root"});
+        assert(supportState.index.demands[supportState.symbolIndex.at("C")].runtimeSupported);
+        assert(!supportState.index.demands[supportState.symbolIndex.at("C")].actionable);
+
+        auto runtimeState = indexed;
+        md::IncrementalDelta runtimeDelta;
+        const std::vector<md::RuntimeEvidence> runtime{{"B", 7}};
+        assert(md::applyRuntimeEvidenceDifferential(
+            runtimeState, runtime, impactOptions, runtimeDelta));
+        assert(runtimeDelta.changedSymbols == std::vector<std::string>{"B"});
+        assert(runtimeDelta.changedFamilies == std::vector<std::string>{"B"});
+        assert(runtimeDelta.impact.nodes.size() == 3U);
+        assert(runtimeState.index.demands[runtimeState.symbolIndex.at("B")].runtimeHits == 7U);
     }
 
     return 0;

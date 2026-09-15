@@ -373,32 +373,64 @@ std::string analysisQueryKey(std::span<const std::string> entryPoints, bool rapi
     return key.str();
 }
 
-mosaic::core::Status loadOrBuildBaseSummary(const md::InspectionReport& report,
-                                            const std::filesystem::path& artifact,
-                                            std::span<const std::string> entryPoints,
-                                            bool rapidTypeAnalysis,
-                                            bool useCache,
-                                            const std::filesystem::path& cacheDirectory,
-                                            md::SummaryCacheStats& stats,
-                                            md::CombinedSummaryIndex& out) {
+struct PlanningBase {
+    md::CombinedSummaryIndex summary;
+    md::InspectionReport report;
+    bool hasReport = false;
+};
+
+mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
+                                             const std::filesystem::path& artifact,
+                                             std::span<const std::string> entryPoints,
+                                             bool rapidTypeAnalysis,
+                                             bool requireReport,
+                                             bool useCache,
+                                             const std::filesystem::path& cacheDirectory,
+                                             md::SummaryCacheStats& stats,
+                                             PlanningBase& out) {
+    out = {};
     const auto queryKey = analysisQueryKey(entryPoints, rapidTypeAnalysis);
+    std::string artifactKey;
+    md::SummaryCache cache(cacheDirectory);
+
+    bool analysisHit = false;
     if (useCache) {
-        md::SummaryCache cache(cacheDirectory);
-        bool hit = false;
-        const auto status = cache.loadAnalysis(artifact, queryKey, out, hit, &stats);
-        if (status && hit) return mosaic::core::Status::ok();
+        auto status = md::SummaryCache::contentKey(artifact, artifactKey);
+        if (!status) return status;
+        status = cache.loadAnalysisByKey(artifactKey, queryKey, out.summary, analysisHit, &stats);
+        if (!status) return status;
+        if (analysisHit && !requireReport) return mosaic::core::Status::ok();
     }
-    auto status = md::buildCombinedSummaryIndex(report, std::span<const md::RuntimeEvidence>{},
-                                                entryPoints, std::span<const std::string>{},
-                                                rapidTypeAnalysis, out);
-    if (!status) return status;
+
+    bool reportHit = false;
+    mosaic::core::Status status = mosaic::core::Status::ok();
     if (useCache) {
-        md::SummaryCache cache(cacheDirectory);
-        (void)cache.storeAnalysis(artifact, queryKey, out, &stats);
+        status = cache.loadByKey(artifactKey, out.report, reportHit, &stats);
+        if (!status) return status;
+    }
+    if (!reportHit) {
+        status = engine.inspect({artifact}, out.report);
+        if (!status) return status;
+        if (useCache) (void)cache.storeByKey(artifactKey, out.report, &stats);
+    }
+    out.hasReport = true;
+
+    if (!analysisHit && useCache) {
+        status = cache.loadAnalysisByKey(artifactKey, queryKey, out.summary, analysisHit, &stats);
+        if (!status) return status;
+    }
+    if (!analysisHit) {
+        status = md::buildCombinedSummaryIndex(out.report, std::span<const md::RuntimeEvidence>{},
+                                               entryPoints, std::span<const std::string>{},
+                                               rapidTypeAnalysis, out.summary);
+        if (!status) return status;
+        if (useCache) (void)cache.storeAnalysisByKey(artifactKey, queryKey, out.summary, &stats);
+    }
+    if (useCache) {
         md::SummaryCachePolicy policy;
         (void)cache.pruneIfNeeded(policy, 20U * 60U, &stats);
     }
-    return status;
+    return mosaic::core::Status::ok();
 }
 
 mosaic::core::Status applyDynamicPlanningFacts(const md::CombinedSummaryIndex& base,
@@ -539,16 +571,13 @@ int main(int argc, char **argv) {
     std::vector<md::CorpusMember> members;
     members.reserve(artifacts.size());
     for (const auto& artifact : artifacts) {
-      md::InspectionReport report;
-      auto status = inspectArtifact(engine, artifact, useCache, cacheDirectory, report, cacheStats);
+      PlanningBase base;
+      auto status = loadOrBuildPlanningBase(engine, artifact, std::span<const std::string>{}, false,
+                                            false, useCache, cacheDirectory, cacheStats, base);
       if (!status) { std::cerr << "mosaic-deps: " << artifact.string() << ": " << status.message << '\n'; return 1; }
       md::CorpusMember member;
       member.identity = artifact.lexically_normal().string();
-      md::CombinedSummaryIndex baseSummary;
-      status = loadOrBuildBaseSummary(report, artifact, std::span<const std::string>{}, false,
-                                      useCache, cacheDirectory, cacheStats, baseSummary);
-      if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
-      status = applyDynamicPlanningFacts(baseSummary, supportedSymbols,
+      status = applyDynamicPlanningFacts(base.summary, supportedSymbols,
                                          std::span<const md::RuntimeEvidence>{}, member.summary);
       if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
       members.push_back(std::move(member));
@@ -561,10 +590,10 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  md::InspectionReport report;
-  auto status = inspectArtifact(engine, artifacts.front(), useCache, cacheDirectory, report, cacheStats);
-  if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
   if (command == "inspect") {
+    md::InspectionReport report;
+    auto status = inspectArtifact(engine, artifacts.front(), useCache, cacheDirectory, report, cacheStats);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
     if (json) printReportJson(report); else printReportText(report);
     if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
     return 0;
@@ -578,12 +607,13 @@ int main(int argc, char **argv) {
       if (!probe) { std::cerr << "mosaic-deps: cannot read trace file\n"; return 1; }
     }
   }
-  md::CombinedSummaryIndex baseSummary;
-  status = loadOrBuildBaseSummary(report, artifacts.front(), entryPoints, rapidTypeAnalysis,
-                                  useCache, cacheDirectory, cacheStats, baseSummary);
+  PlanningBase base;
+  auto status = loadOrBuildPlanningBase(engine, artifacts.front(), entryPoints, rapidTypeAnalysis,
+                                        command == "refine", useCache, cacheDirectory,
+                                        cacheStats, base);
   if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
   md::CombinedSummaryIndex summary;
-  status = applyDynamicPlanningFacts(baseSummary, supportedSymbols, evidence, summary);
+  status = applyDynamicPlanningFacts(base.summary, supportedSymbols, evidence, summary);
   if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
   if (command == "refine") {
     if (blockers.empty()) { std::cerr << "mosaic-deps: refine requires at least one --blocker\n"; return 2; }
@@ -591,7 +621,7 @@ int main(int argc, char **argv) {
     options.maximumDepth = refinementDepth;
     options.maximumSymbols = refinementBudget;
     md::RefinementPlan refinement;
-    status = md::buildRefinementPlan(report, summary, blockers, options, refinement);
+    status = md::buildRefinementPlan(base.report, summary, blockers, options, refinement);
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
     if (json) printRefinementJson(refinement); else printRefinementText(refinement);
   } else {

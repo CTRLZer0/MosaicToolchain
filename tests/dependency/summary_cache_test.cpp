@@ -48,6 +48,15 @@ int main() {
     assert(restored.typeRelations.size() == 1 && restored.instantiatedTypes.size() == 1);
     assert(restored.build.minimumOS && restored.build.minimumOS->major == 14);
 
+    std::string artifactKey;
+    assert(md::SummaryCache::contentKey(artifact, artifactKey));
+    md::SummaryCacheStats keyStats;
+    md::InspectionReport keyedReport;
+    bool keyedHit = false;
+    assert(cache.loadByKey(artifactKey, keyedReport, keyedHit, &keyStats));
+    assert(keyedHit && keyStats.hits == 1);
+    assert(keyedReport.images.size() == 1 && keyedReport.images[0].references.size() == 1);
+
     md::CombinedSummaryIndex analysis;
     analysis.images.push_back({"fixture", 0, true});
     md::DemandSummary summary;
@@ -73,10 +82,21 @@ int main() {
     assert(restoredAnalysis.demands[0].directEntryDepth == 2);
     assert(restoredAnalysis.demands[0].entryDepth == 3);
 
+    md::CombinedSummaryIndex keyedAnalysis;
+    bool keyedAnalysisHit = false;
+    assert(cache.loadAnalysisByKey(artifactKey, "entry=main;rta=0", keyedAnalysis,
+                                   keyedAnalysisHit, &keyStats));
+    assert(keyedAnalysisHit && keyStats.analysisHits == 1);
+    assert(keyedAnalysis.demands.size() == 1 && keyedAnalysis.demands[0].symbol == summary.symbol);
+
     { std::ofstream out(artifact, std::ios::binary | std::ios::trunc); out << "changed"; }
     loaded = {}; hit = true;
     assert(cache.load(artifact, loaded, hit, &stats));
     assert(!hit && stats.misses == 1);
+
+    keyedReport = {}; keyedHit = false;
+    assert(cache.loadByKey(artifactKey, keyedReport, keyedHit, &keyStats));
+    assert(keyedHit);  // The caller already proved this exact artifact fingerprint.
 
     assert(cache.store(artifact, source, &stats));
     md::SummaryCachePolicy policy;

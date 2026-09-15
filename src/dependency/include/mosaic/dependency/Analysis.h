@@ -26,6 +26,12 @@ struct ImageReachability {
 struct DemandSummary {
     std::string symbol;
     std::vector<std::string> consumers;
+    // Provider names declared by the artifact (for example an LC_LOAD_DYLIB
+    // ordinal). These are resolution hints, not proof that the provider is
+    // present in the inspected closure.
+    std::vector<std::string> declaredProviders;
+    // Providers actually observed in the inspected closure exporting the
+    // demanded symbol. Only these make a demand statically resolved.
     std::vector<std::string> providers;
     std::uint64_t staticReferences = 0;
     std::uint64_t runtimeHits = 0;
@@ -65,6 +71,7 @@ struct RefinementOptions {
     std::size_t maximumSymbols = 4096;
     bool includeCallers = true;
     bool includeCallees = true;
+    bool includeContextPeers = true;
     bool includeFamily = true;
 };
 
@@ -74,6 +81,7 @@ struct RefinementNode {
     bool blocker = false;
     bool upstream = false;
     bool downstream = false;
+    bool contextPeer = false;
     bool familyRelated = false;
     bool actionable = false;
     double priority = 0.0;

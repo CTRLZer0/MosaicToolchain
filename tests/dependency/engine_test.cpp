@@ -59,10 +59,12 @@ int main() {
         report.backend = "analysis-test";
         md::Image root; root.identity = "root"; root.dependencies.push_back({"child", false});
         md::Image child; child.identity = "child";
-        child.imports.push_back({"Lapi/Foo;->missing()V", {}, false, 3, 0});
+        child.imports.push_back({"Lapi/Foo;->missing()V", "external-system", false, 3, 0});
         child.imports.push_back({"Lapi/Foo;->next()V", {}, false, 1, 0});
+        child.imports.push_back({"Lapi/Peer;->probe()V", {}, false, 1, 0});
         child.imports.push_back({"provided", {}, true, 1, 0});
         child.references.push_back({"Lapp/Main;->start()V", "Lapi/Foo;->missing()V", md::ReferenceKind::Call, 2});
+        child.references.push_back({"Lapp/Main;->start()V", "Lapi/Peer;->probe()V", md::ReferenceKind::Call, 1});
         child.references.push_back({"Lapi/Foo;->missing()V", "Lapi/Foo;->next()V", md::ReferenceKind::Call, 1});
         md::Image provider; provider.identity = "provider"; provider.exports.push_back({"provided"});
         root.dependencies.push_back({"provider", false});
@@ -79,6 +81,9 @@ int main() {
         const auto provided = std::find_if(index.demands.begin(), index.demands.end(),
             [](const auto& d) { return d.symbol == "provided"; });
         assert(missing != index.demands.end() && missing->unresolved);
+        assert(missing->declaredProviders.size() == 1 &&
+               missing->declaredProviders[0] == "external-system");
+        assert(missing->providers.empty());
         assert(missing->staticReferences == 3 && missing->runtimeHits == 0);
         assert(missing->directlyReachableFromEntry && missing->directEntryDepth == 1);
         assert(missing->reachableFromEntry && missing->entryDepth == 1);
@@ -112,8 +117,11 @@ int main() {
         assert(hasNode("Lapp/Main;->start()V", [](const auto& node) { return node.upstream; }));
         assert(hasNode("Lapi/Foo;->next()V", [](const auto& node) { return node.downstream; }));
         assert(hasNode("Lapi/Foo;->other()V", [](const auto& node) { return node.familyRelated; }));
+        assert(hasNode("Lapi/Peer;->probe()V", [](const auto& node) { return node.contextPeer; }));
         assert(std::find(refinement.frontier.begin(), refinement.frontier.end(),
                          "Lapi/Foo;->next()V") != refinement.frontier.end());
+        assert(std::find(refinement.frontier.begin(), refinement.frontier.end(),
+                         "Lapi/Peer;->probe()V") != refinement.frontier.end());
     }
     {
         const std::array<unsigned char, 8> dex{{'d','e','x','\n','0','3','5',0}};

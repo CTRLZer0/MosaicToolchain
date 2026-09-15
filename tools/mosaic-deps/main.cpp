@@ -1,6 +1,7 @@
 #include <mosaic/dependency/Analysis.h>
 #include <mosaic/dependency/Engine.h>
 #include <mosaic/dependency/SummaryCache.h>
+#include <mosaic/dependency/SupportCatalog.h>
 
 #include <cstdlib>
 #include <filesystem>
@@ -202,19 +203,6 @@ std::vector<md::RuntimeEvidence> loadRuntimeEvidence(const std::string& path) {
   return result;
 }
 
-std::vector<std::string> loadSymbols(const std::string& path) {
-  std::ifstream input(path);
-  if (!input) return {};
-  std::vector<std::string> result;
-  std::string line;
-  while (std::getline(input, line)) {
-    const auto first = line.find_first_not_of(" \t\r");
-    if (first == std::string::npos || line[first] == '#') continue;
-    const auto last = line.find_last_not_of(" \t\r");
-    result.push_back(line.substr(first, last - first + 1));
-  }
-  return result;
-}
 
 void printPlanJson(const md::CombinedSummaryIndex& index) {
   std::cout << "{\"images\":[";
@@ -252,6 +240,8 @@ void printPlanJson(const md::CombinedSummaryIndex& index) {
     if (demand.minimumDepth != static_cast<std::size_t>(-1)) std::cout << demand.minimumDepth; else std::cout << "null";
     std::cout << ",\"consumers\":[";
     for (std::size_t c = 0; c < demand.consumers.size(); ++c) { if (c) std::cout << ','; std::cout << '"' << jsonEscape(demand.consumers[c]) << '"'; }
+    std::cout << "],\"declaredProviders\":[";
+    for (std::size_t p = 0; p < demand.declaredProviders.size(); ++p) { if (p) std::cout << ','; std::cout << '"' << jsonEscape(demand.declaredProviders[p]) << '"'; }
     std::cout << "],\"providers\":[";
     for (std::size_t p = 0; p < demand.providers.size(); ++p) { if (p) std::cout << ','; std::cout << '"' << jsonEscape(demand.providers[p]) << '"'; }
     std::cout << "]}";
@@ -292,6 +282,7 @@ void printRefinementJson(const md::RefinementPlan& plan) {
               << ",\"blocker\":" << (node.blocker ? "true" : "false")
               << ",\"upstream\":" << (node.upstream ? "true" : "false")
               << ",\"downstream\":" << (node.downstream ? "true" : "false")
+              << ",\"contextPeer\":" << (node.contextPeer ? "true" : "false")
               << ",\"familyRelated\":" << (node.familyRelated ? "true" : "false")
               << ",\"actionable\":" << (node.actionable ? "true" : "false")
               << ",\"priority\":" << node.priority << '}';
@@ -311,6 +302,7 @@ void printRefinementText(const md::RefinementPlan& plan) {
   for (const auto& node : plan.nodes) {
     std::cout << (node.blocker ? "BLOCK " : "      ") << "d=" << node.distance
               << (node.upstream ? " up" : "") << (node.downstream ? " down" : "")
+              << (node.contextPeer ? " peer" : "")
               << (node.familyRelated ? " family" : "")
               << (node.actionable ? " actionable" : "")
               << " p=" << node.priority << ' ' << node.symbol << '\n';
@@ -558,10 +550,11 @@ int main(int argc, char **argv) {
 
   std::vector<std::string> supportedSymbols;
   for (const auto& supportPath : supportFiles) {
-    auto symbols = loadSymbols(supportPath);
-    if (symbols.empty()) {
-      std::ifstream probe(supportPath);
-      if (!probe) { std::cerr << "mosaic-deps: cannot read support file\n"; return 1; }
+    std::vector<std::string> symbols;
+    auto supportStatus = md::loadSupportedSymbols(supportPath, symbols);
+    if (!supportStatus) {
+      std::cerr << "mosaic-deps: " << supportStatus.message << '\n';
+      return 1;
     }
     supportedSymbols.insert(supportedSymbols.end(), symbols.begin(), symbols.end());
   }

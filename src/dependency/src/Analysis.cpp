@@ -202,8 +202,9 @@ core::Status buildCombinedSummaryIndex(const InspectionReport& report,
             if (std::find(demand.consumers.begin(), demand.consumers.end(), image.identity) == demand.consumers.end())
                 demand.consumers.push_back(image.identity);
             if (!imported.provider.empty() &&
-                std::find(demand.providers.begin(), demand.providers.end(), imported.provider) == demand.providers.end())
-                demand.providers.push_back(imported.provider);
+                std::find(demand.declaredProviders.begin(), demand.declaredProviders.end(), imported.provider) ==
+                    demand.declaredProviders.end())
+                demand.declaredProviders.push_back(imported.provider);
         }
     }
 
@@ -215,13 +216,29 @@ core::Status buildCombinedSummaryIndex(const InspectionReport& report,
     }
 
     for (auto& [symbol, demand] : demandBySymbol) {
-        if (demand.providers.empty()) {
-            auto found = exactProviders.find(symbol);
-            if (found == exactProviders.end()) found = exactProviders.find(std::string(ownerOf(symbol)));
-            if (found != exactProviders.end())
+        auto found = exactProviders.find(symbol);
+        if (found == exactProviders.end()) found = exactProviders.find(std::string(ownerOf(symbol)));
+        if (found != exactProviders.end()) {
+            // A two-level namespace hint narrows candidates when it names a
+            // provider that is actually present. If the declared provider is
+            // absent from the closure, do not treat the declaration itself as
+            // successful resolution. Flat/weak lookup intentionally keeps all
+            // concrete exporters as candidates.
+            const bool flatLookup = std::find(demand.declaredProviders.begin(), demand.declaredProviders.end(),
+                                              "<flat-namespace>") != demand.declaredProviders.end() ||
+                                    std::find(demand.declaredProviders.begin(), demand.declaredProviders.end(),
+                                              "<weak-lookup>") != demand.declaredProviders.end();
+            if (!demand.declaredProviders.empty() && !flatLookup) {
+                for (const auto& provider : found->second)
+                    if (std::find(demand.declaredProviders.begin(), demand.declaredProviders.end(), provider) !=
+                        demand.declaredProviders.end())
+                        demand.providers.push_back(provider);
+            } else {
                 demand.providers.assign(found->second.begin(), found->second.end());
+            }
         }
         std::sort(demand.consumers.begin(), demand.consumers.end());
+        std::sort(demand.declaredProviders.begin(), demand.declaredProviders.end());
         std::sort(demand.providers.begin(), demand.providers.end());
         demand.unresolved = demand.providers.empty();
         demand.ambiguousProvider = demand.providers.size() > 1;
@@ -401,7 +418,8 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
 
     std::unordered_map<std::string, std::size_t> nodeIndex;
     auto addNode = [&](std::string_view symbol, std::size_t distance, bool blocker,
-                       bool upstream, bool downstream, bool familyRelated) -> bool {
+                       bool upstream, bool downstream, bool contextPeer,
+                       bool familyRelated) -> bool {
         if (symbol.empty()) return false;
         const std::string key(symbol);
         if (const auto found = nodeIndex.find(key); found != nodeIndex.end()) {
@@ -410,6 +428,7 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
             node.blocker = node.blocker || blocker;
             node.upstream = node.upstream || upstream;
             node.downstream = node.downstream || downstream;
+            node.contextPeer = node.contextPeer || contextPeer;
             node.familyRelated = node.familyRelated || familyRelated;
             return true;
         }
@@ -423,6 +442,7 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
         node.blocker = blocker;
         node.upstream = upstream;
         node.downstream = downstream;
+        node.contextPeer = contextPeer;
         node.familyRelated = familyRelated;
         if (const auto demand = demandBySymbol.find(key); demand != demandBySymbol.end()) {
             node.actionable = demand->second->actionable;
@@ -436,7 +456,7 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
     std::vector<std::string> roots;
     for (const auto& blocker : blockers) {
         if (blocker.empty()) continue;
-        if (addNode(blocker, 0U, true, false, false, false)) roots.push_back(blocker);
+        if (addNode(blocker, 0U, true, false, false, false, false)) roots.push_back(blocker);
     }
 
     auto traverse = [&](const auto& graph, bool upstream) {
@@ -454,13 +474,30 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
                 const auto previous = best.find(target);
                 if (previous != best.end() && previous->second <= nextDepth) continue;
                 best[target] = nextDepth;
-                if (!addNode(target, nextDepth, false, upstream, !upstream, false)) continue;
+                if (!addNode(target, nextDepth, false, upstream, !upstream, false, false)) continue;
                 pending.emplace(target, nextDepth);
             }
         }
     };
     if (options.includeCallers) traverse(state.reverseReferences, true);
     if (options.includeCallees) traverse(state.forwardReferences, false);
+
+    if (options.includeContextPeers && options.includeCallers) {
+        std::vector<std::pair<std::string, std::size_t>> pivots;
+        pivots.reserve(out.nodes.size());
+        for (const auto& node : out.nodes)
+            if (node.upstream && node.distance < options.maximumDepth)
+                pivots.emplace_back(node.symbol, node.distance);
+        for (const auto& [pivot, distance] : pivots) {
+            const auto edges = state.forwardReferences.find(pivot);
+            if (edges == state.forwardReferences.end()) continue;
+            for (const auto& target : edges->second) {
+                ++out.traversedEdges;
+                if (std::find(roots.begin(), roots.end(), target) != roots.end()) continue;
+                addNode(target, distance + 1U, false, false, true, true, false);
+            }
+        }
+    }
 
     if (options.includeFamily) {
         std::unordered_set<std::string> blockerFamilies;
@@ -472,22 +509,27 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
         }
         for (const auto& demand : state.index.demands) {
             if (!blockerFamilies.contains(demand.family)) continue;
-            addNode(demand.symbol, 1U, false, false, false, true);
+            addNode(demand.symbol, 1U, false, false, false, false, true);
         }
     }
 
     std::sort(out.nodes.begin(), out.nodes.end(), [](const auto& lhs, const auto& rhs) {
         if (lhs.blocker != rhs.blocker) return lhs.blocker > rhs.blocker;
         if (lhs.distance != rhs.distance) return lhs.distance < rhs.distance;
+        if (lhs.contextPeer != rhs.contextPeer) return lhs.contextPeer > rhs.contextPeer;
         if (lhs.priority != rhs.priority) return lhs.priority > rhs.priority;
         return lhs.symbol < rhs.symbol;
     });
     for (const auto& node : out.nodes)
         if (!node.blocker && node.actionable) out.frontier.push_back(node.symbol);
+    std::unordered_set<std::string> contextPeers;
+    for (const auto& node : out.nodes) if (node.contextPeer) contextPeers.insert(node.symbol);
     std::stable_sort(out.frontier.begin(), out.frontier.end(), [&](const auto& lhs, const auto& rhs) {
         const auto left = demandBySymbol.find(lhs), right = demandBySymbol.find(rhs);
-        const double lp = left == demandBySymbol.end() ? 0.0 : left->second->priority;
-        const double rp = right == demandBySymbol.end() ? 0.0 : right->second->priority;
+        const double lp = (left == demandBySymbol.end() ? 0.0 : left->second->priority) +
+                          (contextPeers.contains(lhs) ? 5000.0 : 0.0);
+        const double rp = (right == demandBySymbol.end() ? 0.0 : right->second->priority) +
+                          (contextPeers.contains(rhs) ? 5000.0 : 0.0);
         return lp == rp ? lhs < rhs : lp > rp;
     });
     return core::Status::ok();

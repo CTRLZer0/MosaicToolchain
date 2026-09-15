@@ -15,7 +15,7 @@
 namespace mosaic::dependency {
 namespace {
 constexpr std::array<char, 8> kMagic{{'M','D','S','U','M','0','0','5'}};
-constexpr std::array<char, 8> kAnalysisMagic{{'M','D','P','L','A','N','0','2'}};
+constexpr std::array<char, 8> kAnalysisMagic{{'M','D','P','L','A','N','0','3'}};
 constexpr std::string_view kSalt = "mosaic-dependency-summary-v5-callsite-index-v1";
 constexpr std::uint32_t kMaximumCollection = 16U * 1024U * 1024U;
 constexpr std::uint32_t kMaximumString = 64U * 1024U * 1024U;
@@ -170,7 +170,7 @@ core::Status serializeAnalysis(const std::filesystem::path& path, const Combined
     for(const auto& image:index.images){w.string(image.identity);w.u64(static_cast<std::uint64_t>(image.depth));w.boolean(image.reachable);}
     w.count(index.demands);
     for(const auto& d:index.demands){
-        w.string(d.symbol);writeStrings(w,d.consumers);writeStrings(w,d.providers);w.u64(d.staticReferences);w.u64(d.runtimeHits);
+        w.string(d.symbol);writeStrings(w,d.consumers);writeStrings(w,d.declaredProviders);writeStrings(w,d.providers);w.u64(d.staticReferences);w.u64(d.runtimeHits);
         w.u64(static_cast<std::uint64_t>(d.minimumDepth));w.boolean(d.weakOnly);w.boolean(d.unresolved);w.boolean(d.ambiguousProvider);
         w.boolean(d.runtimeSupported);w.boolean(d.actionable);w.boolean(d.directlyReachableFromEntry);w.u64(static_cast<std::uint64_t>(d.directEntryDepth));
         w.boolean(d.reachableFromEntry);w.u64(static_cast<std::uint64_t>(d.entryDepth));w.string(d.family);w.u64(d.familyRuntimeHits);
@@ -186,7 +186,7 @@ core::Status deserializeAnalysis(const std::filesystem::path& path, CombinedSumm
     for(auto& image:index.images){std::uint64_t depth=0;if(!r.string(image.identity)||!r.u64(depth)||!r.boolean(image.reachable))return invalid("dependency analysis cache image is malformed");image.depth=static_cast<std::size_t>(depth);}
     if(!r.count(n))return invalid("dependency analysis cache demand count is invalid");index.demands.resize(n);
     for(auto& d:index.demands){std::uint64_t minimumDepth=0,directDepth=0,entryDepth=0,priority=0;
-        if(!r.string(d.symbol)||!readStrings(r,d.consumers)||!readStrings(r,d.providers)||!r.u64(d.staticReferences)||!r.u64(d.runtimeHits)||
+        if(!r.string(d.symbol)||!readStrings(r,d.consumers)||!readStrings(r,d.declaredProviders)||!readStrings(r,d.providers)||!r.u64(d.staticReferences)||!r.u64(d.runtimeHits)||
            !r.u64(minimumDepth)||!r.boolean(d.weakOnly)||!r.boolean(d.unresolved)||!r.boolean(d.ambiguousProvider)||!r.boolean(d.runtimeSupported)||
            !r.boolean(d.actionable)||!r.boolean(d.directlyReachableFromEntry)||!r.u64(directDepth)||!r.boolean(d.reachableFromEntry)||!r.u64(entryDepth)||
            !r.string(d.family)||!r.u64(d.familyRuntimeHits)||!r.u64(priority))return invalid("dependency analysis cache demand is malformed");

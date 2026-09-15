@@ -10,6 +10,7 @@ add_library(mosaic_dependency_engine
     src/dependency/src/Model.cpp
     src/dependency/src/Analysis.cpp
     src/dependency/src/SummaryCache.cpp
+    src/dependency/src/SupportCatalog.cpp
     src/dependency/src/Engine.cpp
     src/dependency/src/ObjCABICatalog.cpp
     src/dependency/src/HeaderProbeBackend.cpp
@@ -66,4 +67,8 @@ if(MOSAIC_TOOLCHAIN_BUILD_TESTS)
     add_executable(mosaic_dependency_objc_abi_test tests/dependency/objc_abi_catalog_test.cpp)
     target_link_libraries(mosaic_dependency_objc_abi_test PRIVATE Mosaic::DependencyEngine)
     add_test(NAME dependency.objc-abi COMMAND mosaic_dependency_objc_abi_test)
+
+    add_executable(mosaic_dependency_support_catalog_test tests/dependency/support_catalog_test.cpp)
+    target_link_libraries(mosaic_dependency_support_catalog_test PRIVATE Mosaic::DependencyEngine)
+    add_test(NAME dependency.support-catalog COMMAND mosaic_dependency_support_catalog_test)
 endif()

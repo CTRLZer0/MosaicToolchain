@@ -55,11 +55,45 @@ std::vector<std::uint8_t> arm64Elf() {
     put64(out, dynamicOff, 1); put64(out, dynamicOff + 8, 1);
     return out;
 }
+std::vector<std::uint8_t> memberDex() {
+    constexpr std::uint32_t stringOff = 0x70, stringCount = 6;
+    constexpr std::uint32_t typeOff = stringOff + stringCount * 4, typeCount = 4;
+    constexpr std::uint32_t protoOff = typeOff + typeCount * 4;
+    constexpr std::uint32_t fieldOff = protoOff + 12;
+    constexpr std::uint32_t methodOff = fieldOff + 8;
+    constexpr std::uint32_t classOff = methodOff + 8;
+    constexpr std::uint32_t typeListOff = classOff + 32;
+    std::vector<std::uint8_t> out(typeListOff + 8, 0);
+    out[0]='d'; out[1]='e'; out[2]='x'; out[3]='\n'; out[4]='0'; out[5]='3'; out[6]='5';
+    put32(out, 36, 0x70); put32(out, 40, 0x12345678U);
+    put32(out, 56, stringCount); put32(out, 60, stringOff);
+    put32(out, 64, typeCount); put32(out, 68, typeOff);
+    for (std::uint32_t i = 0; i < typeCount; ++i) put32(out, typeOff + i * 4, i);
+    put32(out, 72, 1); put32(out, 76, protoOff);
+    put32(out, 80, 1); put32(out, 84, fieldOff);
+    put32(out, 88, 1); put32(out, 92, methodOff);
+    put32(out, 96, 1); put32(out, 100, classOff);
+    put32(out, protoOff + 4, 2); put32(out, protoOff + 8, typeListOff);
+    put16(out, fieldOff, 1); put16(out, fieldOff + 2, 3); put32(out, fieldOff + 4, 5);
+    put16(out, methodOff, 1); put16(out, methodOff + 2, 0); put32(out, methodOff + 4, 4);
+    put32(out, classOff, 0);
+    put32(out, typeListOff, 1); put16(out, typeListOff + 4, 3);
+    const std::array<std::string,6> strings{
+        "Lapp/Main;", "Landroid/view/View;", "V", "I", "setFoo", "ALPHA"};
+    for (std::uint32_t i = 0; i < strings.size(); ++i) {
+        const auto offset = static_cast<std::uint32_t>(out.size());
+        put32(out, stringOff + i * 4, offset);
+        out.push_back(static_cast<std::uint8_t>(strings[i].size()));
+        out.insert(out.end(), strings[i].begin(), strings[i].end()); out.push_back(0);
+    }
+    put32(out, 32, static_cast<std::uint32_t>(out.size()));
+    return out;
+}
 struct Member { std::string name; std::vector<std::uint8_t> bytes; std::uint32_t crc = 0, offset = 0; };
 std::filesystem::path writeApk(const std::filesystem::path& path) {
     std::vector<Member> members{
         {"AndroidManifest.xml", {1,2,3,4}},
-        {"classes.dex", {'d','e','x','\n','0','3','5',0}},
+        {"classes.dex", memberDex()},
         {"lib/arm64-v8a/libfoo.so", arm64Elf()},
     };
     std::vector<std::uint8_t> zip;
@@ -102,6 +136,13 @@ int main() {
     assert(status); assert(report.backend == "android-apk"); assert(report.failures.empty()); assert(report.images.size() == 3);
     assert(report.images[0].target.format == md::BinaryFormat::Archive && report.images[0].target.platform == md::Platform::Android);
     const auto* dex = image(report, "classes.dex"); assert(dex && dex->target.format == md::BinaryFormat::DEX);
+    const auto hasImport = [&](std::string_view name) {
+        return std::any_of(dex->imports.begin(), dex->imports.end(),
+                           [name](const auto& symbol) { return symbol.name == name; });
+    };
+    assert(hasImport("Landroid/view/View;"));
+    assert(hasImport("Landroid/view/View;->setFoo(I)V"));
+    assert(hasImport("Landroid/view/View;->ALPHA:I"));
     const auto* elf = image(report, "lib/arm64-v8a/libfoo.so"); assert(elf && elf->target.architecture == md::Architecture::Arm64);
     assert(elf->dependencies.size() == 1 && elf->dependencies[0].name == "libc.so");
     md::InspectionReport rootOnly; status = engine.inspect({path, false}, rootOnly);

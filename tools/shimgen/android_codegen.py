@@ -116,6 +116,20 @@ def emit_method(m: dict) -> list[str]:
                       '        if (objectState == nullptr) return invalid("generated property setter receiver is invalid");']
             value='request.argumentWords[1] ? 1u : 0u' if kind == 'bool' else 'request.argumentWords[1]'
             result_kind='DexValueKind::ObjectReference' if kind == 'object' else 'DexValueKind::Int32'
+            if kind == 'object' and m.get('objectType'):
+                object_type=str(m['objectType'])
+                if not VALID_DESCRIPTOR.fullmatch(object_type):
+                    raise ValueError(f"invalid objectType {object_type!r}")
+                lines += [
+                    '        if (request.argumentWords[1] != 0) {',
+                    '            const auto* propertyValue = object(request.argumentWords[1]);',
+                    '            if (propertyValue == nullptr) return invalid("generated object property received invalid handle");',
+                    '            bool assignable = false;',
+                    f'            auto status = isDescriptorAssignableFrom({q(object_type)}, propertyValue->classDescriptor, assignable);',
+                    '            if (!status) return status;',
+                    '            if (!assignable) return invalid("generated object property received incompatible value");',
+                    '        }',
+                ]
             lines += [f'        objectState->instanceFields[{q(storage_key)}] = {{{result_kind}, {value}}};',
                       '        result.kind = DexValueKind::Void; handled = true; return core::Status::ok();']
     elif recipe == "static-math":

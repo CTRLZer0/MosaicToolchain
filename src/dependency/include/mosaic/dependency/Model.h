@@ -60,10 +60,40 @@ struct SymbolImport {
     std::string name;
     std::string provider;
     bool weak = false;
+    std::uint32_t referenceCount = 1;
+    std::uint64_t runtimeHits = 0;
 };
 
 struct SymbolExport {
     std::string name;
+};
+
+enum class ReferenceKind { Unknown, Call, Field, Type, Data, Resource };
+
+inline const char* referenceKindName(ReferenceKind value) noexcept {
+    switch (value) {
+    case ReferenceKind::Call: return "call";
+    case ReferenceKind::Field: return "field";
+    case ReferenceKind::Type: return "type";
+    case ReferenceKind::Data: return "data";
+    case ReferenceKind::Resource: return "resource";
+    case ReferenceKind::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
+struct ReferenceEdge {
+    std::string from;
+    std::string to;
+    ReferenceKind kind = ReferenceKind::Unknown;
+    std::uint32_t count = 1;
+    bool dynamicDispatch = false;
+};
+
+struct TypeRelation {
+    std::string type;
+    std::string supertype;
+    bool interfaceRelation = false;
 };
 
 struct Image {
@@ -73,6 +103,9 @@ struct Image {
     std::vector<Dependency> dependencies;
     std::vector<SymbolImport> imports;
     std::vector<SymbolExport> exports;
+    std::vector<ReferenceEdge> references;
+    std::vector<TypeRelation> typeRelations;
+    std::vector<std::string> instantiatedTypes;
     BuildMetadata build;
 };
 

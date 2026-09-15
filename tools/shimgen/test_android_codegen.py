@@ -63,6 +63,33 @@ class AndroidCodegenTests(unittest.TestCase):
         self.assertIn("DexValueKind::Wide64", source)
         self.assertIn("numeric_limits<int64_t>", source)
 
+    def test_generates_typed_object_property_validation(self) -> None:
+        source = android_codegen.generate({
+            "schemaVersion": 1,
+            "methods": [{
+                "class": "Landroid/graphics/drawable/Drawable;",
+                "name": "setColorFilter",
+                "prototype": "(Landroid/graphics/ColorFilter;)V",
+                "recipe": "property-set",
+                "kind": "object",
+                "field": "colorFilter",
+                "objectType": "Landroid/graphics/ColorFilter;",
+            }],
+        })
+        self.assertIn('isDescriptorAssignableFrom("Landroid/graphics/ColorFilter;"', source)
+        self.assertIn("generated object property received incompatible value", source)
+
+    def test_rejects_invalid_object_property_type(self) -> None:
+        with self.assertRaisesRegex(ValueError, "invalid objectType"):
+            android_codegen.generate({
+                "schemaVersion": 1,
+                "methods": [{
+                    "class": "Landroid/view/View;", "name": "setTag",
+                    "prototype": "(Ljava/lang/Object;)V", "recipe": "property-set",
+                    "kind": "object", "field": "tag", "objectType": "bad",
+                }],
+            })
+
     def test_generates_static_enum_fields(self) -> None:
         source = android_codegen.generate({
             "schemaVersion": 1,

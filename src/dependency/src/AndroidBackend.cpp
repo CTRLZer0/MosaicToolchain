@@ -41,6 +41,10 @@ std::optional<Architecture> abiFromEntry(std::string_view name) {
 std::filesystem::path memberPath(const std::filesystem::path& apk, std::string_view entry) {
     return std::filesystem::path(apk.string() + "!/" + std::string(entry));
 }
+std::string_view importOwner(std::string_view symbol) {
+    const auto arrow = symbol.find("->");
+    return arrow == std::string_view::npos ? symbol : symbol.substr(0, arrow);
+}
 
 class AndroidBackend final : public Backend {
 public:
@@ -116,12 +120,31 @@ public:
                     report.failures.push_back({image.path, status.message});
                     continue;
                 }
-                image.exports.reserve(dex.definedClasses.size());
+                image.exports.reserve(dex.definedClasses.size() + dex.definedMethods.size());
                 for (auto& klass : dex.definedClasses)
                     image.exports.push_back({std::move(klass)});
-                image.imports.reserve(dex.referencedClasses.size());
+                for (auto& method : dex.definedMethods)
+                    image.exports.push_back({std::move(method)});
+                image.imports.reserve(dex.referencedClasses.size() + dex.referencedMethods.size() +
+                                      dex.referencedFields.size());
                 for (auto& klass : dex.referencedClasses)
-                    image.imports.push_back({std::move(klass), {}, false});
+                    image.imports.push_back({std::move(klass.name), {}, false, klass.count, 0});
+                for (auto& method : dex.referencedMethods)
+                    image.imports.push_back({std::move(method.name), {}, false, method.count, 0});
+                for (auto& field : dex.referencedFields)
+                    image.imports.push_back({std::move(field.name), {}, false, field.count, 0});
+                image.references.reserve(dex.referenceEdges.size());
+                for (auto& edge : dex.referenceEdges)
+                    image.references.push_back({std::move(edge.from), std::move(edge.to),
+                        edge.call ? ReferenceKind::Call : ReferenceKind::Field, edge.count,
+                        edge.dynamicDispatch});
+                image.typeRelations.reserve(dex.typeRelations.size());
+                for (auto& relation : dex.typeRelations)
+                    image.typeRelations.push_back({std::move(relation.type),
+                        std::move(relation.supertype), relation.interfaceRelation});
+                image.instantiatedTypes = std::move(dex.instantiatedTypes);
+                std::sort(image.imports.begin(), image.imports.end(),
+                          [](const auto& lhs, const auto& rhs) { return lhs.name < rhs.name; });
             } else {
                 ElfInspection elf;
                 status = inspectElf(bytes, elf);
@@ -150,13 +173,13 @@ public:
         for (const auto& image : report.images) {
             if (image.target.format != BinaryFormat::DEX) continue;
             for (const auto& symbol : image.exports)
-                classProvider.try_emplace(symbol.name, image.identity);
+                classProvider.try_emplace(std::string(importOwner(symbol.name)), image.identity);
         }
         for (auto& image : report.images) {
             if (image.target.format != BinaryFormat::DEX) continue;
             std::unordered_set<std::string> dependencies;
             for (auto& imported : image.imports) {
-                const auto found = classProvider.find(imported.name);
+                const auto found = classProvider.find(std::string(importOwner(imported.name)));
                 if (found == classProvider.end() || found->second == image.identity) continue;
                 imported.provider = found->second;
                 dependencies.insert(found->second);

@@ -8,6 +8,7 @@ find_package(ZLIB REQUIRED)
 add_library(mosaic_dependency_engine
     src/core/src/Status.cpp
     src/dependency/src/Model.cpp
+    src/dependency/src/Analysis.cpp
     src/dependency/src/Engine.cpp
     src/dependency/src/ObjCABICatalog.cpp
     src/dependency/src/HeaderProbeBackend.cpp

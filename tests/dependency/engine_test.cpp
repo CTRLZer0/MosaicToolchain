@@ -1,3 +1,4 @@
+#include <mosaic/dependency/Analysis.h>
 #include <mosaic/dependency/Engine.h>
 
 #include <array>
@@ -33,6 +34,67 @@ std::filesystem::path writeFixture(std::string_view name, std::span<const unsign
 }
 
 int main() {
+    {
+        md::InspectionReport report;
+        report.backend = "analysis-test";
+        md::Image root; root.identity = "root"; root.dependencies.push_back({"child", false});
+        md::Image child; child.identity = "child";
+        child.imports.push_back({"Lapi/Foo;->missing()V", {}, false, 3, 0});
+        child.imports.push_back({"Lapi/Foo;->next()V", {}, false, 1, 0});
+        child.imports.push_back({"provided", {}, true, 1, 0});
+        child.references.push_back({"Lapp/Main;->start()V", "Lapi/Foo;->missing()V", md::ReferenceKind::Call, 2});
+        child.references.push_back({"Lapi/Foo;->missing()V", "Lapi/Foo;->next()V", md::ReferenceKind::Call, 1});
+        md::Image provider; provider.identity = "provider"; provider.exports.push_back({"provided"});
+        root.dependencies.push_back({"provider", false});
+        report.images = {root, child, provider};
+        const std::array<md::RuntimeEvidence, 1> evidence{{{"Lapi/Foo;->other()V", 4}}};
+        const std::array<std::string, 1> entries{{"Lapp/Main;->start()V"}};
+        const std::array<std::string, 1> supported{{"provided"}};
+        md::CombinedSummaryIndex index;
+        assert(md::buildCombinedSummaryIndex(report, evidence, entries, supported, index));
+        assert(index.images.size() == 3);
+        assert(index.images[1].reachable && index.images[1].depth == 1);
+        const auto missing = std::find_if(index.demands.begin(), index.demands.end(),
+            [](const auto& d) { return d.symbol == "Lapi/Foo;->missing()V"; });
+        const auto provided = std::find_if(index.demands.begin(), index.demands.end(),
+            [](const auto& d) { return d.symbol == "provided"; });
+        assert(missing != index.demands.end() && missing->unresolved);
+        assert(missing->staticReferences == 3 && missing->runtimeHits == 0);
+        assert(missing->directlyReachableFromEntry && missing->directEntryDepth == 1);
+        assert(missing->reachableFromEntry && missing->entryDepth == 1);
+        assert(missing->familyRuntimeHits == 4);
+        assert(provided != index.demands.end() && !provided->unresolved);
+        assert(provided->runtimeSupported && !provided->actionable);
+        assert(provided->providers.size() == 1 && provided->providers[0] == "provider");
+        assert(missing->priority > provided->priority);
+
+        md::IncrementalDemandState incremental;
+        assert(md::initializeIncrementalDemandState(report, entries, supported, false, incremental));
+        const std::array<md::RuntimeEvidence, 2> delta{{
+            {"Lapi/Foo;->missing()V", 7}, {"Lapi/Foo;->other()V", 2}}};
+        const auto changed = md::applyRuntimeEvidence(incremental, delta);
+        assert(std::find(changed.begin(), changed.end(), "Lapi/Foo;->next()V") != changed.end());
+        const auto liveMissing = incremental.symbolIndex.find("Lapi/Foo;->missing()V");
+        assert(liveMissing != incremental.symbolIndex.end());
+        assert(incremental.index.demands[liveMissing->second].runtimeHits == 7);
+        assert(incremental.index.demands[liveMissing->second].familyRuntimeHits == 9);
+
+        const std::array<std::string, 1> blockers{{"Lapi/Foo;->missing()V"}};
+        md::RefinementPlan refinement;
+        md::RefinementOptions refinementOptions;
+        refinementOptions.maximumDepth = 2;
+        assert(md::buildRefinementPlan(report, index, blockers, refinementOptions, refinement));
+        const auto hasNode = [&](std::string_view symbol, auto predicate) {
+            const auto found = std::find_if(refinement.nodes.begin(), refinement.nodes.end(),
+                [&](const auto& node) { return node.symbol == symbol; });
+            return found != refinement.nodes.end() && predicate(*found);
+        };
+        assert(hasNode("Lapp/Main;->start()V", [](const auto& node) { return node.upstream; }));
+        assert(hasNode("Lapi/Foo;->next()V", [](const auto& node) { return node.downstream; }));
+        assert(hasNode("Lapi/Foo;->other()V", [](const auto& node) { return node.familyRelated; }));
+        assert(std::find(refinement.frontier.begin(), refinement.frontier.end(),
+                         "Lapi/Foo;->next()V") != refinement.frontier.end());
+    }
     {
         const std::array<unsigned char, 8> dex{{'d','e','x','\n','0','3','5',0}};
         const auto path = writeFixture("mde-test.dex", dex);

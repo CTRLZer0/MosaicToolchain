@@ -162,6 +162,37 @@ struct PrewarmPlan {
     std::uint64_t selectedRuntimeHits = 0;
 };
 
+struct LeverageOptions {
+    std::size_t maximumCandidates = 20;
+    std::size_t rerankCandidates = 128;
+    std::size_t maximumDepth = 6;
+    std::size_t impactBudget = 16384;
+};
+
+struct LeverageCandidate {
+    std::string symbol;
+    std::string family;
+    std::size_t componentSize = 1;
+    std::size_t directCallers = 0;
+    std::size_t affectedSymbols = 0;
+    std::size_t actionableAffected = 0;
+    std::size_t consumerImages = 0;
+    std::size_t traversedEdges = 0;
+    std::uint64_t staticReferences = 0;
+    std::uint64_t runtimeHits = 0;
+    double priority = 0.0;
+    double score = 0.0;
+    bool truncated = false;
+};
+
+struct LeveragePlan {
+    std::vector<LeverageCandidate> candidates;
+    std::size_t graphSymbols = 0;
+    std::size_t graphEdges = 0;
+    std::size_t components = 0;
+    std::size_t rerankedCandidates = 0;
+};
+
 struct CorpusMember {
     std::string identity;
     CombinedSummaryIndex summary;
@@ -262,6 +293,9 @@ core::Status buildPrewarmPlan(const InspectionReport& report,
                               std::span<const RuntimeEvidence> evidence,
                               PrewarmOptions options,
                               PrewarmPlan& out);
+core::Status buildLeveragePlan(const IncrementalDemandState& state,
+                               LeverageOptions options,
+                               LeveragePlan& out);
 core::Status buildCorpusPlan(std::span<const CorpusMember> members, CorpusPlan& out);
 
 }  // namespace mosaic::dependency

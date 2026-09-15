@@ -95,3 +95,11 @@ coverage, then candidate images are ranked by hotness, static reference density 
 cost. `mosaic-deps prewarm` materializes only the selected images with closure expansion disabled,
 using the target architecture as a cache key hint for fat binaries. Operational size hints never enter
 semantic projection fingerprints.
+
+### SCC leverage analysis
+
+The compact reference index can be condensed into strongly connected components before ranking work. `mosaic-deps leverage` uses an iterative SCC walk, a cheap coarse ranking over every actionable demand, and exact reverse-impact traversal only for the top rerank budget.
+
+This avoids recursive graph walks, prevents recursive cycles from inflating unlock estimates, and makes the output directly useful for prioritizing shims or compatibility work. The query reports affected/actionable symbols, consumer images, SCC size, static/runtime evidence, and truncation.
+
+On the Xcode `swift-frontend` corpus used during development, a 145k-symbol / 746k-edge warm state can rank 128 exact candidates in roughly 0.3 seconds on the development machine.

@@ -949,6 +949,240 @@ core::Status buildPrewarmPlan(const InspectionReport& report,
     return core::Status::ok();
 }
 
+core::Status buildLeveragePlan(const IncrementalDemandState& state,
+                               LeverageOptions options,
+                               LeveragePlan& out) {
+    out = {};
+    if (options.maximumCandidates == 0U || options.rerankCandidates == 0U ||
+        options.impactBudget == 0U) {
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency leverage budgets must be non-zero");
+    }
+    options.rerankCandidates = std::max(options.rerankCandidates, options.maximumCandidates);
+
+    IncrementalDemandState rebuilt;
+    const CompactReferenceIndex* graph = &state.referenceIndex;
+    const auto graphReady = [](const CompactReferenceIndex& index) {
+        return index.forwardOffsets.size() == index.symbols.size() + 1U &&
+               index.reverseOffsets.size() == index.symbols.size() + 1U;
+    };
+    if (!graphReady(*graph) && !state.forwardReferences.empty()) {
+        rebuilt = state;
+        rebuildIncrementalIndexes(rebuilt, true);
+        graph = &rebuilt.referenceIndex;
+    }
+    const bool hasGraph = graphReady(*graph);
+    out.graphSymbols = hasGraph ? graph->symbols.size() : 0U;
+    out.graphEdges = hasGraph ? graph->forwardTargets.size() : 0U;
+
+    using SymbolID = CompactReferenceIndex::SymbolID;
+    const auto symbolID = [&](std::string_view symbol) -> std::optional<SymbolID> {
+        if (!hasGraph) return std::nullopt;
+        if (!graph->symbolToID.empty()) {
+            const auto found = graph->symbolToID.find(std::string(symbol));
+            if (found != graph->symbolToID.end()) return found->second;
+            return std::nullopt;
+        }
+        const auto found = std::lower_bound(
+            graph->symbols.begin(), graph->symbols.end(), symbol,
+            [](const std::string& lhs, std::string_view rhs) { return lhs < rhs; });
+        if (found == graph->symbols.end() || *found != symbol) return std::nullopt;
+        return static_cast<SymbolID>(found - graph->symbols.begin());
+    };
+
+    std::vector<std::uint32_t> componentOf;
+    std::vector<std::uint32_t> componentSizes;
+    if (hasGraph && !graph->symbols.empty()) {
+        const auto count = graph->symbols.size();
+        std::vector<std::uint8_t> visited(count, 0U);
+        std::vector<SymbolID> finish;
+        finish.reserve(count);
+        struct Frame { SymbolID node; std::uint32_t edge; };
+        std::vector<Frame> stack;
+        for (std::size_t rawStart = 0; rawStart < count; ++rawStart) {
+            const auto startID = static_cast<SymbolID>(rawStart);
+            if (visited[startID]) continue;
+            visited[startID] = 1U;
+            stack.push_back({startID, graph->forwardOffsets[startID]});
+            while (!stack.empty()) {
+                auto& frame = stack.back();
+                const auto edgeEnd = graph->forwardOffsets[frame.node + 1U];
+                if (frame.edge < edgeEnd) {
+                    const auto target = graph->forwardTargets[frame.edge++];
+                    if (!visited[target]) {
+                        visited[target] = 1U;
+                        stack.push_back({target, graph->forwardOffsets[target]});
+                    }
+                    continue;
+                }
+                finish.push_back(frame.node);
+                stack.pop_back();
+            }
+        }
+
+        constexpr std::uint32_t noComponent = std::numeric_limits<std::uint32_t>::max();
+        componentOf.assign(count, noComponent);
+        std::vector<SymbolID> pending;
+        for (auto it = finish.rbegin(); it != finish.rend(); ++it) {
+            if (componentOf[*it] != noComponent) continue;
+            const auto component = static_cast<std::uint32_t>(componentSizes.size());
+            std::uint32_t componentSize = 0U;
+            pending.push_back(*it);
+            componentOf[*it] = component;
+            while (!pending.empty()) {
+                const auto current = pending.back(); pending.pop_back();
+                ++componentSize;
+                for (std::uint32_t edge = graph->reverseOffsets[current];
+                     edge < graph->reverseOffsets[current + 1U]; ++edge) {
+                    const auto caller = graph->reverseTargets[edge];
+                    if (componentOf[caller] != noComponent) continue;
+                    componentOf[caller] = component;
+                    pending.push_back(caller);
+                }
+            }
+            componentSizes.push_back(componentSize);
+        }
+    }
+    out.components = componentSizes.size();
+
+    struct WorkCandidate {
+        LeverageCandidate candidate;
+        std::optional<SymbolID> graphID;
+        std::size_t demandIndex = 0U;
+        double coarseScore = 0.0;
+    };
+    std::vector<WorkCandidate> work;
+    work.reserve(state.index.demands.size());
+    for (std::size_t demandIndex = 0; demandIndex < state.index.demands.size(); ++demandIndex) {
+        const auto& demand = state.index.demands[demandIndex];
+        if (!demand.actionable || demand.symbol.empty()) continue;
+        WorkCandidate item;
+        item.demandIndex = demandIndex;
+        item.graphID = symbolID(demand.symbol);
+        auto& candidate = item.candidate;
+        candidate.symbol = demand.symbol;
+        candidate.family = demand.family;
+        candidate.staticReferences = demand.staticReferences;
+        candidate.runtimeHits = demand.runtimeHits;
+        candidate.priority = demand.priority;
+        candidate.consumerImages = demand.consumers.size();
+        if (item.graphID.has_value()) {
+            const auto id = *item.graphID;
+            candidate.directCallers = graph->reverseOffsets[id + 1U] - graph->reverseOffsets[id];
+            if (!componentOf.empty()) candidate.componentSize = componentSizes[componentOf[id]];
+        }
+        item.coarseScore = demand.priority +
+            900.0 * std::log2(static_cast<double>(candidate.directCallers) + 1.0) +
+            350.0 * std::log2(static_cast<double>(candidate.componentSize) + 1.0) +
+            250.0 * std::log2(static_cast<double>(candidate.consumerImages) + 1.0) +
+            100.0 * std::log2(static_cast<double>(candidate.staticReferences) + 1.0);
+        work.push_back(std::move(item));
+    }
+    std::sort(work.begin(), work.end(), [](const auto& lhs, const auto& rhs) {
+        if (lhs.coarseScore != rhs.coarseScore) return lhs.coarseScore > rhs.coarseScore;
+        return lhs.candidate.symbol < rhs.candidate.symbol;
+    });
+    if (work.size() > options.rerankCandidates) work.resize(options.rerankCandidates);
+    out.rerankedCandidates = work.size();
+
+    if (hasGraph && !work.empty()) {
+        const auto graphCount = graph->symbols.size();
+        constexpr std::size_t noDemand = std::numeric_limits<std::size_t>::max();
+        std::vector<std::size_t> demandByID(graphCount, noDemand);
+        for (std::size_t i = 0; i < state.index.demands.size(); ++i) {
+            const auto id = symbolID(state.index.demands[i].symbol);
+            if (id.has_value()) demandByID[*id] = i;
+        }
+        std::unordered_map<std::string, std::uint32_t> consumerIDs;
+        for (const auto& demand : state.index.demands) {
+            for (const auto& consumer : demand.consumers) {
+                if (!consumerIDs.contains(consumer))
+                    consumerIDs.emplace(consumer, static_cast<std::uint32_t>(consumerIDs.size()));
+            }
+        }
+        std::vector<std::uint32_t> seen(graphCount, 0U);
+        std::vector<std::uint32_t> consumerSeen(consumerIDs.size(), 0U);
+        std::vector<std::size_t> depths(graphCount, 0U);
+        std::vector<SymbolID> queue;
+        queue.reserve(std::min<std::size_t>(options.impactBudget, graphCount));
+        std::uint32_t epoch = 0U;
+        for (auto& item : work) {
+            auto& candidate = item.candidate;
+            if (!item.graphID.has_value()) {
+                candidate.affectedSymbols = 1U;
+                candidate.actionableAffected = 1U;
+                continue;
+            }
+            if (++epoch == 0U) {
+                std::fill(seen.begin(), seen.end(), 0U);
+                std::fill(consumerSeen.begin(), consumerSeen.end(), 0U);
+                epoch = 1U;
+            }
+            queue.clear();
+            const auto root = *item.graphID;
+            seen[root] = epoch;
+            depths[root] = 0U;
+            queue.push_back(root);
+            std::size_t head = 0U;
+            candidate.affectedSymbols = 0U;
+            candidate.actionableAffected = 0U;
+            candidate.consumerImages = 0U;
+            while (head < queue.size()) {
+                const auto current = queue[head++];
+                ++candidate.affectedSymbols;
+                const auto demandIndex = demandByID[current];
+                if (demandIndex != noDemand) {
+                    const auto& demand = state.index.demands[demandIndex];
+                    if (demand.actionable) ++candidate.actionableAffected;
+                    for (const auto& consumer : demand.consumers) {
+                        const auto id = consumerIDs.find(consumer);
+                        if (id == consumerIDs.end() || consumerSeen[id->second] == epoch) continue;
+                        consumerSeen[id->second] = epoch;
+                        ++candidate.consumerImages;
+                    }
+                }
+                if (depths[current] >= options.maximumDepth) continue;
+                for (std::uint32_t edge = graph->reverseOffsets[current];
+                     edge < graph->reverseOffsets[current + 1U]; ++edge) {
+                    ++candidate.traversedEdges;
+                    const auto caller = graph->reverseTargets[edge];
+                    if (seen[caller] == epoch) continue;
+                    if (queue.size() >= options.impactBudget) {
+                        candidate.truncated = true;
+                        continue;
+                    }
+                    seen[caller] = epoch;
+                    depths[caller] = depths[current] + 1U;
+                    queue.push_back(caller);
+                }
+            }
+        }
+    } else {
+        for (auto& item : work) {
+            item.candidate.affectedSymbols = 1U;
+            item.candidate.actionableAffected = 1U;
+        }
+    }
+
+    for (auto& item : work) {
+        auto& candidate = item.candidate;
+        candidate.score = candidate.priority +
+            4000.0 * std::log2(static_cast<double>(candidate.affectedSymbols) + 1.0) +
+            6000.0 * std::log2(static_cast<double>(candidate.actionableAffected) + 1.0) +
+            2500.0 * std::log2(static_cast<double>(candidate.consumerImages) + 1.0) +
+            500.0 * std::log2(static_cast<double>(candidate.componentSize) + 1.0);
+    }
+    std::sort(work.begin(), work.end(), [](const auto& lhs, const auto& rhs) {
+        if (lhs.candidate.score != rhs.candidate.score)
+            return lhs.candidate.score > rhs.candidate.score;
+        return lhs.candidate.symbol < rhs.candidate.symbol;
+    });
+    if (work.size() > options.maximumCandidates) work.resize(options.maximumCandidates);
+    out.candidates.reserve(work.size());
+    for (auto& item : work) out.candidates.push_back(std::move(item.candidate));
+    return core::Status::ok();
+}
+
 core::Status buildRefinementPlan(const InspectionReport& report,
                                  const CombinedSummaryIndex& summary,
                                  std::span<const std::string> blockers,

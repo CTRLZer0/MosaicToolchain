@@ -363,6 +363,52 @@ void printImpactText(const md::ImpactPlan& plan) {
   }
 }
 
+void printLeverageJson(const md::LeveragePlan& plan) {
+  std::cout << "{\"graphSymbols\":" << plan.graphSymbols
+            << ",\"graphEdges\":" << plan.graphEdges
+            << ",\"components\":" << plan.components
+            << ",\"rerankedCandidates\":" << plan.rerankedCandidates
+            << ",\"candidates\":[";
+  for (std::size_t i = 0; i < plan.candidates.size(); ++i) {
+    if (i) std::cout << ',';
+    const auto& c = plan.candidates[i];
+    std::cout << "{\"symbol\":\"" << jsonEscape(c.symbol)
+              << "\",\"family\":\"" << jsonEscape(c.family)
+              << "\",\"componentSize\":" << c.componentSize
+              << ",\"directCallers\":" << c.directCallers
+              << ",\"affectedSymbols\":" << c.affectedSymbols
+              << ",\"actionableAffected\":" << c.actionableAffected
+              << ",\"consumerImages\":" << c.consumerImages
+              << ",\"traversedEdges\":" << c.traversedEdges
+              << ",\"staticReferences\":" << c.staticReferences
+              << ",\"runtimeHits\":" << c.runtimeHits
+              << ",\"priority\":" << c.priority
+              << ",\"score\":" << c.score
+              << ",\"truncated\":" << (c.truncated ? "true" : "false") << '}';
+  }
+  std::cout << "]}\n";
+}
+
+void printLeverageText(const md::LeveragePlan& plan) {
+  std::cout << "graph-symbols=" << plan.graphSymbols
+            << " graph-edges=" << plan.graphEdges
+            << " scc=" << plan.components
+            << " reranked=" << plan.rerankedCandidates
+            << " candidates=" << plan.candidates.size() << '\n';
+  for (const auto& c : plan.candidates) {
+    std::cout << c.score << " affected=" << c.affectedSymbols
+              << " actionable=" << c.actionableAffected
+              << " consumers=" << c.consumerImages
+              << " callers=" << c.directCallers
+              << " scc-size=" << c.componentSize
+              << " refs=" << c.staticReferences
+              << " hits=" << c.runtimeHits
+              << " edges=" << c.traversedEdges
+              << (c.truncated ? " truncated" : "")
+              << ' ' << c.symbol << '\n';
+  }
+}
+
 void printDeltaJson(const md::IncrementalDelta& delta) {
   std::cout << "{\"changedSymbols\":[";
   for (std::size_t i = 0; i < delta.changedSymbols.size(); ++i) {
@@ -707,6 +753,7 @@ void printUsage() {
                "       mosaic-deps refine [--json] --blocker SYMBOL [--blocker SYMBOL...] [--trace FILE] [--entry SYMBOL] [--support FILE] [--rta] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps impact [--json] --symbol SYMBOL [--symbol SYMBOL...] [--trace FILE] [--support FILE] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps delta [--json] [--trace FILE] [--support FILE] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
+               "       mosaic-deps leverage [--json] [--trace FILE] [--support FILE] [--candidates N] [--rerank N] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps prewarm [--json] --trace FILE [--images N] [--budget N] [--coverage FRACTION] [--cache DIR] <artifact>\n"
                "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
                "       common options: --no-cache --cache-stats --jobs N\n"
@@ -723,7 +770,7 @@ int main(int argc, char **argv) {
   if (argc < 3) { printUsage(); return 2; }
   const std::string_view command = argv[1];
   if (command != "inspect" && command != "plan" && command != "refine" &&
-      command != "impact" && command != "delta" && command != "prewarm" &&
+      command != "impact" && command != "delta" && command != "leverage" && command != "prewarm" &&
       command != "corpus") {
     printUsage(); return 2;
   }
@@ -743,6 +790,8 @@ int main(int argc, char **argv) {
   std::size_t refinementBudget = 4096;
   std::size_t prewarmImages = 8;
   double prewarmCoverage = 0.95;
+  std::size_t leverageCandidates = 20;
+  std::size_t leverageRerank = 128;
   std::size_t maximumParallelism = 0;
   for (int index = 2; index < argc; ++index) {
     const std::string_view arg = argv[index];
@@ -757,10 +806,12 @@ int main(int argc, char **argv) {
     else if (arg == "--rta" && command != "inspect" && command != "corpus") rapidTypeAnalysis = true;
     else if (arg == "--blocker" && command == "refine" && index + 1 < argc) blockers.emplace_back(argv[++index]);
     else if (arg == "--symbol" && command == "impact" && index + 1 < argc) impactSymbols.emplace_back(argv[++index]);
-    else if (arg == "--depth" && (command == "refine" || command == "impact" || command == "delta") && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
-    else if (arg == "--budget" && (command == "refine" || command == "impact" || command == "delta" || command == "prewarm") && index + 1 < argc) refinementBudget = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--depth" && (command == "refine" || command == "impact" || command == "delta" || command == "leverage") && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--budget" && (command == "refine" || command == "impact" || command == "delta" || command == "leverage" || command == "prewarm") && index + 1 < argc) refinementBudget = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--images" && command == "prewarm" && index + 1 < argc) prewarmImages = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--coverage" && command == "prewarm" && index + 1 < argc) prewarmCoverage = std::stod(argv[++index]);
+    else if (arg == "--candidates" && command == "leverage" && index + 1 < argc) leverageCandidates = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--rerank" && command == "leverage" && index + 1 < argc) leverageRerank = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (!arg.empty() && arg.front() == '-') { printUsage(); return 2; }
     else artifacts.emplace_back(argv[index]);
   }
@@ -864,7 +915,7 @@ int main(int argc, char **argv) {
   }
 
   PlanningBase base;
-  const auto detail = (command == "refine" || command == "impact" || command == "delta")
+  const auto detail = (command == "refine" || command == "impact" || command == "delta" || command == "leverage")
                           ? md::InspectionDetail::Full
                     : !entryPoints.empty() ? md::InspectionDetail::Reachability
                                            : md::InspectionDetail::Summary;
@@ -900,6 +951,16 @@ int main(int argc, char **argv) {
     status = md::buildRefinementPlan(base.state, blockers, options, refinement);
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
     if (json) printRefinementJson(refinement); else printRefinementText(refinement);
+  } else if (command == "leverage") {
+    md::LeverageOptions options;
+    options.maximumCandidates = leverageCandidates;
+    options.rerankCandidates = leverageRerank;
+    options.maximumDepth = refinementDepth;
+    options.impactBudget = refinementBudget;
+    md::LeveragePlan leverage;
+    status = md::buildLeveragePlan(base.state, options, leverage);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+    if (json) printLeverageJson(leverage); else printLeverageText(leverage);
   } else if (command == "impact") {
     if (impactSymbols.empty()) { std::cerr << "mosaic-deps: impact requires at least one --symbol\n"; return 2; }
     md::ImpactOptions options;

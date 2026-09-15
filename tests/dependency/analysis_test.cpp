@@ -237,6 +237,47 @@ int main() {
         assert(runtimeDelta.changedFamilies == std::vector<std::string>{"B"});
         assert(runtimeDelta.impact.nodes.size() == 3U);
         assert(runtimeState.index.demands[runtimeState.symbolIndex.at("B")].runtimeHits == 7U);
+
+        md::LeverageOptions leverageOptions;
+        leverageOptions.maximumCandidates = 2;
+        leverageOptions.rerankCandidates = 4;
+        leverageOptions.maximumDepth = 3;
+        leverageOptions.impactBudget = 32;
+        md::LeveragePlan leverage;
+        assert(md::buildLeveragePlan(indexed, leverageOptions, leverage));
+        assert(leverage.graphSymbols == 4U && leverage.graphEdges == 4U);
+        assert(leverage.components == 4U);
+        assert(leverage.rerankedCandidates == 4U);
+        assert(leverage.candidates.size() == 2U);
+        assert(leverage.candidates[0].symbol == "C");
+        assert(leverage.candidates[0].affectedSymbols == 4U);
+        assert(leverage.candidates[0].actionableAffected == 4U);
+        assert(leverage.candidates[0].consumerImages == 1U);
+
+        md::InspectionReport cyclicReport;
+        cyclicReport.backend = "leverage-scc-test";
+        md::Image cyclicImage;
+        cyclicImage.identity = "cycle-root";
+        cyclicImage.references = {
+            {"X", "Y", md::ReferenceKind::Call, 1, false},
+            {"Y", "X", md::ReferenceKind::Call, 1, false},
+            {"Z", "X", md::ReferenceKind::Call, 1, false},
+        };
+        for (const auto* symbol : {"X", "Y", "Z"})
+            cyclicImage.imports.push_back({symbol, {}, false, 1, 0});
+        cyclicReport.images.push_back(std::move(cyclicImage));
+        md::IncrementalDemandState cyclicState;
+        assert(md::initializeIncrementalDemandState(cyclicReport, {}, {}, false, cyclicState));
+        md::LeverageOptions cyclicOptions;
+        cyclicOptions.maximumCandidates = 3;
+        cyclicOptions.rerankCandidates = 3;
+        cyclicOptions.maximumDepth = 3;
+        cyclicOptions.impactBudget = 16;
+        md::LeveragePlan cyclicLeverage;
+        assert(md::buildLeveragePlan(cyclicState, cyclicOptions, cyclicLeverage));
+        assert(cyclicLeverage.components == 2U);
+        assert(std::any_of(cyclicLeverage.candidates.begin(), cyclicLeverage.candidates.end(),
+                           [](const auto& candidate) { return candidate.componentSize == 2U; }));
     }
 
     return 0;

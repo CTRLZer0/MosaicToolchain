@@ -1,5 +1,17 @@
 {
   "contracts": {
+    "__cxa_atexit": {
+      "parameterABI": [
+        "pointer",
+        "pointer",
+        "pointer"
+      ],
+      "provenance": "itanium-cxx-abi-armv7",
+      "recipe": "cxx-atexit-register",
+      "returnABI": "integer",
+      "type": "int (void (*)(void *), void *, void *)",
+      "variadic": false
+    },
     "__divdi3": {
       "parameterABI": [
         "integer",
@@ -20,6 +32,14 @@
       "recipe": "compiler-div-i32",
       "returnABI": "integer",
       "type": "int (int, int)",
+      "variadic": false
+    },
+    "__error": {
+      "parameterABI": [],
+      "provenance": "darwin-libsystem-armv7",
+      "recipe": "errno-location",
+      "returnABI": "pointer",
+      "type": "int *(void)",
       "variadic": false
     },
     "__memcpy_chk": {

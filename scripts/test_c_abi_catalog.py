@@ -6,8 +6,8 @@ from unittest import mock
 
 from c_abi_catalog import CABIRecord, decode, encode
 from generate_c_abi_catalog import (SYSTEM_PROVIDER_HEADERS, _scan_component, compiler_prefix,
-                                    load_builtin_contracts, load_recipes, provider_component,
-                                    target_family)
+                                    imported_symbols, load_builtin_contracts, load_recipes,
+                                    provider_component, target_family)
 
 
 class CAbiCatalogTests(unittest.TestCase):
@@ -50,8 +50,27 @@ class CAbiCatalogTests(unittest.TestCase):
         self.assertEqual(compiler_prefix("arm64-apple-ios17.0"), ["xcrun", "clang"])
         self.assertEqual(compiler_prefix("aarch64-linux-gnu"), ["clang"])
         self.assertEqual(provider_component("/usr/lib/libc.so.6", {}), "libc")
+        self.assertEqual(provider_component("/usr/lib/libSystem.B.dylib", {}), "libSystem")
+        self.assertEqual(provider_component("/usr/lib/libobjc.A.dylib", {}), "libobjc")
+        self.assertEqual(provider_component("/usr/lib/libsqlite3.dylib", {}), "libsqlite3")
         self.assertEqual(provider_component("KERNEL32.dll", {}), "kernel32")
         self.assertEqual(load_builtin_contracts(expected_target_family="linux", allow_mismatch=True), {})
+
+    def test_dependency_engine_inspection_report_is_accepted(self) -> None:
+        report = {
+            "images": [{
+                "imports": [
+                    {"name": "___modsi3", "provider": "/usr/lib/libSystem.B.dylib"},
+                    {"name": "_memchr", "provider": "/usr/lib/libSystem.B.dylib"},
+                ]
+            }]
+        }
+        registry = {
+            "/usr/lib/libSystem.B.dylib": {"component": "libSystem"}
+        }
+        grouped = imported_symbols(report, registry)
+        self.assertEqual(grouped["libSystem"]["__modsi3"], "___modsi3")
+        self.assertEqual(grouped["libSystem"]["memchr"], "_memchr")
 
     def test_header_probe_degrades_to_individual_headers(self) -> None:
         wanted = {"strlen": "_strlen"}

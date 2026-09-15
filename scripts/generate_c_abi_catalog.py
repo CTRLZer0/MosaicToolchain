@@ -52,6 +52,10 @@ def _portable_provider_name(provider: str) -> str | None:
     lower = base.lower()
     if lower.startswith("libstdc++"): return "libstdc++"
     if lower.startswith("libc++"): return "libc++"
+    if lower.startswith("libsystem"): return "libSystem"
+    if lower.startswith("libobjc"): return "libobjc"
+    if lower.startswith("libsqlite3"): return "libsqlite3"
+    if lower.startswith("libz.") or lower == "libz.dylib": return "libz"
     for prefix, component in (("libc.so", "libc"), ("libm.so", "libm"),
                               ("libpthread.so", "libpthread"), ("libdl.so", "libdl")):
         if lower.startswith(prefix): return component
@@ -80,14 +84,25 @@ def provider_component(provider: str,
 def imported_symbols(report: dict[str, object],
                      registry: dict[str, dict[str, object]]) -> dict[str, dict[str, str]]:
     grouped: dict[str, dict[str, str]] = collections.defaultdict(dict)
-    imports = report.get("imports", [])
+    imports = report.get("imports")
     if not isinstance(imports, list):
-        return {}
+        imports = []
+        images = report.get("images", [])
+        if isinstance(images, list):
+            for image in images:
+                if not isinstance(image, dict):
+                    continue
+                image_imports = image.get("imports", [])
+                if isinstance(image_imports, list):
+                    imports.extend(record for record in image_imports if isinstance(record, dict))
     count = 0
     for record in imports:
         if not isinstance(record, dict):
             continue
-        symbol = str(record.get("symbol", ""))
+        # Auditor reports use `symbol`; Dependency Engine inspection reports use
+        # `name`. Accept both so contract authoring and planning share one source
+        # of truth instead of maintaining parallel import inventories.
+        symbol = str(record.get("symbol", record.get("name", "")))
         if symbol.startswith(("_OBJC_", "_$s", "_$S")):
             continue
         identifier = symbol[1:] if symbol.startswith("_") else symbol

@@ -19,6 +19,7 @@
     "scanf-": {"domain":"formatting","portability":"posix","state":"guest-memory","abiSensitivity":"varargs","deterministic":true},
     "stdio-": {"domain":"stdio","portability":"posix","state":"resource","abiSensitivity":"opaque","deterministic":false},
     "fd-": {"domain":"filesystem","portability":"posix","state":"resource","abiSensitivity":"opaque","deterministic":false},
+    "dir-": {"domain":"filesystem","portability":"posix","state":"resource","abiSensitivity":"opaque","deterministic":false},
     "vfs-": {"domain":"filesystem","portability":"global","state":"process","abiSensitivity":"opaque","deterministic":false},
     "pthread-": {"domain":"threading","portability":"posix","state":"process","abiSensitivity":"opaque","deterministic":false},
     "socket-": {"domain":"network","portability":"posix","state":"resource","abiSensitivity":"opaque","deterministic":false},
@@ -51,6 +52,8 @@
     "time-calendar-local": {"domain":"time","portability":"global","state":"guest-memory","abiSensitivity":"aggregate","deterministic":false},
     "time-calendar-utc": {"domain":"time","portability":"global","state":"guest-memory","abiSensitivity":"aggregate","deterministic":true},
     "time-calendar-compose": {"domain":"time","portability":"global","state":"external","abiSensitivity":"aggregate","deterministic":false},
-    "time-wall-clock": {"domain":"time","portability":"global","state":"external","abiSensitivity":"aggregate","deterministic":false}
+    "time-wall-clock": {"domain":"time","portability":"global","state":"external","abiSensitivity":"aggregate","deterministic":false},
+    "fs-stat-path": {"domain":"filesystem","portability":"posix","state":"guest-memory","abiSensitivity":"aggregate","deterministic":false},
+    "fs-stat-fd": {"domain":"filesystem","portability":"posix","state":"resource","abiSensitivity":"aggregate","deterministic":false}
   }
 }

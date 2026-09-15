@@ -10,6 +10,7 @@
 #include <span>
 #include <string_view>
 #include <utility>
+#include <unordered_set>
 
 #include "DyldBindDecoder.h"
 #include "ExportTrie.h"
@@ -117,18 +118,6 @@ bool isDependencyCommand(std::uint32_t command) {
          command == kLazyLoadDylib;
 }
 
-bool containsImportName(const std::vector<SymbolImport> &imports,
-                        std::string_view name) {
-  return std::any_of(imports.begin(), imports.end(),
-                     [name](const auto &value) { return value.name == name; });
-}
-
-bool containsExportName(const std::vector<SymbolExport> &exports,
-                        std::string_view name) {
-  return std::any_of(exports.begin(), exports.end(),
-                     [name](const auto &value) { return value.name == name; });
-}
-
 core::Status parseSymbolTable(std::span<const std::byte> slice, Endian endian,
                               const ParsedImage &image,
                               std::vector<SymbolImport> &imports,
@@ -148,6 +137,16 @@ core::Status parseSymbolTable(std::span<const std::byte> slice, Endian endian,
   }
   symbols.clear();
   symbols.resize(table.symbolCount);
+
+  // Export tries and bind opcodes can populate these vectors before the nlist
+  // table is decoded. Keep one membership index for the whole pass instead of
+  // repeatedly scanning ever-growing vectors (quadratic on large toolchains).
+  std::unordered_set<std::string> importNames;
+  std::unordered_set<std::string> exportNames;
+  importNames.reserve(imports.size());
+  exportNames.reserve(exports.size());
+  for (const auto& imported : imports) importNames.insert(imported.name);
+  for (const auto& exported : exports) exportNames.insert(exported.name);
   for (std::uint32_t index = 0; index < table.symbolCount; ++index) {
     const std::uint64_t entry =
         table.symbolOffset + static_cast<std::uint64_t>(index) * entrySize;
@@ -177,9 +176,9 @@ core::Status parseSymbolTable(std::span<const std::byte> slice, Endian endian,
     if (stored.name.empty() || (type & kNStab) != 0U || (type & kNExt) == 0U)
       continue;
     if ((type & kNType) == kNUndef) {
-      if (!containsImportName(imports, stored.name))
+      if (importNames.insert(stored.name).second)
         imports.push_back({stored.name, {}, (description & kNWeakRef) != 0U});
-    } else if (!containsExportName(exports, stored.name)) {
+    } else if (exportNames.insert(stored.name).second) {
       exports.push_back({stored.name});
     }
   }

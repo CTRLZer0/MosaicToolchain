@@ -27,6 +27,9 @@ struct SummaryCacheStats {
     std::size_t stateHits = 0;
     std::size_t stateMisses = 0;
     std::size_t stateStores = 0;
+    std::size_t semanticStateHits = 0;
+    std::size_t semanticStateMisses = 0;
+    std::size_t semanticStateStores = 0;
     std::size_t fingerprintMetadataHits = 0;
     std::size_t fingerprintHashes = 0;
     std::uint64_t fingerprintBytes = 0;
@@ -73,6 +76,14 @@ public:
     core::Status storeStateByKey(std::string_view artifactKey, std::string_view queryKey,
                                  const IncrementalDemandState& state,
                                  SummaryCacheStats* stats = nullptr) const;
+    // Semantic state is detached from filesystem manifests. Callers may only
+    // query it with a key freshly derived from a normalized InspectionReport.
+    core::Status loadSemanticState(std::string_view semanticKey, std::string_view queryKey,
+                                   IncrementalDemandState& state, bool& hit,
+                                   SummaryCacheStats* stats = nullptr) const;
+    core::Status storeSemanticState(std::string_view semanticKey, std::string_view queryKey,
+                                    const IncrementalDemandState& state,
+                                    SummaryCacheStats* stats = nullptr) const;
     core::Status prune(const SummaryCachePolicy& policy,
                        SummaryCacheStats* stats = nullptr) const;
     core::Status pruneIfNeeded(const SummaryCachePolicy& policy, std::uint64_t intervalSeconds,

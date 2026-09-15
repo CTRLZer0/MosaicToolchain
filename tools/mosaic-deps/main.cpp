@@ -1,5 +1,6 @@
 #include <mosaic/dependency/Analysis.h>
 #include <mosaic/dependency/Engine.h>
+#include <mosaic/dependency/Projection.h>
 #include <mosaic/dependency/SummaryCache.h>
 #include <mosaic/dependency/SupportCatalog.h>
 
@@ -363,6 +364,9 @@ void printCacheStats(const md::SummaryCacheStats& stats, const std::filesystem::
               << " state-hits=" << stats.stateHits
               << " state-misses=" << stats.stateMisses
               << " state-stores=" << stats.stateStores
+              << " semantic-state-hits=" << stats.semanticStateHits
+              << " semantic-state-misses=" << stats.semanticStateMisses
+              << " semantic-state-stores=" << stats.semanticStateStores
               << " fingerprint-metadata-hits=" << stats.fingerprintMetadataHits
               << " fingerprint-hashes=" << stats.fingerprintHashes
               << " fingerprint-bytes=" << stats.fingerprintBytes
@@ -422,12 +426,31 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
         if (useCache) (void)cache.storeByKey(artifactKey, report, &stats);
     }
 
+    md::ProjectionKeys projections;
+    status = md::buildProjectionKeys(report, projections);
+    if (!status) return status;
+    if (useCache) {
+        bool semanticHit = false;
+        status = cache.loadSemanticState(projections.planning, queryKey, out.state, semanticHit, &stats);
+        if (!status) return status;
+        if (semanticHit) {
+            // Promote a semantically green state under the current content key
+            // so the next invocation takes the zero-parse warm path.
+            (void)cache.storeStateByKey(artifactKey, queryKey, out.state, &stats);
+            (void)cache.storeAnalysisByKey(artifactKey, queryKey, out.state.index, &stats);
+            md::SummaryCachePolicy policy;
+            (void)cache.pruneIfNeeded(policy, 20U * 60U, &stats);
+            return mosaic::core::Status::ok();
+        }
+    }
+
     status = md::initializeIncrementalDemandState(report, entryPoints,
                                                   std::span<const std::string>{},
                                                   rapidTypeAnalysis, out.state);
     if (!status) return status;
     if (useCache) {
         (void)cache.storeStateByKey(artifactKey, queryKey, out.state, &stats);
+        (void)cache.storeSemanticState(projections.planning, queryKey, out.state, &stats);
         // Keep the compact summary cache for older consumers while the richer
         // state cache becomes the primary warm path.
         (void)cache.storeAnalysisByKey(artifactKey, queryKey, out.state.index, &stats);

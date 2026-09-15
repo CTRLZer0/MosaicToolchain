@@ -109,6 +109,13 @@ int main() {
     assert(restoredState.reverseReferences.at("Lapi/Foo;->call()V").front() == "Lapp/Main;->start()V");
     assert(restoredState.symbolIndex.contains("Lapi/Foo;->call()V"));
 
+    assert(cache.storeSemanticState("semantic-fixture", "entry=main;rta=0", state, &stats));
+    md::IncrementalDemandState semanticState;
+    bool semanticHit = false;
+    assert(cache.loadSemanticState("semantic-fixture", "entry=main;rta=0", semanticState, semanticHit, &stats));
+    assert(semanticHit && stats.semanticStateHits == 1);
+    assert(semanticState.referenceEdges == 1);
+
     // A child-only closure change invalidates the warm report even when the
     // root artifact key is unchanged. Restoring identical content cuts off
     // propagation and makes the old cache entry valid again.

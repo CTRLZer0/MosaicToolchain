@@ -7,6 +7,7 @@ find_package(ZLIB REQUIRED)
 set(_mosaic_dependency_sources
     src/Model.cpp
     src/Analysis.cpp
+    src/Projection.cpp
     src/SummaryCache.cpp
     src/SupportCatalog.cpp
     src/Engine.cpp

@@ -1,4 +1,5 @@
 #include <mosaic/dependency/Analysis.h>
+#include <mosaic/dependency/Projection.h>
 
 #include <algorithm>
 #include <cassert>
@@ -58,5 +59,67 @@ int main() {
     invalid.weight = 0.0;
     const std::vector<md::CorpusMember> invalidMembers{invalid};
     assert(!md::buildCorpusPlan(invalidMembers, plan));
+
+    {
+        md::InspectionReport report;
+        report.backend = "projection-test";
+        md::Image root;
+        root.path = "/tmp/root-a";
+        root.identity = "root";
+        root.dependencies = {{"child", false}};
+        root.imports = {{"api.z", "child", false, 2, 0}, {"api.a", {}, true, 1, 0}};
+        root.exports = {{"root.export"}};
+        root.references = {{"entry", "api.z", md::ReferenceKind::Call, 2, false}};
+        root.typeRelations = {{"LRoot;", "LBase;", false}};
+        root.instantiatedTypes = {"LRoot;"};
+        root.build.minimumOS = md::Version{1, 0, 0};
+        md::Image child;
+        child.identity = "child";
+        child.exports = {{"api.z"}};
+        report.images = {root, child};
+
+        md::ProjectionKeys base;
+        assert(md::buildProjectionKeys(report, base));
+        auto metadataOnly = report;
+        metadataOnly.images[0].path = "/different/path";
+        metadataOnly.images[0].build.minimumOS = md::Version{99, 0, 0};
+        metadataOnly.failures.push_back({"/tmp/x", "diagnostic changed"});
+        metadataOnly.inputs.push_back({"/tmp/input", md::InputObservationKind::MissingFile});
+        std::reverse(metadataOnly.images[0].imports.begin(), metadataOnly.images[0].imports.end());
+        md::ProjectionKeys metadataKeys;
+        assert(md::buildProjectionKeys(metadataOnly, metadataKeys));
+        assert(metadataKeys.planning == base.planning);
+
+        auto symbolChange = report;
+        symbolChange.images[0].imports[0].referenceCount += 1;
+        md::ProjectionKeys symbolKeys;
+        assert(md::buildProjectionKeys(symbolChange, symbolKeys));
+        assert(symbolKeys.symbols != base.symbols && symbolKeys.planning != base.planning);
+        assert(symbolKeys.closure == base.closure);
+        assert(symbolKeys.references == base.references);
+        assert(symbolKeys.types == base.types);
+
+        auto referenceChange = report;
+        referenceChange.images[0].references[0].dynamicDispatch = true;
+        md::ProjectionKeys referenceKeys;
+        assert(md::buildProjectionKeys(referenceChange, referenceKeys));
+        assert(referenceKeys.references != base.references && referenceKeys.planning != base.planning);
+        assert(referenceKeys.closure == base.closure);
+        assert(referenceKeys.symbols == base.symbols);
+        assert(referenceKeys.types == base.types);
+
+        auto typeChange = report;
+        typeChange.images[0].instantiatedTypes.push_back("LOther;");
+        md::ProjectionKeys typeKeys;
+        assert(md::buildProjectionKeys(typeChange, typeKeys));
+        assert(typeKeys.types != base.types && typeKeys.planning != base.planning);
+
+        auto closureChange = report;
+        closureChange.images[0].dependencies.push_back({"other", true});
+        md::ProjectionKeys closureKeys;
+        assert(md::buildProjectionKeys(closureChange, closureKeys));
+        assert(closureKeys.closure != base.closure && closureKeys.planning != base.planning);
+    }
+
     return 0;
 }

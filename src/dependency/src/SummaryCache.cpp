@@ -257,6 +257,9 @@ std::filesystem::path analysisCachePath(const std::filesystem::path& directory, 
 std::filesystem::path stateCachePath(const std::filesystem::path& directory, std::string_view artifactKey, std::string_view queryKey) {
     return directory/(std::string(artifactKey)+"."+queryFingerprint(queryKey)+".mdstate");
 }
+std::filesystem::path semanticStateCachePath(const std::filesystem::path& directory, std::string_view semanticKey, std::string_view queryKey) {
+    return directory/"semantic"/(std::string(semanticKey)+"."+queryFingerprint(queryKey)+".mdstate");
+}
 std::filesystem::path inputManifestPath(const std::filesystem::path& directory, std::string_view artifactKey) {
     return directory/(std::string(artifactKey)+".mddeps");
 }
@@ -522,6 +525,26 @@ core::Status SummaryCache::storeStateByKey(std::string_view artifactKey, std::st
     auto status=serializeState(temp,state);if(!status){std::filesystem::remove(temp,ec);return status;}
     std::filesystem::remove(finalPath,ec);ec.clear();std::filesystem::rename(temp,finalPath,ec);if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish dependency incremental state cache entry");}
     if(stats)++stats->stateStores;return core::Status::ok();
+}
+
+core::Status SummaryCache::loadSemanticState(std::string_view semanticKey, std::string_view queryKey,
+                                                  IncrementalDemandState& state, bool& hit, SummaryCacheStats* stats) const {
+    hit=false;const auto path=semanticStateCachePath(directory_,semanticKey,queryKey);std::error_code ec;
+    if(!std::filesystem::is_regular_file(path,ec)){if(stats)++stats->semanticStateMisses;return core::Status::ok();}
+    auto status=deserializeState(path,state);
+    if(!status){std::filesystem::remove(path,ec);if(stats)++stats->semanticStateMisses;return core::Status::ok();}
+    hit=true;if(stats)++stats->semanticStateHits;std::filesystem::last_write_time(path,std::filesystem::file_time_type::clock::now(),ec);return core::Status::ok();
+}
+
+core::Status SummaryCache::storeSemanticState(std::string_view semanticKey, std::string_view queryKey,
+                                                   const IncrementalDemandState& state, SummaryCacheStats* stats) const {
+    std::error_code ec;const auto finalPath=semanticStateCachePath(directory_,semanticKey,queryKey);
+    std::filesystem::create_directories(finalPath.parent_path(),ec);if(ec)return ioError("cannot create semantic dependency state cache directory");
+    const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();const auto temp=finalPath.string()+".tmp."+std::to_string(stamp);
+    auto status=serializeState(temp,state);if(!status){std::filesystem::remove(temp,ec);return status;}
+    std::filesystem::remove(finalPath,ec);ec.clear();std::filesystem::rename(temp,finalPath,ec);
+    if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish semantic dependency state cache entry");}
+    if(stats)++stats->semanticStateStores;return core::Status::ok();
 }
 
 core::Status SummaryCache::prune(const SummaryCachePolicy& policy, SummaryCacheStats* stats) const {

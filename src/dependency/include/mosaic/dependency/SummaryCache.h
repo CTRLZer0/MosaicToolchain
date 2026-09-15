@@ -24,6 +24,14 @@ struct SummaryCacheStats {
     std::size_t analysisHits = 0;
     std::size_t analysisMisses = 0;
     std::size_t analysisStores = 0;
+    std::size_t stateHits = 0;
+    std::size_t stateMisses = 0;
+    std::size_t stateStores = 0;
+    std::size_t fingerprintMetadataHits = 0;
+    std::size_t fingerprintHashes = 0;
+    std::uint64_t fingerprintBytes = 0;
+    std::size_t inputValidationHits = 0;
+    std::size_t inputValidationMisses = 0;
     std::size_t prunedEntries = 0;
     std::uint64_t prunedBytes = 0;
 };
@@ -53,10 +61,28 @@ public:
     core::Status storeAnalysisByKey(std::string_view artifactKey, std::string_view queryKey,
                                     const CombinedSummaryIndex& index,
                                     SummaryCacheStats* stats = nullptr) const;
+    core::Status loadState(const std::filesystem::path& artifact, std::string_view queryKey,
+                           IncrementalDemandState& state, bool& hit,
+                           SummaryCacheStats* stats = nullptr) const;
+    core::Status storeState(const std::filesystem::path& artifact, std::string_view queryKey,
+                            const IncrementalDemandState& state,
+                            SummaryCacheStats* stats = nullptr) const;
+    core::Status loadStateByKey(std::string_view artifactKey, std::string_view queryKey,
+                                IncrementalDemandState& state, bool& hit,
+                                SummaryCacheStats* stats = nullptr) const;
+    core::Status storeStateByKey(std::string_view artifactKey, std::string_view queryKey,
+                                 const IncrementalDemandState& state,
+                                 SummaryCacheStats* stats = nullptr) const;
     core::Status prune(const SummaryCachePolicy& policy,
                        SummaryCacheStats* stats = nullptr) const;
     core::Status pruneIfNeeded(const SummaryCachePolicy& policy, std::uint64_t intervalSeconds,
                                SummaryCacheStats* stats = nullptr) const;
+
+    // Fast persistent fingerprint lookup. Unchanged files are validated from a
+    // stat witness; changed or racily-clean files fall back to a full content
+    // fingerprint and refresh the witness.
+    core::Status resolveContentKey(const std::filesystem::path& artifact, std::string& out,
+                                   bool& metadataHit, SummaryCacheStats* stats = nullptr) const;
 
     static core::Status contentKey(const std::filesystem::path& artifact, std::string& out);
 

@@ -325,8 +325,8 @@ core::Status initializeIncrementalDemandState(const CombinedSummaryIndex& base,
     return core::Status::ok();
 }
 
-std::vector<std::string> applySupportedSymbols(IncrementalDemandState& state,
-                                               std::span<const std::string> supportedSymbols) {
+std::vector<std::string> applySupportedSymbolsDeferred(IncrementalDemandState& state,
+                                                       std::span<const std::string> supportedSymbols) {
     std::vector<std::string> changed;
     changed.reserve(supportedSymbols.size());
     for (const auto& symbol : supportedSymbols) {
@@ -340,22 +340,17 @@ std::vector<std::string> applySupportedSymbols(IncrementalDemandState& state,
         changed.push_back(symbol);
     }
     if (!changed.empty()) {
-        std::sort(state.index.demands.begin(), state.index.demands.end(), [](const auto& lhs, const auto& rhs) {
-            if (lhs.priority != rhs.priority) return lhs.priority > rhs.priority;
-            return lhs.symbol < rhs.symbol;
-        });
-        rebuildIncrementalLookup(state);
+        state.priorityOrderDirty = true;
         std::sort(changed.begin(), changed.end());
         changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
     }
     return changed;
 }
 
-std::vector<std::string> applyRuntimeEvidence(IncrementalDemandState& state,
-                                              std::span<const RuntimeEvidence> evidence) {
+std::vector<std::string> applyRuntimeEvidenceDeferred(IncrementalDemandState& state,
+                                                      std::span<const RuntimeEvidence> evidence) {
     std::unordered_map<std::string, std::uint64_t> familyDelta;
     std::unordered_set<std::string> touched;
-    bool inserted = false;
     for (const auto& observation : evidence) {
         if (observation.symbol.empty() || observation.hits == 0U) continue;
         auto found = state.symbolIndex.find(observation.symbol);
@@ -365,8 +360,10 @@ std::vector<std::string> applyRuntimeEvidence(IncrementalDemandState& state,
             demand.family = familyOf(observation.symbol);
             demand.weakOnly = false; // Runtime execution is stronger than a weak-only static import.
             demand.runtimeHits = observation.hits;
+            const auto index = state.index.demands.size();
             state.index.demands.push_back(std::move(demand));
-            inserted = true;
+            state.symbolIndex.emplace(observation.symbol, index);
+            state.familyMembers[state.index.demands[index].family].push_back(index);
         } else {
             auto& demand = state.index.demands[found->second];
             demand.runtimeHits = saturatingAdd(demand.runtimeHits, observation.hits);
@@ -375,7 +372,6 @@ std::vector<std::string> applyRuntimeEvidence(IncrementalDemandState& state,
             saturatingAdd(familyDelta[familyOf(observation.symbol)], observation.hits);
         touched.insert(observation.symbol);
     }
-    if (inserted) rebuildIncrementalLookup(state);
 
     for (const auto& [family, delta] : familyDelta) {
         const auto members = state.familyMembers.find(family);
@@ -392,13 +388,33 @@ std::vector<std::string> applyRuntimeEvidence(IncrementalDemandState& state,
         if (found != state.symbolIndex.end())
             state.index.demands[found->second].priority = priorityFor(state.index.demands[found->second]);
     }
+    if (!touched.empty()) state.priorityOrderDirty = true;
+    std::vector<std::string> changed(touched.begin(), touched.end());
+    std::sort(changed.begin(), changed.end());
+    return changed;
+}
+
+void materializeIncrementalDemandOrder(IncrementalDemandState& state) {
+    if (!state.priorityOrderDirty) return;
     std::sort(state.index.demands.begin(), state.index.demands.end(), [](const auto& lhs, const auto& rhs) {
         if (lhs.priority != rhs.priority) return lhs.priority > rhs.priority;
         return lhs.symbol < rhs.symbol;
     });
     rebuildIncrementalLookup(state);
-    std::vector<std::string> changed(touched.begin(), touched.end());
-    std::sort(changed.begin(), changed.end());
+    state.priorityOrderDirty = false;
+}
+
+std::vector<std::string> applySupportedSymbols(IncrementalDemandState& state,
+                                               std::span<const std::string> supportedSymbols) {
+    auto changed = applySupportedSymbolsDeferred(state, supportedSymbols);
+    materializeIncrementalDemandOrder(state);
+    return changed;
+}
+
+std::vector<std::string> applyRuntimeEvidence(IncrementalDemandState& state,
+                                              std::span<const RuntimeEvidence> evidence) {
+    auto changed = applyRuntimeEvidenceDeferred(state, evidence);
+    materializeIncrementalDemandOrder(state);
     return changed;
 }
 

@@ -47,6 +47,7 @@ canonicalFile(const std::filesystem::path &value) {
 struct DependencyResolution {
   bool external = false;
   std::optional<std::filesystem::path> path;
+  std::vector<std::filesystem::path> probes;
 };
 
 std::optional<std::filesystem::path>
@@ -71,7 +72,7 @@ resolveDependency(const macho::ParsedImage &importer,
                   std::string_view dependency,
                   const std::filesystem::path &executableDirectory) {
   if (isSystemInstallName(dependency))
-    return {true, std::nullopt};
+    return {true, std::nullopt, {}};
 
   std::vector<std::filesystem::path> candidates;
   const auto loaderDirectory = importer.path.parent_path();
@@ -93,26 +94,30 @@ resolveDependency(const macho::ParsedImage &importer,
           hasSystemCandidate || isSystemInstallName(candidate.string());
       candidates.push_back(candidate);
     }
+    std::vector<std::filesystem::path> probes;
     for (const auto &candidate : candidates) {
+      probes.push_back(candidate);
       const auto resolved = canonicalFile(candidate);
       if (resolved.has_value())
-        return {false, resolved};
+        return {false, resolved, std::move(probes)};
     }
     if (hasSystemCandidate)
-      return {true, std::nullopt};
-    return {false, std::nullopt};
+      return {true, std::nullopt, std::move(probes)};
+    return {false, std::nullopt, std::move(probes)};
   } else if (!dependency.empty() && dependency.front() == '/') {
     candidates.emplace_back(dependency);
   } else if (!dependency.empty() && dependency.front() != '@') {
     candidates.push_back(loaderDirectory / std::string(dependency));
   }
 
+  std::vector<std::filesystem::path> probes;
   for (const auto &candidate : candidates) {
+    probes.push_back(candidate);
     const auto resolved = canonicalFile(candidate);
     if (resolved.has_value())
-      return {false, resolved};
+      return {false, resolved, std::move(probes)};
   }
-  return {false, std::nullopt};
+  return {false, std::nullopt, std::move(probes)};
 }
 
 Image normalize(const macho::ParsedImage &parsed) {
@@ -213,6 +218,12 @@ public:
       for (const auto &dependency : dependencies) {
         const auto resolution = resolveDependency(
             parsedImages[next], dependency.name, executableDirectory);
+        for (const auto& probe : resolution.probes) {
+          std::error_code probeError;
+          const bool present = std::filesystem::is_regular_file(probe, probeError) && !probeError;
+          inspected.inputs.push_back({probe, present ? InputObservationKind::File
+                                                     : InputObservationKind::MissingFile});
+        }
         if (resolution.external)
           continue;
         if (!resolution.path.has_value()) {

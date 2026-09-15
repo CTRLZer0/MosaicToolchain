@@ -103,6 +103,17 @@ int main() {
         assert(liveMissing != incremental.symbolIndex.end());
         assert(incremental.index.demands[liveMissing->second].runtimeHits == 7);
         assert(incremental.index.demands[liveMissing->second].familyRuntimeHits == 9);
+        assert(!incremental.priorityOrderDirty);  // Legacy API preserves eager ordering.
+
+        md::IncrementalDemandState batched;
+        assert(md::initializeIncrementalDemandState(report, entries, supported, false, batched));
+        const auto deferredChanged = md::applyRuntimeEvidenceDeferred(batched, delta);
+        assert(!deferredChanged.empty() && batched.priorityOrderDirty);
+        const auto stableLookup = batched.symbolIndex.find("Lapi/Foo;->missing()V");
+        assert(stableLookup != batched.symbolIndex.end());
+        md::materializeIncrementalDemandOrder(batched);
+        assert(!batched.priorityOrderDirty);
+        assert(batched.symbolIndex.contains("Lapi/Foo;->missing()V"));
 
         const std::array<std::string, 1> blockers{{"Lapi/Foo;->missing()V"}};
         md::RefinementPlan refinement;

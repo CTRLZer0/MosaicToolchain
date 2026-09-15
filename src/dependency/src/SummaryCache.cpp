@@ -14,9 +14,12 @@
 
 namespace mosaic::dependency {
 namespace {
-constexpr std::array<char, 8> kMagic{{'M','D','S','U','M','0','0','5'}};
+constexpr std::array<char, 8> kMagic{{'M','D','S','U','M','0','0','6'}};
+constexpr std::array<char, 8> kInputMagic{{'M','D','I','N','P','0','0','1'}};
+constexpr std::array<char, 8> kFingerprintMagic{{'M','D','F','P','0','0','0','1'}};
 constexpr std::array<char, 8> kAnalysisMagic{{'M','D','P','L','A','N','0','3'}};
-constexpr std::string_view kSalt = "mosaic-dependency-summary-v5-callsite-index-v1";
+constexpr std::array<char, 8> kStateMagic{{'M','D','S','T','A','T','0','1'}};
+constexpr std::string_view kSalt = "mosaic-dependency-summary-v6-observed-inputs-v1";
 constexpr std::uint32_t kMaximumCollection = 16U * 1024U * 1024U;
 constexpr std::uint32_t kMaximumString = 64U * 1024U * 1024U;
 
@@ -146,6 +149,8 @@ core::Status serialize(const std::filesystem::path& path, const InspectionReport
     w.bytes(kMagic.data(),kMagic.size());w.string(report.backend);w.string(report.root.string());w.count(report.images);
     for(const auto& image:report.images)writeImage(w,image);w.count(report.failures);
     for(const auto& f:report.failures){w.string(f.path.string());w.string(f.message);}
+    w.count(report.inputs);
+    for(const auto& input:report.inputs){w.string(input.path.string());w.u8(static_cast<std::uint8_t>(input.kind));}
     return w.close()?core::Status::ok():ioError("failed writing dependency summary cache entry");
 }
 core::Status deserialize(const std::filesystem::path& path, InspectionReport& report) {
@@ -153,7 +158,9 @@ core::Status deserialize(const std::filesystem::path& path, InspectionReport& re
     std::array<char,8> magic{};if(!r.bytes(magic.data(),magic.size())||magic!=kMagic)return invalid("dependency summary cache schema mismatch");
     report={};std::string root;if(!r.string(report.backend)||!r.string(root))return invalid("dependency summary cache header is truncated");report.root=root;
     std::uint32_t n=0;if(!r.count(n))return invalid("dependency summary cache image count is invalid");report.images.resize(n);for(auto& image:report.images)if(!readImage(r,image))return invalid("dependency summary cache image is malformed");
-    if(!r.count(n))return invalid("dependency summary cache failure count is invalid");report.failures.resize(n);for(auto& f:report.failures){std::string p;if(!r.string(p)||!r.string(f.message))return invalid("dependency summary cache failure is malformed");f.path=p;}return core::Status::ok();
+    if(!r.count(n))return invalid("dependency summary cache failure count is invalid");report.failures.resize(n);for(auto& f:report.failures){std::string p;if(!r.string(p)||!r.string(f.message))return invalid("dependency summary cache failure is malformed");f.path=p;}
+    if(!r.count(n))return invalid("dependency summary cache input count is invalid");report.inputs.resize(n);for(auto& input:report.inputs){std::string p;std::uint8_t kind=0;if(!r.string(p)||!r.u8(kind)||kind>static_cast<std::uint8_t>(InputObservationKind::MissingFile))return invalid("dependency summary cache input is malformed");input.path=p;input.kind=static_cast<InputObservationKind>(kind);}
+    return core::Status::ok();
 }
 
 void writeStrings(Writer& w, const std::vector<std::string>& values) {
@@ -164,9 +171,8 @@ bool readStrings(Reader& r, std::vector<std::string>& values) {
     for(auto& value:values) if(!r.string(value))return false; return true;
 }
 
-core::Status serializeAnalysis(const std::filesystem::path& path, const CombinedSummaryIndex& index) {
-    Writer w(path); if(!w.good())return ioError("cannot create dependency analysis cache entry");
-    w.bytes(kAnalysisMagic.data(),kAnalysisMagic.size()); w.count(index.images);
+void writeCombinedSummaryBody(Writer& w, const CombinedSummaryIndex& index) {
+    w.count(index.images);
     for(const auto& image:index.images){w.string(image.identity);w.u64(static_cast<std::uint64_t>(image.depth));w.boolean(image.reachable);}
     w.count(index.demands);
     for(const auto& d:index.demands){
@@ -176,23 +182,65 @@ core::Status serializeAnalysis(const std::filesystem::path& path, const Combined
         w.boolean(d.reachableFromEntry);w.u64(static_cast<std::uint64_t>(d.entryDepth));w.string(d.family);w.u64(d.familyRuntimeHits);
         w.u64(std::bit_cast<std::uint64_t>(d.priority));
     }
+}
+
+bool readCombinedSummaryBody(Reader& r, CombinedSummaryIndex& index) {
+    index={};std::uint32_t n=0;if(!r.count(n))return false;index.images.resize(n);
+    for(auto& image:index.images){std::uint64_t depth=0;if(!r.string(image.identity)||!r.u64(depth)||!r.boolean(image.reachable))return false;image.depth=static_cast<std::size_t>(depth);}
+    if(!r.count(n))return false;index.demands.resize(n);
+    for(auto& d:index.demands){std::uint64_t minimumDepth=0,directDepth=0,entryDepth=0,priority=0;
+        if(!r.string(d.symbol)||!readStrings(r,d.consumers)||!readStrings(r,d.declaredProviders)||!readStrings(r,d.providers)||!r.u64(d.staticReferences)||!r.u64(d.runtimeHits)||
+           !r.u64(minimumDepth)||!r.boolean(d.weakOnly)||!r.boolean(d.unresolved)||!r.boolean(d.ambiguousProvider)||!r.boolean(d.runtimeSupported)||
+           !r.boolean(d.actionable)||!r.boolean(d.directlyReachableFromEntry)||!r.u64(directDepth)||!r.boolean(d.reachableFromEntry)||!r.u64(entryDepth)||
+           !r.string(d.family)||!r.u64(d.familyRuntimeHits)||!r.u64(priority))return false;
+        d.minimumDepth=static_cast<std::size_t>(minimumDepth);d.directEntryDepth=static_cast<std::size_t>(directDepth);d.entryDepth=static_cast<std::size_t>(entryDepth);d.priority=std::bit_cast<double>(priority);
+    }
+    return true;
+}
+
+core::Status serializeAnalysis(const std::filesystem::path& path, const CombinedSummaryIndex& index) {
+    Writer w(path); if(!w.good())return ioError("cannot create dependency analysis cache entry");
+    w.bytes(kAnalysisMagic.data(),kAnalysisMagic.size());writeCombinedSummaryBody(w,index);
     return w.close()?core::Status::ok():ioError("failed writing dependency analysis cache entry");
 }
 
 core::Status deserializeAnalysis(const std::filesystem::path& path, CombinedSummaryIndex& index) {
     Reader r(path);if(!r.good())return core::Status::error(core::StatusCode::NotFound,"dependency analysis cache entry not found");
     std::array<char,8> magic{};if(!r.bytes(magic.data(),magic.size())||magic!=kAnalysisMagic)return invalid("dependency analysis cache schema mismatch");
-    index={};std::uint32_t n=0;if(!r.count(n))return invalid("dependency analysis cache image count is invalid");index.images.resize(n);
-    for(auto& image:index.images){std::uint64_t depth=0;if(!r.string(image.identity)||!r.u64(depth)||!r.boolean(image.reachable))return invalid("dependency analysis cache image is malformed");image.depth=static_cast<std::size_t>(depth);}
-    if(!r.count(n))return invalid("dependency analysis cache demand count is invalid");index.demands.resize(n);
-    for(auto& d:index.demands){std::uint64_t minimumDepth=0,directDepth=0,entryDepth=0,priority=0;
-        if(!r.string(d.symbol)||!readStrings(r,d.consumers)||!readStrings(r,d.declaredProviders)||!readStrings(r,d.providers)||!r.u64(d.staticReferences)||!r.u64(d.runtimeHits)||
-           !r.u64(minimumDepth)||!r.boolean(d.weakOnly)||!r.boolean(d.unresolved)||!r.boolean(d.ambiguousProvider)||!r.boolean(d.runtimeSupported)||
-           !r.boolean(d.actionable)||!r.boolean(d.directlyReachableFromEntry)||!r.u64(directDepth)||!r.boolean(d.reachableFromEntry)||!r.u64(entryDepth)||
-           !r.string(d.family)||!r.u64(d.familyRuntimeHits)||!r.u64(priority))return invalid("dependency analysis cache demand is malformed");
-        d.minimumDepth=static_cast<std::size_t>(minimumDepth);d.directEntryDepth=static_cast<std::size_t>(directDepth);d.entryDepth=static_cast<std::size_t>(entryDepth);d.priority=std::bit_cast<double>(priority);
-    }
+    if(!readCombinedSummaryBody(r,index))return invalid("dependency analysis cache body is malformed");
     return core::Status::ok();
+}
+
+void rebuildLoadedState(IncrementalDemandState& state) {
+    state.symbolIndex.clear();state.familyMembers.clear();state.reverseReferences.clear();state.referenceEdges=0;
+    state.symbolIndex.reserve(state.index.demands.size());
+    for(std::size_t i=0;i<state.index.demands.size();++i){
+        state.symbolIndex.emplace(state.index.demands[i].symbol,i);
+        state.familyMembers[state.index.demands[i].family].push_back(i);
+    }
+    for(auto& [from,targets]:state.forwardReferences){
+        std::sort(targets.begin(),targets.end());targets.erase(std::unique(targets.begin(),targets.end()),targets.end());
+        state.referenceEdges+=targets.size();
+        for(const auto& target:targets)state.reverseReferences[target].push_back(from);
+    }
+    for(auto& [_,sources]:state.reverseReferences){std::sort(sources.begin(),sources.end());sources.erase(std::unique(sources.begin(),sources.end()),sources.end());}
+}
+
+core::Status serializeState(const std::filesystem::path& path, const IncrementalDemandState& state) {
+    Writer w(path);if(!w.good())return ioError("cannot create dependency incremental state cache entry");
+    w.bytes(kStateMagic.data(),kStateMagic.size());writeCombinedSummaryBody(w,state.index);w.boolean(state.priorityOrderDirty);
+    std::vector<std::string> keys;keys.reserve(state.forwardReferences.size());for(const auto& [key,_]:state.forwardReferences)keys.push_back(key);std::sort(keys.begin(),keys.end());
+    w.count(keys);for(const auto& key:keys){w.string(key);writeStrings(w,state.forwardReferences.at(key));}
+    return w.close()?core::Status::ok():ioError("failed writing dependency incremental state cache entry");
+}
+
+core::Status deserializeState(const std::filesystem::path& path, IncrementalDemandState& state) {
+    Reader r(path);if(!r.good())return core::Status::error(core::StatusCode::NotFound,"dependency incremental state cache entry not found");
+    std::array<char,8> magic{};if(!r.bytes(magic.data(),magic.size())||magic!=kStateMagic)return invalid("dependency incremental state cache schema mismatch");
+    state={};if(!readCombinedSummaryBody(r,state.index)||!r.boolean(state.priorityOrderDirty))return invalid("dependency incremental state cache body is malformed");
+    std::uint32_t n=0;if(!r.count(n))return invalid("dependency incremental state graph size is invalid");
+    for(std::uint32_t i=0;i<n;++i){std::string from;std::vector<std::string> targets;if(!r.string(from)||!readStrings(r,targets))return invalid("dependency incremental state graph is malformed");state.forwardReferences.emplace(std::move(from),std::move(targets));}
+    rebuildLoadedState(state);return core::Status::ok();
 }
 
 std::string queryFingerprint(std::string_view query) {
@@ -206,7 +254,163 @@ std::filesystem::path cachePath(const std::filesystem::path& directory, std::str
 std::filesystem::path analysisCachePath(const std::filesystem::path& directory, std::string_view artifactKey, std::string_view queryKey) {
     return directory/(std::string(artifactKey)+"."+queryFingerprint(queryKey)+".mdplan");
 }
+std::filesystem::path stateCachePath(const std::filesystem::path& directory, std::string_view artifactKey, std::string_view queryKey) {
+    return directory/(std::string(artifactKey)+"."+queryFingerprint(queryKey)+".mdstate");
 }
+std::filesystem::path inputManifestPath(const std::filesystem::path& directory, std::string_view artifactKey) {
+    return directory/(std::string(artifactKey)+".mddeps");
+}
+
+std::filesystem::path normalizedAbsolutePath(const std::filesystem::path& path) {
+    std::error_code ec;
+    auto absolute = std::filesystem::absolute(path, ec);
+    return (ec ? path : absolute).lexically_normal();
+}
+
+struct FileWitness {
+    std::uint64_t size = 0;
+    std::int64_t writeTime = 0;
+};
+
+bool sameWitness(const FileWitness& lhs, const FileWitness& rhs) {
+    return lhs.size == rhs.size && lhs.writeTime == rhs.writeTime;
+}
+
+core::Status fileWitness(const std::filesystem::path& path, FileWitness& out) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec)
+        return core::Status::error(core::StatusCode::NotFound, "dependency artifact is not a regular file");
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec) return ioError("cannot read dependency artifact size");
+    const auto time = std::filesystem::last_write_time(path, ec);
+    if (ec) return ioError("cannot read dependency artifact timestamp");
+    out.size = static_cast<std::uint64_t>(size);
+    out.writeTime = static_cast<std::int64_t>(time.time_since_epoch().count());
+    return core::Status::ok();
+}
+
+std::filesystem::path fingerprintRecordPath(const std::filesystem::path& directory,
+                                            const std::filesystem::path& artifact) {
+    const auto normalized = normalizedAbsolutePath(artifact).generic_string();
+    return directory/"fingerprints"/(queryFingerprint(std::string("artifact-path\n")+normalized)+".mdfp");
+}
+
+bool readFingerprintRecord(const std::filesystem::path& path, std::string& artifactPath,
+                           FileWitness& witness, std::string& key) {
+    Reader r(path);
+    std::array<char,8> magic{};
+    std::uint64_t writeBits=0;
+    if(!r.good()||!r.bytes(magic.data(),magic.size())||magic!=kFingerprintMagic||
+       !r.string(artifactPath)||!r.u64(witness.size)||!r.u64(writeBits)||!r.string(key)) return false;
+    witness.writeTime=std::bit_cast<std::int64_t>(writeBits);
+    return true;
+}
+
+core::Status writeFingerprintRecord(const std::filesystem::path& path, std::string_view artifactPath,
+                                    const FileWitness& witness, std::string_view key) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(),ec);
+    if(ec)return ioError("cannot create dependency fingerprint cache directory");
+    const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto temp=path.string()+".tmp."+std::to_string(stamp);
+    Writer w(temp);
+    if(!w.good())return ioError("cannot create dependency fingerprint record");
+    w.bytes(kFingerprintMagic.data(),kFingerprintMagic.size());
+    w.string(artifactPath);w.u64(witness.size);w.u64(std::bit_cast<std::uint64_t>(witness.writeTime));w.string(key);
+    if(!w.close()){std::filesystem::remove(temp,ec);return ioError("cannot write dependency fingerprint record");}
+    std::filesystem::remove(path,ec);ec.clear();std::filesystem::rename(temp,path,ec);
+    if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish dependency fingerprint record");}
+    return core::Status::ok();
+}
+
+core::Status resolveContentKeyFast(const std::filesystem::path& directory,
+                                   const std::filesystem::path& artifact, std::string& out,
+                                   bool& metadataHit, SummaryCacheStats* stats) {
+    metadataHit=false;
+    const auto normalized=normalizedAbsolutePath(artifact);
+    FileWitness current;auto status=fileWitness(normalized,current);if(!status)return status;
+    const auto recordPath=fingerprintRecordPath(directory,normalized);
+    std::string recordedPath,recordedKey;FileWitness recorded;
+    if(readFingerprintRecord(recordPath,recordedPath,recorded,recordedKey)&&
+       recordedPath==normalized.generic_string()&&sameWitness(current,recorded)) {
+        std::error_code ec;
+        const auto artifactTime=std::filesystem::last_write_time(normalized,ec);
+        if(!ec){
+            const auto recordTime=std::filesystem::last_write_time(recordPath,ec);
+            if(!ec&&artifactTime<recordTime){metadataHit=true;out=std::move(recordedKey);if(stats)++stats->fingerprintMetadataHits;return core::Status::ok();}
+        }
+    }
+    for(unsigned attempt=0;attempt<2;++attempt){
+        FileWitness before;status=fileWitness(normalized,before);if(!status)return status;
+        status=SummaryCache::contentKey(normalized,out);if(!status)return status;
+        if(stats){++stats->fingerprintHashes;stats->fingerprintBytes+=before.size;}
+        FileWitness after;status=fileWitness(normalized,after);if(!status)return status;
+        if(!sameWitness(before,after))continue;
+        status=writeFingerprintRecord(recordPath,normalized.generic_string(),after,out);
+        return status;
+    }
+    return ioError("dependency artifact changed while fingerprinting");
+}
+
+struct InputManifestRecord {
+    InputObservationKind kind=InputObservationKind::File;
+    std::filesystem::path path;
+    std::string contentKey;
+};
+
+core::Status writeInputManifest(const std::filesystem::path& path,
+                                const std::filesystem::path& cacheDirectory,
+                                std::string_view artifactKey, const InspectionReport& report,
+                                SummaryCacheStats* stats) {
+    std::vector<InputObservation> inputs=report.inputs;
+    if(inputs.empty()&&!report.root.empty())inputs.push_back({report.root,InputObservationKind::File});
+    for(auto& input:inputs)input.path=normalizedAbsolutePath(input.path);
+    std::sort(inputs.begin(),inputs.end(),[](const auto& lhs,const auto& rhs){
+        if(lhs.path!=rhs.path)return lhs.path.generic_string()<rhs.path.generic_string();
+        return static_cast<int>(lhs.kind)<static_cast<int>(rhs.kind);
+    });
+    inputs.erase(std::unique(inputs.begin(),inputs.end(),[](const auto& lhs,const auto& rhs){return lhs.path==rhs.path&&lhs.kind==rhs.kind;}),inputs.end());
+    const auto root=normalizedAbsolutePath(report.root);
+    std::vector<InputManifestRecord> records;records.reserve(inputs.size());
+    for(const auto& input:inputs){
+        InputManifestRecord record;record.kind=input.kind;record.path=input.path;
+        if(input.kind==InputObservationKind::File){
+            if(input.path==root&&!artifactKey.empty())record.contentKey=artifactKey;
+            else{bool metadataHit=false;auto status=resolveContentKeyFast(cacheDirectory,input.path,record.contentKey,metadataHit,stats);if(!status)return status;}
+        }else{
+            std::error_code ec;if(std::filesystem::is_regular_file(input.path,ec)&&!ec)return ioError("observed missing dependency appeared while caching inspection");
+        }
+        records.push_back(std::move(record));
+    }
+    Writer w(path);if(!w.good())return ioError("cannot create dependency input manifest");
+    w.bytes(kInputMagic.data(),kInputMagic.size());w.count(records);
+    for(const auto& record:records){w.u8(static_cast<std::uint8_t>(record.kind));w.string(record.path.string());w.string(record.contentKey);}
+    return w.close()?core::Status::ok():ioError("failed writing dependency input manifest");
+}
+
+core::Status validateInputManifest(const std::filesystem::path& path,
+                                   const std::filesystem::path& cacheDirectory,
+                                   std::string_view artifactKey, bool& valid,
+                                   SummaryCacheStats* stats) {
+    valid=false;std::error_code ec;if(!std::filesystem::is_regular_file(path,ec)||ec){if(stats)++stats->inputValidationMisses;return core::Status::ok();}
+    Reader r(path);std::array<char,8> magic{};std::uint32_t count=0;
+    if(!r.good()||!r.bytes(magic.data(),magic.size())||magic!=kInputMagic||!r.count(count)){if(stats)++stats->inputValidationMisses;return core::Status::ok();}
+    for(std::uint32_t i=0;i<count;++i){
+        std::uint8_t rawKind=0;std::string pathText,expectedKey;
+        if(!r.u8(rawKind)||rawKind>static_cast<std::uint8_t>(InputObservationKind::MissingFile)||!r.string(pathText)||!r.string(expectedKey)){if(stats)++stats->inputValidationMisses;return core::Status::ok();}
+        const auto kind=static_cast<InputObservationKind>(rawKind);const std::filesystem::path inputPath(pathText);
+        if(kind==InputObservationKind::MissingFile){
+            ec.clear();if(std::filesystem::is_regular_file(inputPath,ec)&&!ec){if(stats)++stats->inputValidationMisses;return core::Status::ok();}
+            continue;
+        }
+        if(expectedKey==artifactKey)continue;
+        std::string currentKey;bool metadataHit=false;auto status=resolveContentKeyFast(cacheDirectory,inputPath,currentKey,metadataHit,stats);
+        if(!status||currentKey!=expectedKey){if(stats)++stats->inputValidationMisses;return core::Status::ok();}
+    }
+    valid=true;if(stats)++stats->inputValidationHits;return core::Status::ok();
+}
+}
+
 
 SummaryCache::SummaryCache(std::filesystem::path directory) : directory_(std::move(directory)) {}
 
@@ -225,32 +429,44 @@ core::Status SummaryCache::contentKey(const std::filesystem::path& artifact, std
     std::ostringstream text;text<<std::hex<<std::setfill('0')<<std::setw(16)<<a<<std::setw(16)<<b<<'-'<<std::setw(16)<<size;out=text.str();return core::Status::ok();
 }
 
+core::Status SummaryCache::resolveContentKey(const std::filesystem::path& artifact, std::string& out,
+                                                  bool& metadataHit, SummaryCacheStats* stats) const {
+    return resolveContentKeyFast(directory_, artifact, out, metadataHit, stats);
+}
+
 core::Status SummaryCache::load(const std::filesystem::path& artifact, InspectionReport& report, bool& hit, SummaryCacheStats* stats) const {
-    std::string key;auto status=contentKey(artifact,key);if(!status)return status;
+    std::string key;bool metadataHit=false;auto status=resolveContentKey(artifact,key,metadataHit,stats);if(!status)return status;
     return loadByKey(key, report, hit, stats);
 }
 
 core::Status SummaryCache::loadByKey(std::string_view artifactKey, InspectionReport& report, bool& hit, SummaryCacheStats* stats) const {
     hit=false;const auto path=cachePath(directory_,artifactKey);std::error_code ec;
     if(!std::filesystem::is_regular_file(path,ec)){if(stats)++stats->misses;return core::Status::ok();}
-    auto status=deserialize(path,report);if(!status){std::filesystem::remove(path,ec);if(stats)++stats->misses;return core::Status::ok();}
+    bool inputsValid=false;auto status=validateInputManifest(inputManifestPath(directory_,artifactKey),directory_,artifactKey,inputsValid,stats);
+    if(!status)return status;if(!inputsValid){if(stats)++stats->misses;return core::Status::ok();}
+    status=deserialize(path,report);if(!status){std::filesystem::remove(path,ec);if(stats)++stats->misses;return core::Status::ok();}
     hit=true;if(stats)++stats->hits;std::filesystem::last_write_time(path,std::filesystem::file_time_type::clock::now(),ec);return core::Status::ok();
 }
 
 core::Status SummaryCache::store(const std::filesystem::path& artifact, const InspectionReport& report, SummaryCacheStats* stats) const {
-    std::string key;auto status=contentKey(artifact,key);if(!status)return status;
+    std::string key;bool metadataHit=false;auto status=resolveContentKey(artifact,key,metadataHit,stats);if(!status)return status;
     return storeByKey(key, report, stats);
 }
 
 core::Status SummaryCache::storeByKey(std::string_view artifactKey, const InspectionReport& report, SummaryCacheStats* stats) const {
     std::error_code ec;std::filesystem::create_directories(directory_,ec);if(ec)return ioError("cannot create dependency summary cache directory");
-    const auto finalPath=cachePath(directory_,artifactKey);const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();const auto temp=finalPath.string()+".tmp."+std::to_string(stamp);
-    auto status=serialize(temp,report);if(!status){std::filesystem::remove(temp,ec);return status;}std::filesystem::remove(finalPath,ec);ec.clear();std::filesystem::rename(temp,finalPath,ec);if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish dependency summary cache entry");}if(stats)++stats->stores;return core::Status::ok();
+    const auto finalPath=cachePath(directory_,artifactKey);const auto manifestPath=inputManifestPath(directory_,artifactKey);
+    const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();const auto temp=finalPath.string()+".tmp."+std::to_string(stamp);const auto manifestTemp=manifestPath.string()+".tmp."+std::to_string(stamp);
+    auto status=writeInputManifest(manifestTemp,directory_,artifactKey,report,stats);if(!status){std::filesystem::remove(manifestTemp,ec);return status;}
+    status=serialize(temp,report);if(!status){std::filesystem::remove(temp,ec);std::filesystem::remove(manifestTemp,ec);return status;}
+    std::filesystem::remove(finalPath,ec);ec.clear();std::filesystem::rename(temp,finalPath,ec);if(ec){std::filesystem::remove(temp,ec);std::filesystem::remove(manifestTemp,ec);return ioError("cannot publish dependency summary cache entry");}
+    std::filesystem::remove(manifestPath,ec);ec.clear();std::filesystem::rename(manifestTemp,manifestPath,ec);if(ec){std::filesystem::remove(manifestTemp,ec);std::filesystem::remove(finalPath,ec);return ioError("cannot publish dependency input manifest");}
+    if(stats)++stats->stores;return core::Status::ok();
 }
 
 core::Status SummaryCache::loadAnalysis(const std::filesystem::path& artifact, std::string_view queryKey,
                                             CombinedSummaryIndex& index, bool& hit, SummaryCacheStats* stats) const {
-    std::string key;auto status=contentKey(artifact,key);if(!status)return status;
+    std::string key;bool metadataHit=false;auto status=resolveContentKey(artifact,key,metadataHit,stats);if(!status)return status;
     return loadAnalysisByKey(key, queryKey, index, hit, stats);
 }
 
@@ -258,13 +474,15 @@ core::Status SummaryCache::loadAnalysisByKey(std::string_view artifactKey, std::
                                                  CombinedSummaryIndex& index, bool& hit, SummaryCacheStats* stats) const {
     hit=false;const auto path=analysisCachePath(directory_,artifactKey,queryKey);std::error_code ec;
     if(!std::filesystem::is_regular_file(path,ec)){if(stats)++stats->analysisMisses;return core::Status::ok();}
-    auto status=deserializeAnalysis(path,index);if(!status){std::filesystem::remove(path,ec);if(stats)++stats->analysisMisses;return core::Status::ok();}
+    bool inputsValid=false;auto status=validateInputManifest(inputManifestPath(directory_,artifactKey),directory_,artifactKey,inputsValid,stats);
+    if(!status)return status;if(!inputsValid){if(stats)++stats->analysisMisses;return core::Status::ok();}
+    status=deserializeAnalysis(path,index);if(!status){std::filesystem::remove(path,ec);if(stats)++stats->analysisMisses;return core::Status::ok();}
     hit=true;if(stats)++stats->analysisHits;std::filesystem::last_write_time(path,std::filesystem::file_time_type::clock::now(),ec);return core::Status::ok();
 }
 
 core::Status SummaryCache::storeAnalysis(const std::filesystem::path& artifact, std::string_view queryKey,
                                              const CombinedSummaryIndex& index, SummaryCacheStats* stats) const {
-    std::string key;auto status=contentKey(artifact,key);if(!status)return status;
+    std::string key;bool metadataHit=false;auto status=resolveContentKey(artifact,key,metadataHit,stats);if(!status)return status;
     return storeAnalysisByKey(key, queryKey, index, stats);
 }
 
@@ -275,10 +493,41 @@ core::Status SummaryCache::storeAnalysisByKey(std::string_view artifactKey, std:
     auto status=serializeAnalysis(temp,index);if(!status){std::filesystem::remove(temp,ec);return status;}std::filesystem::remove(finalPath,ec);ec.clear();std::filesystem::rename(temp,finalPath,ec);if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish dependency analysis cache entry");}if(stats)++stats->analysisStores;return core::Status::ok();
 }
 
+core::Status SummaryCache::loadState(const std::filesystem::path& artifact, std::string_view queryKey,
+                                     IncrementalDemandState& state, bool& hit, SummaryCacheStats* stats) const {
+    std::string key;bool metadataHit=false;auto status=resolveContentKey(artifact,key,metadataHit,stats);if(!status)return status;
+    return loadStateByKey(key,queryKey,state,hit,stats);
+}
+
+core::Status SummaryCache::storeState(const std::filesystem::path& artifact, std::string_view queryKey,
+                                      const IncrementalDemandState& state, SummaryCacheStats* stats) const {
+    std::string key;bool metadataHit=false;auto status=resolveContentKey(artifact,key,metadataHit,stats);if(!status)return status;
+    return storeStateByKey(key,queryKey,state,stats);
+}
+
+core::Status SummaryCache::loadStateByKey(std::string_view artifactKey, std::string_view queryKey,
+                                          IncrementalDemandState& state, bool& hit, SummaryCacheStats* stats) const {
+    hit=false;const auto path=stateCachePath(directory_,artifactKey,queryKey);std::error_code ec;
+    if(!std::filesystem::is_regular_file(path,ec)){if(stats)++stats->stateMisses;return core::Status::ok();}
+    bool inputsValid=false;auto status=validateInputManifest(inputManifestPath(directory_,artifactKey),directory_,artifactKey,inputsValid,stats);
+    if(!status)return status;if(!inputsValid){if(stats)++stats->stateMisses;return core::Status::ok();}
+    status=deserializeState(path,state);if(!status){std::filesystem::remove(path,ec);if(stats)++stats->stateMisses;return core::Status::ok();}
+    hit=true;if(stats)++stats->stateHits;std::filesystem::last_write_time(path,std::filesystem::file_time_type::clock::now(),ec);return core::Status::ok();
+}
+
+core::Status SummaryCache::storeStateByKey(std::string_view artifactKey, std::string_view queryKey,
+                                           const IncrementalDemandState& state, SummaryCacheStats* stats) const {
+    std::error_code ec;std::filesystem::create_directories(directory_,ec);if(ec)return ioError("cannot create dependency summary cache directory");
+    const auto finalPath=stateCachePath(directory_,artifactKey,queryKey);const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();const auto temp=finalPath.string()+".tmp."+std::to_string(stamp);
+    auto status=serializeState(temp,state);if(!status){std::filesystem::remove(temp,ec);return status;}
+    std::filesystem::remove(finalPath,ec);ec.clear();std::filesystem::rename(temp,finalPath,ec);if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish dependency incremental state cache entry");}
+    if(stats)++stats->stateStores;return core::Status::ok();
+}
+
 core::Status SummaryCache::prune(const SummaryCachePolicy& policy, SummaryCacheStats* stats) const {
     std::error_code ec;if(!std::filesystem::exists(directory_,ec))return core::Status::ok();
     struct Entry{std::filesystem::path path;std::uint64_t size;std::filesystem::file_time_type time;};std::vector<Entry> entries;std::uint64_t total=0;const auto now=std::filesystem::file_time_type::clock::now();
-    for(std::filesystem::directory_iterator it(directory_,ec),end;!ec&&it!=end;it.increment(ec)){if(!it->is_regular_file(ec))continue;const auto ext=it->path().extension();if(ext!=".mdsum"&&ext!=".mdplan")continue;const auto size=static_cast<std::uint64_t>(it->file_size(ec));if(ec){ec.clear();continue;}const auto time=it->last_write_time(ec);if(ec){ec.clear();continue;}const auto age=now>=time?std::chrono::duration_cast<std::chrono::seconds>(now-time).count():0;if(policy.maximumAgeSeconds!=0&&static_cast<std::uint64_t>(age)>policy.maximumAgeSeconds){std::filesystem::remove(it->path(),ec);if(!ec&&stats){++stats->prunedEntries;stats->prunedBytes+=size;}ec.clear();continue;}entries.push_back({it->path(),size,time});total+=size;}
+    for(std::filesystem::recursive_directory_iterator it(directory_,ec),end;!ec&&it!=end;it.increment(ec)){if(!it->is_regular_file(ec))continue;const auto ext=it->path().extension();if(ext!=".mdsum"&&ext!=".mdplan"&&ext!=".mdstate"&&ext!=".mddeps"&&ext!=".mdfp")continue;const auto size=static_cast<std::uint64_t>(it->file_size(ec));if(ec){ec.clear();continue;}const auto time=it->last_write_time(ec);if(ec){ec.clear();continue;}const auto age=now>=time?std::chrono::duration_cast<std::chrono::seconds>(now-time).count():0;if(policy.maximumAgeSeconds!=0&&static_cast<std::uint64_t>(age)>policy.maximumAgeSeconds){std::filesystem::remove(it->path(),ec);if(!ec&&stats){++stats->prunedEntries;stats->prunedBytes+=size;}ec.clear();continue;}entries.push_back({it->path(),size,time});total+=size;}
     if(ec)return ioError("cannot scan dependency summary cache");std::sort(entries.begin(),entries.end(),[](const auto& x,const auto& y){return x.time<y.time;});std::size_t cursor=0;
     while(cursor<entries.size()&&((policy.maximumEntries!=0&&entries.size()-cursor>policy.maximumEntries)||(policy.maximumBytes!=0&&total>policy.maximumBytes))){const auto& entry=entries[cursor++];std::filesystem::remove(entry.path,ec);if(!ec){total-=std::min(total,entry.size);if(stats){++stats->prunedEntries;stats->prunedBytes+=entry.size;}}ec.clear();}return core::Status::ok();
 }
@@ -301,7 +550,7 @@ core::Status SummaryCache::pruneIfNeeded(const SummaryCachePolicy& policy, std::
     if (!status) return status;
     std::ofstream marker(stamp, std::ios::trunc);
     if (!marker) return ioError("cannot update dependency summary cache prune stamp");
-    marker << "mosaic dependency cache prune v4\n";
+    marker << "mosaic dependency cache prune v6\n";
     return marker ? core::Status::ok() : ioError("cannot update dependency summary cache prune stamp");
 }
 

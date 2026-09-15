@@ -64,6 +64,7 @@ struct IncrementalDemandState {
     std::unordered_map<std::string, std::vector<std::string>> forwardReferences;
     std::unordered_map<std::string, std::vector<std::string>> reverseReferences;
     std::size_t referenceEdges = 0;
+    bool priorityOrderDirty = false;
 };
 
 struct RefinementOptions {
@@ -155,10 +156,15 @@ core::Status initializeIncrementalDemandState(const InspectionReport& report,
                                               IncrementalDemandState& out);
 core::Status initializeIncrementalDemandState(const CombinedSummaryIndex& base,
                                               IncrementalDemandState& out);
+std::vector<std::string> applySupportedSymbolsDeferred(IncrementalDemandState& state,
+                                                       std::span<const std::string> supportedSymbols);
+std::vector<std::string> applyRuntimeEvidenceDeferred(IncrementalDemandState& state,
+                                                      std::span<const RuntimeEvidence> evidence);
 std::vector<std::string> applySupportedSymbols(IncrementalDemandState& state,
                                                std::span<const std::string> supportedSymbols);
 std::vector<std::string> applyRuntimeEvidence(IncrementalDemandState& state,
                                               std::span<const RuntimeEvidence> evidence);
+void materializeIncrementalDemandOrder(IncrementalDemandState& state);
 core::Status buildRefinementPlan(const InspectionReport& report,
                                  const CombinedSummaryIndex& summary,
                                  std::span<const std::string> blockers,

@@ -147,6 +147,17 @@ struct Failure {
     std::string message;
 };
 
+// Filesystem observations are dynamic dependencies of an inspection. A cache
+// entry is only valid while every observed-present input keeps the same
+// content and every observed-missing probe stays missing. This makes closure
+// caching correct when dependencies change without touching the root binary.
+enum class InputObservationKind { File, MissingFile };
+
+struct InputObservation {
+    std::filesystem::path path;
+    InputObservationKind kind = InputObservationKind::File;
+};
+
 struct InspectionRequest {
     std::filesystem::path root;
     bool expandClosure = true;
@@ -158,6 +169,7 @@ struct InspectionReport {
     std::filesystem::path root;
     std::vector<Image> images;
     std::vector<Failure> failures;
+    std::vector<InputObservation> inputs;
 };
 
 const char* binaryFormatName(BinaryFormat value) noexcept;

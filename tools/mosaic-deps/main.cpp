@@ -165,6 +165,15 @@ void printReportJson(const md::InspectionReport &report) {
     std::cout << "{\"path\":\"" << jsonEscape(failure.path.string())
               << "\",\"message\":\"" << jsonEscape(failure.message) << "\"}";
   }
+  std::cout << "],\"inputs\":[";
+  for (std::size_t index = 0; index < report.inputs.size(); ++index) {
+    if (index != 0U) std::cout << ',';
+    const auto& input = report.inputs[index];
+    std::cout << "{\"path\":\"" << jsonEscape(input.path.string())
+              << "\",\"kind\":\""
+              << (input.kind == md::InputObservationKind::File ? "file" : "missing-file")
+              << "\"}";
+  }
   std::cout << "]}\n";
 }
 void printBuildText(const md::BuildMetadata &build) {
@@ -351,6 +360,14 @@ void printCacheStats(const md::SummaryCacheStats& stats, const std::filesystem::
               << " analysis-hits=" << stats.analysisHits
               << " analysis-misses=" << stats.analysisMisses
               << " analysis-stores=" << stats.analysisStores
+              << " state-hits=" << stats.stateHits
+              << " state-misses=" << stats.stateMisses
+              << " state-stores=" << stats.stateStores
+              << " fingerprint-metadata-hits=" << stats.fingerprintMetadataHits
+              << " fingerprint-hashes=" << stats.fingerprintHashes
+              << " fingerprint-bytes=" << stats.fingerprintBytes
+              << " input-validation-hits=" << stats.inputValidationHits
+              << " input-validation-misses=" << stats.inputValidationMisses
               << " pruned=" << stats.prunedEntries
               << " pruned-bytes=" << stats.prunedBytes << '\n';
 }
@@ -366,16 +383,13 @@ std::string analysisQueryKey(std::span<const std::string> entryPoints, bool rapi
 }
 
 struct PlanningBase {
-    md::CombinedSummaryIndex summary;
-    md::InspectionReport report;
-    bool hasReport = false;
+    md::IncrementalDemandState state;
 };
 
 mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
                                              const std::filesystem::path& artifact,
                                              std::span<const std::string> entryPoints,
                                              bool rapidTypeAnalysis,
-                                             bool requireReport,
                                              bool useCache,
                                              const std::filesystem::path& cacheDirectory,
                                              md::SummaryCacheStats& stats,
@@ -385,57 +399,49 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
     std::string artifactKey;
     md::SummaryCache cache(cacheDirectory);
 
-    bool analysisHit = false;
     if (useCache) {
-        auto status = md::SummaryCache::contentKey(artifact, artifactKey);
+        bool metadataHit = false;
+        auto status = cache.resolveContentKey(artifact, artifactKey, metadataHit, &stats);
         if (!status) return status;
-        status = cache.loadAnalysisByKey(artifactKey, queryKey, out.summary, analysisHit, &stats);
+        bool stateHit = false;
+        status = cache.loadStateByKey(artifactKey, queryKey, out.state, stateHit, &stats);
         if (!status) return status;
-        if (analysisHit && !requireReport) return mosaic::core::Status::ok();
+        if (stateHit) return mosaic::core::Status::ok();
     }
 
+    md::InspectionReport report;
     bool reportHit = false;
     mosaic::core::Status status = mosaic::core::Status::ok();
     if (useCache) {
-        status = cache.loadByKey(artifactKey, out.report, reportHit, &stats);
+        status = cache.loadByKey(artifactKey, report, reportHit, &stats);
         if (!status) return status;
     }
     if (!reportHit) {
-        status = engine.inspect({artifact}, out.report);
+        status = engine.inspect({artifact}, report);
         if (!status) return status;
-        if (useCache) (void)cache.storeByKey(artifactKey, out.report, &stats);
+        if (useCache) (void)cache.storeByKey(artifactKey, report, &stats);
     }
-    out.hasReport = true;
 
-    if (!analysisHit && useCache) {
-        status = cache.loadAnalysisByKey(artifactKey, queryKey, out.summary, analysisHit, &stats);
-        if (!status) return status;
-    }
-    if (!analysisHit) {
-        status = md::buildCombinedSummaryIndex(out.report, std::span<const md::RuntimeEvidence>{},
-                                               entryPoints, std::span<const std::string>{},
-                                               rapidTypeAnalysis, out.summary);
-        if (!status) return status;
-        if (useCache) (void)cache.storeAnalysisByKey(artifactKey, queryKey, out.summary, &stats);
-    }
+    status = md::initializeIncrementalDemandState(report, entryPoints,
+                                                  std::span<const std::string>{},
+                                                  rapidTypeAnalysis, out.state);
+    if (!status) return status;
     if (useCache) {
+        (void)cache.storeStateByKey(artifactKey, queryKey, out.state, &stats);
+        // Keep the compact summary cache for older consumers while the richer
+        // state cache becomes the primary warm path.
+        (void)cache.storeAnalysisByKey(artifactKey, queryKey, out.state.index, &stats);
         md::SummaryCachePolicy policy;
         (void)cache.pruneIfNeeded(policy, 20U * 60U, &stats);
     }
     return mosaic::core::Status::ok();
 }
 
-mosaic::core::Status applyDynamicPlanningFacts(const md::CombinedSummaryIndex& base,
-                                               std::span<const std::string> supportedSymbols,
-                                               std::span<const md::RuntimeEvidence> evidence,
-                                               md::CombinedSummaryIndex& out) {
-    md::IncrementalDemandState state;
-    auto status = md::initializeIncrementalDemandState(base, state);
-    if (!status) return status;
-    (void)md::applySupportedSymbols(state, supportedSymbols);
-    (void)md::applyRuntimeEvidence(state, evidence);
-    out = std::move(state.index);
-    return mosaic::core::Status::ok();
+void applyDynamicPlanningFacts(md::IncrementalDemandState& state,
+                               std::span<const std::string> supportedSymbols,
+                               std::span<const md::RuntimeEvidence> evidence) {
+    (void)md::applySupportedSymbolsDeferred(state, supportedSymbols);
+    (void)md::applyRuntimeEvidenceDeferred(state, evidence);
 }
 
 void printCorpusText(const md::CorpusPlan& plan) {
@@ -482,7 +488,8 @@ void printCorpusJson(const md::CorpusPlan& plan) {
 
 void printReportText(const md::InspectionReport &report) {
   std::cout << "backend=" << report.backend
-            << " images=" << report.images.size() << '\n';
+            << " images=" << report.images.size()
+            << " inputs=" << report.inputs.size() << '\n';
   for (const auto &image : report.images) {
     std::cout << image.path.string()
               << " format=" << md::binaryFormatName(image.target.format)
@@ -566,13 +573,13 @@ int main(int argc, char **argv) {
     for (const auto& artifact : artifacts) {
       PlanningBase base;
       auto status = loadOrBuildPlanningBase(engine, artifact, std::span<const std::string>{}, false,
-                                            false, useCache, cacheDirectory, cacheStats, base);
+                                            useCache, cacheDirectory, cacheStats, base);
       if (!status) { std::cerr << "mosaic-deps: " << artifact.string() << ": " << status.message << '\n'; return 1; }
+      applyDynamicPlanningFacts(base.state, supportedSymbols, std::span<const md::RuntimeEvidence>{});
+      md::materializeIncrementalDemandOrder(base.state);
       md::CorpusMember member;
       member.identity = artifact.lexically_normal().string();
-      status = applyDynamicPlanningFacts(base.summary, supportedSymbols,
-                                         std::span<const md::RuntimeEvidence>{}, member.summary);
-      if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+      member.summary = std::move(base.state.index);
       members.push_back(std::move(member));
     }
     md::CorpusPlan plan;
@@ -602,23 +609,21 @@ int main(int argc, char **argv) {
   }
   PlanningBase base;
   auto status = loadOrBuildPlanningBase(engine, artifacts.front(), entryPoints, rapidTypeAnalysis,
-                                        command == "refine", useCache, cacheDirectory,
-                                        cacheStats, base);
+                                        useCache, cacheDirectory, cacheStats, base);
   if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
-  md::CombinedSummaryIndex summary;
-  status = applyDynamicPlanningFacts(base.summary, supportedSymbols, evidence, summary);
-  if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+  applyDynamicPlanningFacts(base.state, supportedSymbols, evidence);
   if (command == "refine") {
     if (blockers.empty()) { std::cerr << "mosaic-deps: refine requires at least one --blocker\n"; return 2; }
     md::RefinementOptions options;
     options.maximumDepth = refinementDepth;
     options.maximumSymbols = refinementBudget;
     md::RefinementPlan refinement;
-    status = md::buildRefinementPlan(base.report, summary, blockers, options, refinement);
+    status = md::buildRefinementPlan(base.state, blockers, options, refinement);
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
     if (json) printRefinementJson(refinement); else printRefinementText(refinement);
   } else {
-    if (json) printPlanJson(summary); else printPlanText(summary);
+    md::materializeIncrementalDemandOrder(base.state);
+    if (json) printPlanJson(base.state.index); else printPlanText(base.state.index);
   }
   if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
   return 0;

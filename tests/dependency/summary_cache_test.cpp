@@ -13,7 +13,10 @@ int main() {
     std::filesystem::remove_all(base, ec);
     std::filesystem::create_directories(base);
     const auto artifact = base / "fixture.bin";
+    const auto child = base / "child.bin";
+    const auto missing = base / "optional.bin";
     { std::ofstream out(artifact, std::ios::binary); out << "mosaic-cache-fixture-v1"; }
+    { std::ofstream out(child, std::ios::binary); out << "child-v1"; }
 
     md::InspectionReport source;
     source.backend = "cache-test";
@@ -32,6 +35,9 @@ int main() {
     image.build.minimumOS = md::Version{14, 0, 0};
     source.images.push_back(image);
     source.failures.push_back({artifact, "synthetic"});
+    source.inputs.push_back({artifact, md::InputObservationKind::File});
+    source.inputs.push_back({child, md::InputObservationKind::File});
+    source.inputs.push_back({missing, md::InputObservationKind::MissingFile});
 
     md::SummaryCache cache(base / "cache");
     md::SummaryCacheStats stats;
@@ -88,6 +94,43 @@ int main() {
                                    keyedAnalysisHit, &keyStats));
     assert(keyedAnalysisHit && keyStats.analysisHits == 1);
     assert(keyedAnalysis.demands.size() == 1 && keyedAnalysis.demands[0].symbol == summary.symbol);
+
+    md::IncrementalDemandState state;
+    state.index = analysis;
+    state.forwardReferences["Lapp/Main;->start()V"] = {"Lapi/Foo;->call()V"};
+    state.referenceEdges = 1;
+    assert(cache.storeStateByKey(artifactKey, "entry=main;rta=0", state, &stats));
+    md::IncrementalDemandState restoredState;
+    bool stateHit = false;
+    assert(cache.loadStateByKey(artifactKey, "entry=main;rta=0", restoredState, stateHit, &stats));
+    assert(stateHit && stats.stateHits == 1);
+    assert(restoredState.referenceEdges == 1);
+    assert(restoredState.forwardReferences.at("Lapp/Main;->start()V").front() == "Lapi/Foo;->call()V");
+    assert(restoredState.reverseReferences.at("Lapi/Foo;->call()V").front() == "Lapp/Main;->start()V");
+    assert(restoredState.symbolIndex.contains("Lapi/Foo;->call()V"));
+
+    // A child-only closure change invalidates the warm report even when the
+    // root artifact key is unchanged. Restoring identical content cuts off
+    // propagation and makes the old cache entry valid again.
+    { std::ofstream out(child, std::ios::binary | std::ios::trunc); out << "child-v2"; }
+    keyedReport = {}; keyedHit = true;
+    assert(cache.loadByKey(artifactKey, keyedReport, keyedHit, &keyStats));
+    assert(!keyedHit && keyStats.inputValidationMisses >= 1);
+    { std::ofstream out(child, std::ios::binary | std::ios::trunc); out << "child-v1"; }
+    keyedReport = {}; keyedHit = false;
+    assert(cache.loadByKey(artifactKey, keyedReport, keyedHit, &keyStats));
+    assert(keyedHit);
+
+    // Missing probes are dependencies too: a newly appearing candidate must
+    // invalidate a cached closure resolution.
+    { std::ofstream out(missing, std::ios::binary | std::ios::trunc); out << "appeared"; }
+    keyedReport = {}; keyedHit = true;
+    assert(cache.loadByKey(artifactKey, keyedReport, keyedHit, &keyStats));
+    assert(!keyedHit);
+    std::filesystem::remove(missing, ec);
+    keyedReport = {}; keyedHit = false;
+    assert(cache.loadByKey(artifactKey, keyedReport, keyedHit, &keyStats));
+    assert(keyedHit);
 
     { std::ofstream out(artifact, std::ios::binary | std::ios::trunc); out << "changed"; }
     loaded = {}; hit = true;

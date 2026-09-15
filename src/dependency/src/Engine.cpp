@@ -17,6 +17,30 @@ std::vector<std::byte> readPrefix(const std::filesystem::path& path) {
     bytes.resize(static_cast<std::size_t>(input.gcount()));
     return bytes;
 }
+
+std::filesystem::path normalizedAbsolute(const std::filesystem::path& path) {
+    std::error_code ec;
+    auto absolute = std::filesystem::absolute(path, ec);
+    return (ec ? path : absolute).lexically_normal();
+}
+
+void normalizeInputs(const InspectionRequest& request, InspectionReport& report) {
+    auto addFile = [&](const std::filesystem::path& path) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(path, ec) || ec) return;
+        report.inputs.push_back({normalizedAbsolute(path), InputObservationKind::File});
+    };
+    addFile(request.root);
+    for (const auto& image : report.images) addFile(image.path);
+    for (auto& input : report.inputs) input.path = normalizedAbsolute(input.path);
+    std::sort(report.inputs.begin(), report.inputs.end(), [](const auto& lhs, const auto& rhs) {
+        if (lhs.path != rhs.path) return lhs.path.generic_string() < rhs.path.generic_string();
+        return static_cast<int>(lhs.kind) < static_cast<int>(rhs.kind);
+    });
+    report.inputs.erase(std::unique(report.inputs.begin(), report.inputs.end(), [](const auto& lhs, const auto& rhs) {
+        return lhs.path == rhs.path && lhs.kind == rhs.kind;
+    }), report.inputs.end());
+}
 }
 
 core::Status Engine::registerBackend(std::unique_ptr<Backend> backendValue) {
@@ -74,7 +98,10 @@ core::Status Engine::inspect(const InspectionRequest& request, InspectionReport&
                                    "no dependency backend recognizes the artifact");
     }
     auto status = selected->inspect(request, report);
-    if (status && report.backend.empty()) report.backend = std::string(selected->id());
+    if (status) {
+        if (report.backend.empty()) report.backend = std::string(selected->id());
+        normalizeInputs(request, report);
+    }
     return status;
 }
 

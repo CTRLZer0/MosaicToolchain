@@ -20,9 +20,11 @@ RECIPE_PATH = pathlib.Path(__file__).resolve().parents[1] / "data/c_bridge_recip
 BUILTIN_CONTRACT_PATH = pathlib.Path(__file__).resolve().parents[1] / "data/c_builtin_contracts.json"
 SYSTEM_PROVIDER_HEADERS = {
     "libSystem": (
-        "stdio.h", "stdlib.h", "string.h", "unistd.h", "math.h", "time.h",
-        "sys/time.h", "sys/socket.h", "sys/mount.h", "sys/sysctl.h", "syslog.h",
-        "netdb.h", "arpa/inet.h", "spawn.h", "pthread.h", "dispatch/dispatch.h", "Block.h",
+        "stdio.h", "stdlib.h", "string.h", "unistd.h", "math.h", "time.h", "errno.h",
+        "ctype.h", "dirent.h", "ifaddrs.h", "setjmp.h", "sys/time.h", "sys/socket.h",
+        "sys/stat.h", "sys/mman.h", "sys/mount.h", "sys/sysctl.h", "syslog.h",
+        "mach-o/dyld.h", "netdb.h", "arpa/inet.h", "spawn.h", "pthread.h",
+        "dispatch/dispatch.h", "Block.h",
     ),
     "libobjc": ("objc/objc.h", "objc/runtime.h", "objc/message.h",),
     "libz": ("zlib.h",),

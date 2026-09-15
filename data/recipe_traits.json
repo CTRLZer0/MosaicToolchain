@@ -33,7 +33,8 @@
     "errno-": {"domain":"errno","portability":"posix","state":"process","abiSensitivity":"opaque","deterministic":false},
     "random-": {"domain":"random","portability":"posix","state":"external","abiSensitivity":"scalar","deterministic":false},
     "time-": {"domain":"time","portability":"posix","state":"external","abiSensitivity":"scalar","deterministic":false},
-    "sleep-": {"domain":"time","portability":"posix","state":"process","abiSensitivity":"scalar","deterministic":false}
+    "sleep-": {"domain":"time","portability":"posix","state":"process","abiSensitivity":"scalar","deterministic":false},
+    "audio-queue-": {"domain":"audio","portability":"global","state":"resource","abiSensitivity":"opaque","deterministic":false}
   },
   "exactRules": {
     "guest-string-tokenize": {"state":"process"},
@@ -44,6 +45,12 @@
     "printf-stream": {"state":"resource"},
     "printf-va-stream": {"state":"resource"},
     "printf-syslog": {"state":"external"},
-    "sqlite-exec": {"abiSensitivity":"callback"}
+    "sqlite-exec": {"abiSensitivity":"callback"},
+    "stdlib-qsort": {"domain":"stdlib","portability":"global","state":"guest-memory","abiSensitivity":"callback","deterministic":false},
+    "stdlib-bsearch": {"domain":"stdlib","portability":"global","state":"guest-memory","abiSensitivity":"callback","deterministic":false},
+    "time-calendar-local": {"domain":"time","portability":"global","state":"guest-memory","abiSensitivity":"aggregate","deterministic":false},
+    "time-calendar-utc": {"domain":"time","portability":"global","state":"guest-memory","abiSensitivity":"aggregate","deterministic":true},
+    "time-calendar-compose": {"domain":"time","portability":"global","state":"external","abiSensitivity":"aggregate","deterministic":false},
+    "time-wall-clock": {"domain":"time","portability":"global","state":"external","abiSensitivity":"aggregate","deterministic":false}
   }
 }

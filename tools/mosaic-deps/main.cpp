@@ -578,6 +578,7 @@ void printDonorCoverageJson(const md::DonorCoveragePlan& plan) {
             << ",\"totalWeight\":" << plan.totalWeight
             << ",\"coveredWeight\":" << plan.coveredWeight
             << ",\"totalCost\":" << plan.totalCost
+            << ",\"costBudgetExhausted\":" << (plan.costBudgetExhausted ? "true" : "false")
             << ",\"coverage\":" << coverage
             << ",\"selections\":[";
   for (std::size_t i = 0; i < plan.selections.size(); ++i) {
@@ -590,6 +591,7 @@ void printDonorCoverageJson(const md::DonorCoveragePlan& plan) {
               << ",\"newlyCoveredWeight\":" << c.newlyCoveredWeight
               << ",\"estimatedCost\":" << c.estimatedCost
               << ",\"efficiency\":" << c.efficiency
+              << ",\"cumulativeCost\":" << c.cumulativeCost
               << ",\"cumulativeCoverage\":" << c.cumulativeCoverage
               << ",\"symbols\":[";
     for (std::size_t j = 0; j < c.newlyCoveredSymbols.size(); ++j) {
@@ -613,12 +615,14 @@ void printDonorCoverageText(const md::DonorCoveragePlan& plan) {
             << " corpus-images=" << plan.corpusImages
             << " donors=" << plan.selections.size()
             << " cost=" << plan.totalCost
+            << " budget-exhausted=" << (plan.costBudgetExhausted ? "yes" : "no")
             << " coverage=" << coverage << '\n';
   for (std::size_t i = 0; i < plan.selections.size(); ++i) {
     const auto& c = plan.selections[i];
     std::cout << (i + 1U) << ". gain=" << c.newlyCoveredWeight
               << " cost=" << c.estimatedCost
               << " efficiency=" << c.efficiency
+              << " cumulative-cost=" << c.cumulativeCost
               << " new=" << c.newlyCovered
               << " cumulative=" << c.cumulativeCoverage
               << " artifact=" << c.artifact
@@ -645,6 +649,7 @@ void printDonorContractCoverageJson(const md::DonorContractCoveragePlan& plan) {
             << ",\"totalWeight\":" << plan.totalWeight
             << ",\"coveredWeight\":" << plan.coveredWeight
             << ",\"totalCost\":" << plan.totalCost
+            << ",\"costBudgetExhausted\":" << (plan.costBudgetExhausted ? "true" : "false")
             << ",\"coverage\":" << coverage
             << ",\"selections\":[";
   for (std::size_t i = 0; i < plan.selections.size(); ++i) {
@@ -657,6 +662,7 @@ void printDonorContractCoverageJson(const md::DonorContractCoveragePlan& plan) {
               << ",\"newlyCoveredWeight\":" << c.newlyCoveredWeight
               << ",\"estimatedCost\":" << c.estimatedCost
               << ",\"efficiency\":" << c.efficiency
+              << ",\"cumulativeCost\":" << c.cumulativeCost
               << ",\"cumulativeCoverage\":" << c.cumulativeCoverage
               << ",\"contracts\":[";
     for (std::size_t j = 0; j < c.newlyCoveredSymbols.size(); ++j) {
@@ -680,12 +686,14 @@ void printDonorContractCoverageText(const md::DonorContractCoveragePlan& plan) {
             << " corpus-images=" << plan.corpusImages
             << " donors=" << plan.selections.size()
             << " cost=" << plan.totalCost
+            << " budget-exhausted=" << (plan.costBudgetExhausted ? "yes" : "no")
             << " coverage=" << coverage << '\n';
   for (std::size_t i = 0; i < plan.selections.size(); ++i) {
     const auto& c = plan.selections[i];
     std::cout << (i + 1U) << ". gain=" << c.newlyCoveredWeight
               << " cost=" << c.estimatedCost
               << " efficiency=" << c.efficiency
+              << " cumulative-cost=" << c.cumulativeCost
               << " new=" << c.newlyCovered
               << " cumulative=" << c.cumulativeCoverage
               << " artifact=" << c.artifact
@@ -1121,7 +1129,7 @@ void printUsage() {
                "       mosaic-deps leverage [--json] [--trace FILE] [--support FILE] [--candidates N] [--rerank N] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps critical [--json] --entry SYMBOL [--entry SYMBOL...] [--candidates N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps donors [--json] --symbol SYMBOL [--symbol SYMBOL...] [--candidates N] [--cache DIR] <subject> <donor> [donor...]\n"
-               "       mosaic-deps donor-cover [--json] [--closure] [--contracts] [--cost uniform|api] [--images N] [--coverage FRACTION] [--cache DIR] <subject> [donor...]\n"
+               "       mosaic-deps donor-cover [--json] [--closure] [--contracts] [--cost uniform|api] [--cost-budget N] [--images N] [--coverage FRACTION] [--cache DIR] <subject> [donor...]\n"
                "       mosaic-deps gaps [--json] [--clusters N] [--cache DIR] <artifact>\n"
                "       mosaic-deps prewarm [--json] --trace FILE [--images N] [--budget N] [--coverage FRACTION] [--cache DIR] <artifact>\n"
                "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
@@ -1158,6 +1166,7 @@ int main(int argc, char **argv) {
   bool donorClosure = false;
   bool donorContracts = false;
   md::DonorCoverageCostModel donorCostModel = md::DonorCoverageCostModel::Uniform;
+  double donorCostBudget = 0.0;
   std::size_t refinementDepth = 4;
   std::size_t refinementBudget = command == "critical" ? 1000000U : 4096U;
   std::size_t prewarmImages = 8;
@@ -1185,6 +1194,8 @@ int main(int argc, char **argv) {
       else if (value == "api") donorCostModel = md::DonorCoverageCostModel::ApiSurface;
       else { std::cerr << "mosaic-deps: --cost must be uniform or api\n"; return 2; }
     }
+    else if (arg == "--cost-budget" && command == "donor-cover" && index + 1 < argc)
+      donorCostBudget = std::stod(argv[++index]);
     else if (arg == "--blocker" && command == "refine" && index + 1 < argc) blockers.emplace_back(argv[++index]);
     else if (arg == "--symbol" && (command == "impact" || command == "why" || command == "donors") && index + 1 < argc) impactSymbols.emplace_back(argv[++index]);
     else if (arg == "--depth" && (command == "refine" || command == "impact" || command == "why" || command == "delta" || command == "leverage") && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
@@ -1196,6 +1207,10 @@ int main(int argc, char **argv) {
     else if (arg == "--clusters" && command == "gaps" && index + 1 < argc) gapClusters = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (!arg.empty() && arg.front() == '-') { printUsage(); return 2; }
     else artifacts.emplace_back(argv[index]);
+  }
+  if (donorCostBudget < 0.0 || (donorCostBudget > 0.0 && donorCostModel != md::DonorCoverageCostModel::ApiSurface)) {
+    std::cerr << "mosaic-deps: --cost-budget requires --cost api and a non-negative budget\n";
+    return 2;
   }
   if (artifacts.empty() ||
       ((command != "corpus" && command != "donors" && command != "donor-cover") && artifacts.size() != 1) ||
@@ -1325,6 +1340,7 @@ int main(int argc, char **argv) {
     coverageOptions.maximumDonors = prewarmImages;
     coverageOptions.targetCoverage = coverageTarget;
     coverageOptions.costModel = donorCostModel;
+    coverageOptions.maximumCost = donorCostBudget;
     if (donorContracts) {
       md::DonorContractCoveragePlan coveragePlan;
       status = md::buildDonorContractCoveragePlan(subject, donorIndex, coverageOptions, coveragePlan);
@@ -1437,6 +1453,7 @@ int main(int argc, char **argv) {
       coverageOptions.maximumDonors = prewarmImages;
       coverageOptions.targetCoverage = coverageTarget;
       coverageOptions.costModel = donorCostModel;
+      coverageOptions.maximumCost = donorCostBudget;
       md::DonorCoveragePlan coveragePlan;
       status = md::buildDonorCoveragePlan(subject, donorIndex, coverageOptions, coveragePlan);
       if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }

@@ -318,6 +318,9 @@ struct DonorCoverageOptions {
     std::size_t maximumReportedSymbols = 64;
     double targetCoverage = 1.0;
     DonorCoverageCostModel costModel = DonorCoverageCostModel::Uniform;
+    // Zero means unlimited. Under ApiSurface this is the maximum cumulative
+    // exported API surface admitted by the plan.
+    double maximumCost = 0.0;
 };
 
 struct DonorCoverageSelection {
@@ -329,6 +332,7 @@ struct DonorCoverageSelection {
     double newlyCoveredWeight = 0.0;
     double estimatedCost = 1.0;
     double efficiency = 0.0;
+    double cumulativeCost = 0.0;
     double cumulativeCoverage = 0.0;
 };
 
@@ -341,6 +345,7 @@ struct DonorCoveragePlan {
     double totalWeight = 0.0;
     double coveredWeight = 0.0;
     double totalCost = 0.0;
+    bool costBudgetExhausted = false;
 };
 
 struct DonorContractCoveragePlan {
@@ -352,6 +357,7 @@ struct DonorContractCoveragePlan {
     double totalWeight = 0.0;
     double coveredWeight = 0.0;
     double totalCost = 0.0;
+    bool costBudgetExhausted = false;
 };
 
 struct GapClusterOptions {

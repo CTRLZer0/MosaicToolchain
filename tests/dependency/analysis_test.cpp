@@ -559,6 +559,17 @@ int main() {
         assert(apiCostPlan.selections[0].artifact == "/tmp/cost-small");
         assert(apiCostPlan.selections[0].estimatedCost == 1.0);
         assert(apiCostPlan.coveredSymbols == 1U);
+        md::DonorCoverageOptions budgetCost = apiCost;
+        budgetCost.maximumDonors = 2U;
+        budgetCost.maximumCost = 1.0;
+        md::DonorCoveragePlan budgetCostPlan;
+        assert(md::buildDonorCoveragePlan(costSubject, costIndex, budgetCost, budgetCostPlan));
+        assert(budgetCostPlan.selections.size() == 1U);
+        assert(budgetCostPlan.selections[0].artifact == "/tmp/cost-small");
+        assert(budgetCostPlan.totalCost == 1.0);
+        assert(budgetCostPlan.selections[0].cumulativeCost == 1.0);
+        assert(budgetCostPlan.coveredSymbols == 1U);
+        assert(budgetCostPlan.costBudgetExhausted);
 
         md::InspectionReport contractSubject;
         md::Image contractConsumer;

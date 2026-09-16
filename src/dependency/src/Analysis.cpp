@@ -1867,7 +1867,8 @@ core::Status buildDonorCoveragePlan(const InspectionReport& subject,
     out = {};
     out.corpusImages = index.images.size();
     if (options.maximumDonors == 0U || options.maximumReportedSymbols == 0U ||
-        !(options.targetCoverage > 0.0 && options.targetCoverage <= 1.0))
+        !(options.targetCoverage > 0.0 && options.targetCoverage <= 1.0) ||
+        options.maximumCost < 0.0 || !std::isfinite(options.maximumCost))
         return core::Status::error(core::StatusCode::InvalidArgument,
                                    "Dependency donor coverage budgets/target are invalid");
 
@@ -1904,8 +1905,14 @@ core::Status buildDonorCoveragePlan(const InspectionReport& subject,
     covered.reserve(weights.size());
     for (std::size_t step = 0; step < options.maximumDonors; ++step) {
         std::size_t best = index.images.size();
+        bool skippedForBudget = false;
         for (std::size_t id = 0; id < index.images.size(); ++id) {
             if (selected[id] || gain[id] <= 0.0) continue;
+            const double rawCost = donorCoverageCost(index.images[id], options.costModel);
+            if (options.maximumCost > 0.0 && out.totalCost + rawCost > options.maximumCost) {
+                skippedForBudget = true;
+                continue;
+            }
             const double efficiency = gain[id] / donorCoverageScoreCost(index.images[id], options.costModel);
             const double bestEfficiency = best == index.images.size()
                 ? -1.0 : gain[best] / donorCoverageScoreCost(index.images[best], options.costModel);
@@ -1917,7 +1924,10 @@ core::Status buildDonorCoveragePlan(const InspectionReport& subject,
                  std::tie(index.images[best].artifact, index.images[best].image)))
                 best = id;
         }
-        if (best == index.images.size()) break;
+        if (best == index.images.size()) {
+            if (skippedForBudget) out.costBudgetExhausted = true;
+            break;
+        }
         selected[best] = 1U;
         DonorCoverageSelection selection;
         selection.artifact = index.images[best].artifact;
@@ -1926,6 +1936,7 @@ core::Status buildDonorCoveragePlan(const InspectionReport& subject,
         selection.estimatedCost = donorCoverageCost(index.images[best], options.costModel);
         selection.efficiency = gain[best] / donorCoverageScoreCost(index.images[best], options.costModel);
         out.totalCost += selection.estimatedCost;
+        selection.cumulativeCost = out.totalCost;
         std::size_t newlyCoveredCount = 0U;
         for (const auto& token : index.images[best].api) {
             const auto weightIt = weights.find(token);
@@ -2020,8 +2031,14 @@ core::Status buildDonorContractCoveragePlan(const InspectionReport& subject,
     covered.reserve(weights.size());
     for (std::size_t step = 0; step < options.maximumDonors; ++step) {
         std::size_t best = index.images.size();
+        bool skippedForBudget = false;
         for (std::size_t id = 0; id < index.images.size(); ++id) {
             if (selected[id] || gain[id] <= 0.0) continue;
+            const double rawCost = donorCoverageCost(index.images[id], options.costModel);
+            if (options.maximumCost > 0.0 && out.totalCost + rawCost > options.maximumCost) {
+                skippedForBudget = true;
+                continue;
+            }
             const double efficiency = gain[id] / donorCoverageScoreCost(index.images[id], options.costModel);
             const double bestEfficiency = best == index.images.size()
                 ? -1.0 : gain[best] / donorCoverageScoreCost(index.images[best], options.costModel);
@@ -2033,7 +2050,10 @@ core::Status buildDonorContractCoveragePlan(const InspectionReport& subject,
                  std::tie(index.images[best].artifact, index.images[best].image)))
                 best = id;
         }
-        if (best == index.images.size()) break;
+        if (best == index.images.size()) {
+            if (skippedForBudget) out.costBudgetExhausted = true;
+            break;
+        }
         selected[best] = 1U;
         DonorCoverageSelection selection;
         selection.artifact = index.images[best].artifact;
@@ -2042,6 +2062,7 @@ core::Status buildDonorContractCoveragePlan(const InspectionReport& subject,
         selection.estimatedCost = donorCoverageCost(index.images[best], options.costModel);
         selection.efficiency = gain[best] / donorCoverageScoreCost(index.images[best], options.costModel);
         out.totalCost += selection.estimatedCost;
+        selection.cumulativeCost = out.totalCost;
         std::size_t newlyCoveredCount = 0U;
         for (const auto& contract : imageContracts[best]) {
             const auto weightIt = weights.find(contract);

@@ -119,3 +119,7 @@ A small stat witness validates unchanged graph sidecars without re-hashing the c
 The binary cache codec transfers fixed-width integers and CSR `uint32_t` vectors in bulk instead of issuing one zlib read/write call per byte or per element. The on-disk representation remains little-endian and backward-compatible with existing cache entries.
 
 On the development `swift-frontend` state this reduced warm `refine` latency from roughly 0.21 s to 0.07 s, a 30-process batch from about 5.83 s to 2.18 s, and in-process state loading from about 200 ms to about 58 ms.
+
+### Zero-copy projection canonicalization
+
+Projection-key sorting uses non-owning string views rather than materializing temporary symbol-name tuples for every comparison. On the development `swift-frontend` closure this reduced a report-to-state cold rebuild from roughly 9.7 s to 8.0 s with byte-identical query output.

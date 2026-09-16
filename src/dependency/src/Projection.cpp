@@ -76,7 +76,7 @@ core::Status buildProjectionKeys(const InspectionReport& report, ProjectionKeys&
 
     closure.add(report.images.empty() ? std::string_view{} : std::string_view(report.images.front().identity));
 
-    auto images = canonical(report.images, [](const Image& image) { return image.identity; });
+    auto images = canonical(report.images, [](const Image& image) { return std::string_view(image.identity); });
     for (const Image* image : images) {
         addImageIdentity(closure, *image);
         addImageIdentity(symbols, *image);
@@ -84,7 +84,7 @@ core::Status buildProjectionKeys(const InspectionReport& report, ProjectionKeys&
         addImageIdentity(types, *image);
 
         auto dependencies = canonical(image->dependencies, [](const Dependency& dependency) {
-            return std::pair{dependency.name, dependency.weak};
+            return std::pair{std::string_view(dependency.name), dependency.weak};
         });
         closure.add(static_cast<std::uint64_t>(dependencies.size()));
         for (const auto* dependency : dependencies) {
@@ -93,7 +93,7 @@ core::Status buildProjectionKeys(const InspectionReport& report, ProjectionKeys&
         }
 
         auto imports = canonical(image->imports, [](const SymbolImport& symbol) {
-            return std::tuple{symbol.name, symbol.provider, symbol.weak,
+            return std::tuple{std::string_view(symbol.name), std::string_view(symbol.provider), symbol.weak,
                               symbol.referenceCount, symbol.runtimeHits};
         });
         symbols.add(static_cast<std::uint64_t>(imports.size()));
@@ -104,14 +104,14 @@ core::Status buildProjectionKeys(const InspectionReport& report, ProjectionKeys&
             symbols.add(static_cast<std::uint64_t>(symbol->referenceCount));
             symbols.add(symbol->runtimeHits);
         }
-        auto exports = canonical(image->exports, [](const SymbolExport& symbol) { return symbol.name; });
+        auto exports = canonical(image->exports, [](const SymbolExport& symbol) { return std::string_view(symbol.name); });
         symbols.add(static_cast<std::uint64_t>(exports.size()));
         for (const auto* symbol : exports) symbols.add(symbol->name);
 
         references.add(image->referencesComplete);
         auto edges = canonical(image->references, [](const ReferenceEdge& edge) {
-            return std::tuple{edge.from, edge.to, static_cast<int>(edge.kind), edge.count,
-                              edge.dynamicDispatch};
+            return std::tuple{std::string_view(edge.from), std::string_view(edge.to),
+                              static_cast<int>(edge.kind), edge.count, edge.dynamicDispatch};
         });
         references.add(static_cast<std::uint64_t>(edges.size()));
         for (const auto* edge : edges) {
@@ -123,7 +123,8 @@ core::Status buildProjectionKeys(const InspectionReport& report, ProjectionKeys&
         }
 
         auto relations = canonical(image->typeRelations, [](const TypeRelation& relation) {
-            return std::tuple{relation.type, relation.supertype, relation.interfaceRelation};
+            return std::tuple{std::string_view(relation.type), std::string_view(relation.supertype),
+                              relation.interfaceRelation};
         });
         types.add(static_cast<std::uint64_t>(relations.size()));
         for (const auto* relation : relations) {
@@ -131,11 +132,13 @@ core::Status buildProjectionKeys(const InspectionReport& report, ProjectionKeys&
             types.add(relation->supertype);
             types.add(relation->interfaceRelation);
         }
-        auto instantiated = image->instantiatedTypes;
+        std::vector<std::string_view> instantiated;
+        instantiated.reserve(image->instantiatedTypes.size());
+        for (const auto& type : image->instantiatedTypes) instantiated.emplace_back(type);
         std::sort(instantiated.begin(), instantiated.end());
         instantiated.erase(std::unique(instantiated.begin(), instantiated.end()), instantiated.end());
         types.add(static_cast<std::uint64_t>(instantiated.size()));
-        for (const auto& type : instantiated) types.add(type);
+        for (const auto type : instantiated) types.add(type);
     }
 
     out.closure = closure.finish();

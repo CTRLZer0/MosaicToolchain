@@ -337,6 +337,16 @@ struct DonorCoveragePlan {
     double coveredWeight = 0.0;
 };
 
+struct DonorContractCoveragePlan {
+    std::vector<DonorCoverageSelection> selections;
+    std::vector<std::string> uncoveredContracts;
+    std::size_t demandContracts = 0;
+    std::size_t coveredContracts = 0;
+    std::size_t corpusImages = 0;
+    double totalWeight = 0.0;
+    double coveredWeight = 0.0;
+};
+
 struct CorpusMember {
     std::string identity;
     CombinedSummaryIndex summary;
@@ -460,6 +470,10 @@ core::Status buildDonorCoveragePlan(const InspectionReport& subject,
                                    const DonorIndex& index,
                                    DonorCoverageOptions options,
                                    DonorCoveragePlan& out);
+core::Status buildDonorContractCoveragePlan(const InspectionReport& subject,
+                                           const DonorIndex& index,
+                                           DonorCoverageOptions options,
+                                           DonorContractCoveragePlan& out);
 core::Status buildDonorPlan(const InspectionReport& subject,
                            std::span<const InspectionReport> corpus,
                            std::string_view symbol,

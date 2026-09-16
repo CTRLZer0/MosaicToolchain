@@ -46,6 +46,23 @@ std::string normalizedAPIToken(std::string_view symbol) {
     return std::string(symbol);
 }
 
+std::optional<std::string> contractToken(std::string_view symbol) {
+    if (const auto arrow = symbol.find("->"); arrow != std::string_view::npos && arrow != 0U)
+        return "owner:" + std::string(symbol.substr(0, arrow));
+    const auto family = familyOf(symbol);
+    if (family.starts_with("objc:")) return family;
+    return std::nullopt;
+}
+
+std::optional<std::string> providerContractToken(std::string_view provider) {
+    if (provider.empty() || provider.front() == '<') return std::nullopt;
+    const auto slash = provider.find_last_of("/\\");
+    if (slash != std::string_view::npos) provider.remove_prefix(slash + 1U);
+    if (provider.starts_with("@rpath/")) provider.remove_prefix(7U);
+    if (provider.empty()) return std::nullopt;
+    return "provider:" + std::string(provider);
+}
+
 double priorityFor(const DemandSummary& demand) {
     double score = demand.unresolved ? 500.0 : 0.0;
     score += demand.weakOnly ? 10.0 : 100.0;
@@ -1921,6 +1938,114 @@ core::Status buildDonorCoveragePlan(const InspectionReport& subject,
     std::sort(out.uncoveredSymbols.begin(), out.uncoveredSymbols.end());
     if (out.uncoveredSymbols.size() > options.maximumReportedSymbols)
         out.uncoveredSymbols.resize(options.maximumReportedSymbols);
+    return core::Status::ok();
+}
+
+core::Status buildDonorContractCoveragePlan(const InspectionReport& subject,
+                                           const DonorIndex& index,
+                                           DonorCoverageOptions options,
+                                           DonorContractCoveragePlan& out) {
+    out = {};
+    out.corpusImages = index.images.size();
+    if (options.maximumDonors == 0U || options.maximumReportedSymbols == 0U ||
+        !(options.targetCoverage > 0.0 && options.targetCoverage <= 1.0))
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency donor contract coverage budgets/target are invalid");
+
+    std::unordered_map<std::string, double> weights;
+    for (const auto& image : subject.images) {
+        for (const auto& imported : image.imports) {
+            if (imported.name.empty()) continue;
+            auto contract = providerContractToken(imported.provider);
+            if (!contract) contract = contractToken(imported.name);
+            if (!contract) continue;
+            double weight = imported.weak ? 0.5 : 1.0;
+            weight += std::log2(static_cast<double>(imported.referenceCount) + 1.0);
+            if (imported.runtimeHits != 0U)
+                weight += 4.0 * std::log2(static_cast<double>(imported.runtimeHits) + 1.0);
+            weights[*contract] += weight;
+        }
+    }
+    out.demandContracts = weights.size();
+    for (const auto& [_, weight] : weights) out.totalWeight += weight;
+    if (weights.empty() || index.images.empty()) return core::Status::ok();
+
+    std::vector<std::vector<std::string>> imageContracts(index.images.size());
+    std::unordered_map<std::string, std::vector<std::uint32_t>> postings;
+    for (std::uint32_t id = 0; id < index.images.size(); ++id) {
+        auto& contracts = imageContracts[id];
+        contracts.reserve(index.images[id].exactSymbols.size() + 2U);
+        if (auto provider = providerContractToken(index.images[id].image)) contracts.push_back(*provider);
+        if (auto provider = providerContractToken(index.images[id].path.filename().string())) contracts.push_back(*provider);
+        for (const auto& symbol : index.images[id].exactSymbols) {
+            const auto contract = contractToken(symbol);
+            if (contract) contracts.push_back(*contract);
+        }
+        std::sort(contracts.begin(), contracts.end());
+        contracts.erase(std::unique(contracts.begin(), contracts.end()), contracts.end());
+        for (const auto& contract : contracts) postings[contract].push_back(id);
+    }
+
+    std::vector<double> gain(index.images.size(), 0.0);
+    std::vector<std::size_t> gainContracts(index.images.size(), 0U);
+    for (const auto& [contract, weight] : weights) {
+        const auto posting = postings.find(contract);
+        if (posting == postings.end()) continue;
+        for (const auto id : posting->second) {
+            gain[id] += weight;
+            ++gainContracts[id];
+        }
+    }
+
+    std::vector<unsigned char> selected(index.images.size(), 0U);
+    std::unordered_set<std::string> covered;
+    covered.reserve(weights.size());
+    for (std::size_t step = 0; step < options.maximumDonors; ++step) {
+        std::size_t best = index.images.size();
+        for (std::size_t id = 0; id < index.images.size(); ++id) {
+            if (selected[id] || gain[id] <= 0.0) continue;
+            if (best == index.images.size() || gain[id] > gain[best] ||
+                (gain[id] == gain[best] && gainContracts[id] > gainContracts[best]) ||
+                (gain[id] == gain[best] && gainContracts[id] == gainContracts[best] &&
+                 std::tie(index.images[id].artifact, index.images[id].image) <
+                 std::tie(index.images[best].artifact, index.images[best].image)))
+                best = id;
+        }
+        if (best == index.images.size()) break;
+        selected[best] = 1U;
+        DonorCoverageSelection selection;
+        selection.artifact = index.images[best].artifact;
+        selection.image = index.images[best].image;
+        selection.path = index.images[best].path;
+        std::size_t newlyCoveredCount = 0U;
+        for (const auto& contract : imageContracts[best]) {
+            const auto weightIt = weights.find(contract);
+            if (weightIt == weights.end() || !covered.insert(contract).second) continue;
+            ++newlyCoveredCount;
+            if (selection.newlyCoveredSymbols.size() < options.maximumReportedSymbols)
+                selection.newlyCoveredSymbols.push_back(contract);
+            selection.newlyCoveredWeight += weightIt->second;
+            const auto posting = postings.find(contract);
+            if (posting == postings.end()) continue;
+            for (const auto id : posting->second) {
+                gain[id] = std::max(0.0, gain[id] - weightIt->second);
+                if (gainContracts[id] != 0U) --gainContracts[id];
+            }
+        }
+        std::sort(selection.newlyCoveredSymbols.begin(), selection.newlyCoveredSymbols.end());
+        selection.newlyCovered = newlyCoveredCount;
+        out.coveredWeight += selection.newlyCoveredWeight;
+        selection.cumulativeCoverage = out.totalWeight == 0.0 ? 0.0 : out.coveredWeight / out.totalWeight;
+        out.selections.push_back(std::move(selection));
+        if (out.totalWeight != 0.0 && out.coveredWeight / out.totalWeight >= options.targetCoverage)
+            break;
+    }
+    out.coveredContracts = covered.size();
+    for (const auto& [contract, _] : weights)
+        if (!covered.contains(contract)) out.uncoveredContracts.push_back(contract);
+    std::sort(out.uncoveredContracts.begin(), out.uncoveredContracts.end());
+    if (out.uncoveredContracts.size() > options.maximumReportedSymbols)
+        out.uncoveredContracts.resize(options.maximumReportedSymbols);
     return core::Status::ok();
 }
 

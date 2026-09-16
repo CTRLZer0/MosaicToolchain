@@ -528,6 +528,40 @@ int main() {
         assert(targetCoveragePlan.coveredSymbols == 2U);
         assert(targetCoveragePlan.selections[0].artifact == "/tmp/coverage-a");
         assert(targetCoveragePlan.selections[0].cumulativeCoverage >= 0.70);
+
+        md::InspectionReport contractSubject;
+        md::Image contractConsumer;
+        contractConsumer.identity = "contract-consumer";
+        contractConsumer.imports = {
+            {"Lfoo/Bar;->first()V", {}, false, 8, 0},
+            {"Lfoo/Bar;->second()V", {}, false, 4, 0},
+            {"_OBJC_CLASS_$_Widget", {}, false, 2, 0},
+            {"$s20_CompilerSwiftSyntax10ThingValueVN", "@rpath/lib_CompilerSwiftSyntax.dylib", false, 1, 0},
+        };
+        contractSubject.images.push_back(std::move(contractConsumer));
+        md::InspectionReport contractA; contractA.root = "/tmp/contract-a";
+        md::Image contractAImage; contractAImage.identity = "contract-a";
+        contractAImage.exports = {{"Lfoo/Bar;->replacement()V"}, {"_OBJC_METACLASS_$_Widget"}};
+        contractA.images.push_back(std::move(contractAImage));
+        md::InspectionReport contractB; contractB.root = "/tmp/contract-b";
+        md::Image contractBImage; contractBImage.identity = "@rpath/lib_CompilerSwiftSyntax.dylib";
+        contractBImage.exports = {{"$s20_CompilerSwiftSyntax11OtherValueVN"}};
+        contractB.images.push_back(std::move(contractBImage));
+        const std::vector<md::InspectionReport> contractCorpus{contractA, contractB};
+        md::DonorIndex contractIndex;
+        assert(md::buildDonorIndex(contractCorpus, contractIndex));
+        md::DonorCoverageOptions contractOptions; contractOptions.maximumDonors = 2U;
+        md::DonorContractCoveragePlan contractPlan;
+        assert(md::buildDonorContractCoveragePlan(contractSubject, contractIndex,
+                                                   contractOptions, contractPlan));
+        assert(contractPlan.demandContracts == 3U);
+        assert(contractPlan.coveredContracts == 3U);
+        assert(contractPlan.uncoveredContracts.empty());
+        assert(contractPlan.selections.size() == 2U);
+        assert(contractPlan.selections[0].artifact == "/tmp/contract-a");
+        assert(contractPlan.selections[0].newlyCovered == 2U);
+        assert(contractPlan.selections[1].artifact == "/tmp/contract-b");
+        assert(contractPlan.selections[1].newlyCovered == 1U);
     }
 
     return 0;

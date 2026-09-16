@@ -631,6 +631,67 @@ void printDonorCoverageText(const md::DonorCoveragePlan& plan) {
   }
 }
 
+void printDonorContractCoverageJson(const md::DonorContractCoveragePlan& plan) {
+  const double coverage = plan.totalWeight == 0.0 ? 0.0 : plan.coveredWeight / plan.totalWeight;
+  std::cout << "{\"demandContracts\":" << plan.demandContracts
+            << ",\"coveredContracts\":" << plan.coveredContracts
+            << ",\"corpusImages\":" << plan.corpusImages
+            << ",\"totalWeight\":" << plan.totalWeight
+            << ",\"coveredWeight\":" << plan.coveredWeight
+            << ",\"coverage\":" << coverage
+            << ",\"selections\":[";
+  for (std::size_t i = 0; i < plan.selections.size(); ++i) {
+    if (i) std::cout << ',';
+    const auto& c = plan.selections[i];
+    std::cout << "{\"artifact\":\"" << jsonEscape(c.artifact)
+              << "\",\"image\":\"" << jsonEscape(c.image)
+              << "\",\"path\":\"" << jsonEscape(c.path.string())
+              << "\",\"newlyCovered\":" << c.newlyCovered
+              << ",\"newlyCoveredWeight\":" << c.newlyCoveredWeight
+              << ",\"cumulativeCoverage\":" << c.cumulativeCoverage
+              << ",\"contracts\":[";
+    for (std::size_t j = 0; j < c.newlyCoveredSymbols.size(); ++j) {
+      if (j) std::cout << ',';
+      std::cout << '"' << jsonEscape(c.newlyCoveredSymbols[j]) << '"';
+    }
+    std::cout << "]}";
+  }
+  std::cout << "],\"uncoveredContracts\":[";
+  for (std::size_t i = 0; i < plan.uncoveredContracts.size(); ++i) {
+    if (i) std::cout << ',';
+    std::cout << '"' << jsonEscape(plan.uncoveredContracts[i]) << '"';
+  }
+  std::cout << "]}\n";
+}
+
+void printDonorContractCoverageText(const md::DonorContractCoveragePlan& plan) {
+  const double coverage = plan.totalWeight == 0.0 ? 0.0 : plan.coveredWeight / plan.totalWeight;
+  std::cout << "contracts=" << plan.demandContracts
+            << " covered=" << plan.coveredContracts
+            << " corpus-images=" << plan.corpusImages
+            << " donors=" << plan.selections.size()
+            << " coverage=" << coverage << '\n';
+  for (std::size_t i = 0; i < plan.selections.size(); ++i) {
+    const auto& c = plan.selections[i];
+    std::cout << (i + 1U) << ". gain=" << c.newlyCoveredWeight
+              << " new=" << c.newlyCovered
+              << " cumulative=" << c.cumulativeCoverage
+              << " artifact=" << c.artifact
+              << " image=" << c.image
+              << " path=" << c.path.string() << '\n';
+    if (!c.newlyCoveredSymbols.empty()) {
+      std::cout << "  contracts:";
+      for (const auto& token : c.newlyCoveredSymbols) std::cout << ' ' << token;
+      std::cout << '\n';
+    }
+  }
+  if (!plan.uncoveredContracts.empty()) {
+    std::cout << "uncovered-contracts:";
+    for (const auto& token : plan.uncoveredContracts) std::cout << ' ' << token;
+    std::cout << '\n';
+  }
+}
+
 void printDeltaJson(const md::IncrementalDelta& delta) {
   std::cout << "{\"changedSymbols\":[";
   for (std::size_t i = 0; i < delta.changedSymbols.size(); ++i) {
@@ -990,7 +1051,7 @@ void printUsage() {
                "       mosaic-deps leverage [--json] [--trace FILE] [--support FILE] [--candidates N] [--rerank N] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps critical [--json] --entry SYMBOL [--entry SYMBOL...] [--candidates N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps donors [--json] --symbol SYMBOL [--symbol SYMBOL...] [--candidates N] [--cache DIR] <subject> <donor> [donor...]\n"
-               "       mosaic-deps donor-cover [--json] [--closure] [--images N] [--coverage FRACTION] [--cache DIR] <subject> [donor...]\n"
+               "       mosaic-deps donor-cover [--json] [--closure] [--contracts] [--images N] [--coverage FRACTION] [--cache DIR] <subject> [donor...]\n"
                "       mosaic-deps prewarm [--json] --trace FILE [--images N] [--budget N] [--coverage FRACTION] [--cache DIR] <artifact>\n"
                "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
                "       common options: --no-cache --cache-stats --jobs N\n"
@@ -1024,6 +1085,7 @@ int main(int argc, char **argv) {
   std::vector<std::string> impactSymbols;
   bool rapidTypeAnalysis = false;
   bool donorClosure = false;
+  bool donorContracts = false;
   std::size_t refinementDepth = 4;
   std::size_t refinementBudget = command == "critical" ? 1000000U : 4096U;
   std::size_t prewarmImages = 8;
@@ -1043,6 +1105,7 @@ int main(int argc, char **argv) {
     else if (arg == "--support" && command != "inspect" && index + 1 < argc) supportFiles.emplace_back(argv[++index]);
     else if (arg == "--rta" && command != "inspect" && command != "corpus") rapidTypeAnalysis = true;
     else if (arg == "--closure" && command == "donor-cover") donorClosure = true;
+    else if (arg == "--contracts" && command == "donor-cover") donorContracts = true;
     else if (arg == "--blocker" && command == "refine" && index + 1 < argc) blockers.emplace_back(argv[++index]);
     else if (arg == "--symbol" && (command == "impact" || command == "why" || command == "donors") && index + 1 < argc) impactSymbols.emplace_back(argv[++index]);
     else if (arg == "--depth" && (command == "refine" || command == "impact" || command == "why" || command == "delta" || command == "leverage") && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
@@ -1140,10 +1203,24 @@ int main(int argc, char **argv) {
     md::DonorCoverageOptions coverageOptions;
     coverageOptions.maximumDonors = prewarmImages;
     coverageOptions.targetCoverage = coverageTarget;
-    md::DonorCoveragePlan coveragePlan;
-    status = md::buildDonorCoveragePlan(subject, donorIndex, coverageOptions, coveragePlan);
-    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
-    if (json) printDonorCoverageJson(coveragePlan); else printDonorCoverageText(coveragePlan);
+    if (donorContracts) {
+      md::DonorContractCoveragePlan coveragePlan;
+      status = md::buildDonorContractCoveragePlan(subject, donorIndex, coverageOptions, coveragePlan);
+      if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+      if (json) printDonorContractCoverageJson(coveragePlan); else printDonorContractCoverageText(coveragePlan);
+    } else {
+      if (donorContracts) {
+        md::DonorContractCoveragePlan coveragePlan;
+        status = md::buildDonorContractCoveragePlan(subject, donorIndex, coverageOptions, coveragePlan);
+        if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+        if (json) printDonorContractCoverageJson(coveragePlan); else printDonorContractCoverageText(coveragePlan);
+      } else {
+        md::DonorCoveragePlan coveragePlan;
+        status = md::buildDonorCoveragePlan(subject, donorIndex, coverageOptions, coveragePlan);
+        if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+        if (json) printDonorCoverageJson(coveragePlan); else printDonorCoverageText(coveragePlan);
+      }
+    }
     if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
     return 0;
   }

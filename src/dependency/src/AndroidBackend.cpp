@@ -11,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <numeric>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -234,14 +235,27 @@ public:
             for (std::size_t i = 0; i < members.size(); ++i)
                 results[i].status = inspectAndroidMember(archive, *members[i], request, results[i]);
         } else {
+            // Longest-processing-time first reduces the straggler tail for
+            // skewed APKs. Results are still written to original ZIP slots, so
+            // report ordering and cache identities remain deterministic.
+            std::vector<std::size_t> workOrder(members.size());
+            std::iota(workOrder.begin(), workOrder.end(), 0U);
+            std::stable_sort(workOrder.begin(), workOrder.end(), [&](std::size_t lhs, std::size_t rhs) {
+                const auto lhsCost = static_cast<std::uint64_t>(members[lhs]->compressedSize) +
+                                     static_cast<std::uint64_t>(members[lhs]->uncompressedSize);
+                const auto rhsCost = static_cast<std::uint64_t>(members[rhs]->compressedSize) +
+                                     static_cast<std::uint64_t>(members[rhs]->uncompressedSize);
+                return lhsCost > rhsCost;
+            });
             std::atomic<std::size_t> cursor{0U};
             std::vector<std::jthread> threads;
             threads.reserve(workers);
             for (std::size_t worker = 0; worker < workers; ++worker) {
                 threads.emplace_back([&] {
                     for (;;) {
-                        const auto i = cursor.fetch_add(1U, std::memory_order_relaxed);
-                        if (i >= members.size()) break;
+                        const auto position = cursor.fetch_add(1U, std::memory_order_relaxed);
+                        if (position >= workOrder.size()) break;
+                        const auto i = workOrder[position];
                         results[i].status = inspectAndroidMember(archive, *members[i], request, results[i]);
                     }
                 });

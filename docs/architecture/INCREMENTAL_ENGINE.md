@@ -145,3 +145,5 @@ The CLI accepts one subject plus an explicit donor corpus and inspects each arti
 Donor corpus construction is separated from donor queries through `DonorIndex`. Normalized export sets and posting lists are built once, then `queryDonorIndex` can service many compatibility gaps without rescanning or re-interning corpus exports. `buildDonorPlan` remains as a convenience wrapper for one-shot callers.
 
 On a synthetic development benchmark with 400 donor images and 100,000 export postings, rebuilding the corpus for 50 queries took about 3.17 s. Building one resident index took about 62 ms and the same 50 queries about 41 ms total, while producing the same posting traversal results. This is the intended integration path for long-lived Mosaic Studio sessions.
+
+`mosaic-deps donors` can also accept multiple `--symbol` values. The explicit donor corpus is indexed once per invocation and every requested gap reuses the same postings. On the development Xcode corpus, four Swift runtime gaps completed in about 0.09 s in one warm batch versus roughly 0.26 s as four separate warm processes, with `libswiftCore.dylib` ranked first for each query.

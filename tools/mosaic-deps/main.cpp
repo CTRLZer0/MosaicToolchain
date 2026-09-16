@@ -508,7 +508,7 @@ void printCriticalText(const md::CriticalPlan& plan) {
   }
 }
 
-void printDonorJson(const md::DonorPlan& plan) {
+void printDonorJson(const md::DonorPlan& plan, bool trailingNewline = true) {
   std::cout << "{\"symbol\":\"" << jsonEscape(plan.symbol)
             << "\",\"corpusImages\":" << plan.corpusImages
             << ",\"postingsVisited\":" << plan.postingsVisited
@@ -542,7 +542,8 @@ void printDonorJson(const md::DonorPlan& plan) {
     }
     std::cout << "]}";
   }
-  std::cout << "]}\n";
+  std::cout << "]}";
+  if (trailingNewline) std::cout << '\n';
 }
 
 void printDonorText(const md::DonorPlan& plan) {
@@ -919,7 +920,7 @@ void printUsage() {
                "       mosaic-deps delta [--json] [--trace FILE] [--support FILE] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps leverage [--json] [--trace FILE] [--support FILE] [--candidates N] [--rerank N] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps critical [--json] --entry SYMBOL [--entry SYMBOL...] [--candidates N] [--budget N] [--cache DIR] <artifact>\n"
-               "       mosaic-deps donors [--json] --symbol SYMBOL [--candidates N] [--cache DIR] <subject> <donor> [donor...]\n"
+               "       mosaic-deps donors [--json] --symbol SYMBOL [--symbol SYMBOL...] [--candidates N] [--cache DIR] <subject> <donor> [donor...]\n"
                "       mosaic-deps prewarm [--json] --trace FILE [--images N] [--budget N] [--coverage FRACTION] [--cache DIR] <artifact>\n"
                "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
                "       common options: --no-cache --cache-stats --jobs N\n"
@@ -1032,8 +1033,8 @@ int main(int argc, char **argv) {
   }
 
   if (command == "donors") {
-    if (impactSymbols.size() != 1U) {
-      std::cerr << "mosaic-deps: donors requires exactly one --symbol\n";
+    if (impactSymbols.empty()) {
+      std::cerr << "mosaic-deps: donors requires at least one --symbol\n";
       return 2;
     }
     auto inspectSummaryRoot = [&](const std::filesystem::path& artifact,
@@ -1064,12 +1065,25 @@ int main(int argc, char **argv) {
       }
       corpus.push_back(std::move(donor));
     }
+    md::DonorIndex donorIndex;
+    status = md::buildDonorIndex(corpus, donorIndex);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
     md::DonorOptions options;
     options.maximumCandidates = leverageCandidates;
-    md::DonorPlan plan;
-    status = md::buildDonorPlan(subject, corpus, impactSymbols.front(), options, plan);
-    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
-    if (json) printDonorJson(plan); else printDonorText(plan);
+    if (json && impactSymbols.size() > 1U) std::cout << "{\"plans\":[";
+    for (std::size_t symbolIndex = 0; symbolIndex < impactSymbols.size(); ++symbolIndex) {
+      md::DonorPlan plan;
+      status = md::queryDonorIndex(subject, donorIndex, impactSymbols[symbolIndex], options, plan);
+      if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+      if (json) {
+        if (impactSymbols.size() > 1U && symbolIndex != 0U) std::cout << ',';
+        printDonorJson(plan, impactSymbols.size() == 1U);
+      } else {
+        if (symbolIndex != 0U) std::cout << "---\n";
+        printDonorText(plan);
+      }
+    }
+    if (json && impactSymbols.size() > 1U) std::cout << "]}\n";
     if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
     return 0;
   }

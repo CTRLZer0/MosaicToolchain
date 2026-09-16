@@ -167,3 +167,7 @@ APK DEX and native ELF members now use independent content-addressed image summa
 ### Weighted donor coverage
 
 `donor-cover` reuses the persistent donor inverted index to choose a small set of images that maximizes weighted subject-API coverage. Strong imports and frequently referenced/runtime-observed APIs receive more weight. Selection is incremental over posting lists: when a donor is chosen, only postings for newly covered tokens have their remaining gain updated. This avoids rescanning the whole corpus for each greedy step and stops early when additional donors provide no new coverage.
+
+### Closure-derived donor coverage
+
+`donor-cover --closure` builds the donor corpus directly from the subject's resolved dependency closure. The root image remains the subject while resolved child images become donor candidates. It uses `InspectionDetail::Summary`, so warm runs reuse query-aware per-image summaries without polluting the full inspection report cache. On the Xcode `swift-frontend` corpus, eight automatically selected closure donors cover roughly 67% of the weighted root import demand while warm execution remains interactive.

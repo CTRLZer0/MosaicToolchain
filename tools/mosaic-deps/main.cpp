@@ -990,7 +990,7 @@ void printUsage() {
                "       mosaic-deps leverage [--json] [--trace FILE] [--support FILE] [--candidates N] [--rerank N] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps critical [--json] --entry SYMBOL [--entry SYMBOL...] [--candidates N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps donors [--json] --symbol SYMBOL [--symbol SYMBOL...] [--candidates N] [--cache DIR] <subject> <donor> [donor...]\n"
-               "       mosaic-deps donor-cover [--json] [--images N] [--cache DIR] <subject> <donor> [donor...]\n"
+               "       mosaic-deps donor-cover [--json] [--closure] [--images N] [--cache DIR] <subject> [donor...]\n"
                "       mosaic-deps prewarm [--json] --trace FILE [--images N] [--budget N] [--coverage FRACTION] [--cache DIR] <artifact>\n"
                "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
                "       common options: --no-cache --cache-stats --jobs N\n"
@@ -1023,6 +1023,7 @@ int main(int argc, char **argv) {
   std::vector<std::string> blockers;
   std::vector<std::string> impactSymbols;
   bool rapidTypeAnalysis = false;
+  bool donorClosure = false;
   std::size_t refinementDepth = 4;
   std::size_t refinementBudget = command == "critical" ? 1000000U : 4096U;
   std::size_t prewarmImages = 8;
@@ -1041,6 +1042,7 @@ int main(int argc, char **argv) {
     else if (arg == "--entry" && command != "inspect" && command != "corpus" && index + 1 < argc) entryPoints.emplace_back(argv[++index]);
     else if (arg == "--support" && command != "inspect" && index + 1 < argc) supportFiles.emplace_back(argv[++index]);
     else if (arg == "--rta" && command != "inspect" && command != "corpus") rapidTypeAnalysis = true;
+    else if (arg == "--closure" && command == "donor-cover") donorClosure = true;
     else if (arg == "--blocker" && command == "refine" && index + 1 < argc) blockers.emplace_back(argv[++index]);
     else if (arg == "--symbol" && (command == "impact" || command == "why" || command == "donors") && index + 1 < argc) impactSymbols.emplace_back(argv[++index]);
     else if (arg == "--depth" && (command == "refine" || command == "impact" || command == "why" || command == "delta" || command == "leverage") && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
@@ -1054,7 +1056,9 @@ int main(int argc, char **argv) {
   }
   if (artifacts.empty() ||
       ((command != "corpus" && command != "donors" && command != "donor-cover") && artifacts.size() != 1) ||
-      ((command == "donors" || command == "donor-cover") && artifacts.size() < 2)) { printUsage(); return 2; }
+      (command == "donors" && artifacts.size() < 2) ||
+      (command == "donor-cover" && donorClosure && artifacts.size() != 1) ||
+      (command == "donor-cover" && !donorClosure && artifacts.size() < 2)) { printUsage(); return 2; }
 
   std::vector<std::string> supportedSymbols;
   for (const auto& supportPath : supportFiles) {
@@ -1098,6 +1102,47 @@ int main(int argc, char **argv) {
                                   report, cacheStats);
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
     if (json) printReportJson(report); else printReportText(report);
+    if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
+    return 0;
+  }
+
+  if (command == "donor-cover" && donorClosure) {
+    md::InspectionRequest closureRequest{artifacts.front()};
+    closureRequest.detail = md::InspectionDetail::Summary;
+    closureRequest.maximumParallelism = maximumParallelism;
+    if (useCache) {
+      closureRequest.incrementalCacheDirectory = cacheDirectory;
+      closureRequest.cacheStats = &cacheStats;
+    }
+    md::InspectionReport closureReport;
+    auto status = engine.inspect(closureRequest, closureReport);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+    if (closureReport.images.empty()) {
+      std::cerr << "mosaic-deps: dependency closure contains no root image\n";
+      return 1;
+    }
+    md::InspectionReport subject;
+    subject.backend = closureReport.backend;
+    subject.root = closureReport.root;
+    subject.images.push_back(closureReport.images.front());
+    std::vector<md::InspectionReport> corpus;
+    corpus.reserve(closureReport.images.size() > 0U ? closureReport.images.size() - 1U : 0U);
+    for (std::size_t i = 1; i < closureReport.images.size(); ++i) {
+      md::InspectionReport donor;
+      donor.backend = closureReport.backend;
+      donor.root = closureReport.images[i].path;
+      donor.images.push_back(closureReport.images[i]);
+      corpus.push_back(std::move(donor));
+    }
+    md::DonorIndex donorIndex;
+    status = md::buildDonorIndex(corpus, donorIndex);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+    md::DonorCoverageOptions coverageOptions;
+    coverageOptions.maximumDonors = prewarmImages;
+    md::DonorCoveragePlan coveragePlan;
+    status = md::buildDonorCoveragePlan(subject, donorIndex, coverageOptions, coveragePlan);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+    if (json) printDonorCoverageJson(coveragePlan); else printDonorCoverageText(coveragePlan);
     if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
     return 0;
   }

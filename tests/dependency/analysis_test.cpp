@@ -160,6 +160,46 @@ int main() {
 
     {
         md::InspectionReport report;
+        report.backend = "numeric-cha-test";
+        md::Image image;
+        image.identity = "root";
+        image.imports = {
+            {"LBase;->foo()V", {}, false, 1, 0},
+            {"LChild;->foo()V", {}, false, 1, 0},
+            {"LOther;->foo()V", {}, false, 1, 0},
+        };
+        image.exports = {{"LBase;->foo()V"}, {"LChild;->foo()V"}, {"LOther;->foo()V"}};
+        image.references = {{"entry", "LBase;->foo()V", md::ReferenceKind::Call, 1, true}};
+        image.typeRelations = {{"LChild;", "LBase;", false}, {"LOther;", "LBase;", false}};
+        image.instantiatedTypes = {"LChild;"};
+        report.images.push_back(std::move(image));
+        const std::vector<std::string> entries{"entry"};
+
+        auto findDemand = [](const md::CombinedSummaryIndex& index, std::string_view symbol) -> const md::DemandSummary* {
+            for (const auto& demand : index.demands) if (demand.symbol == symbol) return &demand;
+            return nullptr;
+        };
+
+        md::CombinedSummaryIndex cha;
+        assert(md::buildCombinedSummaryIndex(report, {}, entries, {}, false, cha));
+        for (const auto* symbol : {"LBase;->foo()V", "LChild;->foo()V", "LOther;->foo()V"}) {
+            const auto* demand = findDemand(cha, symbol);
+            assert(demand && demand->reachableFromEntry && demand->entryDepth == 1U);
+        }
+        const auto* base = findDemand(cha, "LBase;->foo()V");
+        const auto* child = findDemand(cha, "LChild;->foo()V");
+        assert(base && base->directlyReachableFromEntry && base->directEntryDepth == 1U);
+        assert(child && !child->directlyReachableFromEntry);
+
+        md::CombinedSummaryIndex rta;
+        assert(md::buildCombinedSummaryIndex(report, {}, entries, {}, true, rta));
+        assert(findDemand(rta, "LBase;->foo()V")->reachableFromEntry);
+        assert(findDemand(rta, "LChild;->foo()V")->reachableFromEntry);
+        assert(!findDemand(rta, "LOther;->foo()V")->reachableFromEntry);
+    }
+
+    {
+        md::InspectionReport report;
         report.backend = "compact-reference-index-test";
         md::Image image;
         image.identity = "root";

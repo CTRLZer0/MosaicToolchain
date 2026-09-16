@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -57,6 +59,8 @@ struct SummaryCacheStats {
     std::uint64_t fingerprintBytes = 0;
     std::size_t inputValidationHits = 0;
     std::size_t inputValidationMisses = 0;
+    std::size_t workingSetWaits = 0;
+    std::uint64_t peakWorkingSetBytes = 0;
     std::size_t prunedEntries = 0;
     std::uint64_t prunedBytes = 0;
 
@@ -73,6 +77,7 @@ struct SummaryCacheStats {
         fingerprintHintHits += other.fingerprintHintHits; fingerprintHintMisses += other.fingerprintHintMisses;
         fingerprintHashes += other.fingerprintHashes;
         fingerprintBytes += other.fingerprintBytes; inputValidationHits += other.inputValidationHits; inputValidationMisses += other.inputValidationMisses;
+        workingSetWaits += other.workingSetWaits; peakWorkingSetBytes = std::max(peakWorkingSetBytes, other.peakWorkingSetBytes);
         prunedEntries += other.prunedEntries; prunedBytes += other.prunedBytes;
     }
 };

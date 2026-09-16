@@ -8,8 +8,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <fstream>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <numeric>
 #include <thread>
@@ -70,8 +73,79 @@ struct AndroidMemberResult {
     SummaryCacheStats cacheStats;
 };
 
+class WorkingSetLimiter {
+public:
+    explicit WorkingSetLimiter(std::uint64_t budgetBytes)
+        : budgetBytes_(std::max<std::uint64_t>(1U, budgetBytes)) {}
+
+    class Lease {
+    public:
+        Lease(WorkingSetLimiter& owner, std::uint64_t bytes) : owner_(&owner), bytes_(owner.acquire(bytes)) {}
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        Lease(Lease&& other) noexcept : owner_(other.owner_), bytes_(other.bytes_) {
+            other.owner_ = nullptr; other.bytes_ = 0;
+        }
+        Lease& operator=(Lease&&) = delete;
+        ~Lease() { if (owner_ != nullptr) owner_->release(bytes_); }
+    private:
+        WorkingSetLimiter* owner_ = nullptr;
+        std::uint64_t bytes_ = 0;
+    };
+
+    std::size_t waits() const noexcept { return waits_; }
+    std::uint64_t peakBytes() const noexcept { return peakBytes_; }
+
+private:
+    bool canAcquire(std::uint64_t bytes) const noexcept {
+        if (inFlightBytes_ == 0U) return true; // one oversized member may run alone
+        return bytes <= budgetBytes_ && inFlightBytes_ <= budgetBytes_ - bytes;
+    }
+    std::uint64_t acquire(std::uint64_t bytes) {
+        bytes = std::max<std::uint64_t>(1U, bytes);
+        std::unique_lock lock(mutex_);
+        if (!canAcquire(bytes)) {
+            ++waits_;
+            condition_.wait(lock, [&] { return canAcquire(bytes); });
+        }
+        inFlightBytes_ += bytes;
+        peakBytes_ = std::max(peakBytes_, inFlightBytes_);
+        return bytes;
+    }
+    void release(std::uint64_t bytes) noexcept {
+        {
+            std::lock_guard lock(mutex_);
+            inFlightBytes_ -= bytes;
+        }
+        condition_.notify_all();
+    }
+
+    const std::uint64_t budgetBytes_;
+    mutable std::mutex mutex_;
+    std::condition_variable condition_;
+    std::uint64_t inFlightBytes_ = 0;
+    std::uint64_t peakBytes_ = 0;
+    std::size_t waits_ = 0;
+};
+
+std::uint64_t androidWorkingSetBudget(const InspectionRequest& request, std::size_t workers) {
+    if (request.maximumWorkingSetBytes != 0U) return request.maximumWorkingSetBytes;
+    constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+    constexpr std::uint64_t kPerWorker = 64ULL * kMiB;
+    constexpr std::uint64_t kMinimum = 128ULL * kMiB;
+    constexpr std::uint64_t kMaximum = 512ULL * kMiB;
+    return std::clamp<std::uint64_t>(static_cast<std::uint64_t>(workers) * kPerWorker, kMinimum, kMaximum);
+}
+
+std::uint64_t androidMemberWorkingSet(const ZipArchive& archive, const ZipEntry& entry) {
+    std::uint64_t bytes = entry.uncompressedSize;
+    if (!archive.mapped()) bytes += entry.compressedSize;
+    return std::max<std::uint64_t>(1U, bytes);
+}
+
 core::Status inspectAndroidMember(const ZipArchive& archive, const ZipEntry& entry,
                                   const InspectionRequest& request,
+                                  WorkingSetLimiter* workingSetLimiter,
                                   AndroidMemberResult& result) {
     constexpr std::size_t kMaximumDexBytes = 256U * 1024U * 1024U;
     constexpr std::size_t kMaximumElfBytes = 512U * 1024U * 1024U;
@@ -90,6 +164,7 @@ core::Status inspectAndroidMember(const ZipArchive& archive, const ZipEntry& ent
     std::optional<SummaryCache> memberCache;
     if (!request.incrementalCacheDirectory.empty())
         memberCache.emplace(request.incrementalCacheDirectory);
+    std::optional<WorkingSetLimiter::Lease> workingSetLease;
     if (memberCache.has_value()) {
         std::vector<std::byte> compressedStorage;
         std::span<const std::byte> compressed;
@@ -110,9 +185,13 @@ core::Status inspectAndroidMember(const ZipArchive& archive, const ZipEntry& ent
         status = memberCache->loadImageByKey(memberKey, queryKey, image, imageHit, &result.cacheStats);
         if (!status) return status;
         if (imageHit) { result.image = std::move(image); return core::Status::ok(); }
+        if (workingSetLimiter != nullptr)
+            workingSetLease.emplace(*workingSetLimiter, androidMemberWorkingSet(archive, entry));
         status = archive.decode(entry, compressed, maximumBytes, bytes);
         if (!status) { result.failure = Failure{image.path, status.message}; return core::Status::ok(); }
     } else {
+        if (workingSetLimiter != nullptr)
+            workingSetLease.emplace(*workingSetLimiter, androidMemberWorkingSet(archive, entry));
         auto status = archive.read(entry, maximumBytes, bytes);
         if (!status) { result.failure = Failure{image.path, status.message}; return core::Status::ok(); }
     }
@@ -231,9 +310,12 @@ public:
             constexpr std::size_t kMaximumMappedApkBytes = 1024ULL * 1024ULL * 1024ULL;
             (void)archive.mapReadOnly(kMaximumMappedApkBytes);
         }
+        std::unique_ptr<WorkingSetLimiter> workingSetLimiter;
+        if (workers > 1U)
+            workingSetLimiter = std::make_unique<WorkingSetLimiter>(androidWorkingSetBudget(request, workers));
         if (workers == 1U) {
             for (std::size_t i = 0; i < members.size(); ++i)
-                results[i].status = inspectAndroidMember(archive, *members[i], request, results[i]);
+                results[i].status = inspectAndroidMember(archive, *members[i], request, nullptr, results[i]);
         } else {
             // Longest-processing-time first reduces the straggler tail for
             // skewed APKs. Results are still written to original ZIP slots, so
@@ -256,11 +338,17 @@ public:
                         const auto position = cursor.fetch_add(1U, std::memory_order_relaxed);
                         if (position >= workOrder.size()) break;
                         const auto i = workOrder[position];
-                        results[i].status = inspectAndroidMember(archive, *members[i], request, results[i]);
+                        results[i].status = inspectAndroidMember(archive, *members[i], request,
+                                                                 workingSetLimiter.get(), results[i]);
                     }
                 });
             }
             for (auto& thread : threads) thread.join();
+        }
+        if (request.cacheStats != nullptr && workingSetLimiter) {
+            request.cacheStats->workingSetWaits += workingSetLimiter->waits();
+            request.cacheStats->peakWorkingSetBytes =
+                std::max(request.cacheStats->peakWorkingSetBytes, workingSetLimiter->peakBytes());
         }
         for (std::size_t i = 0; i < members.size(); ++i) {
             if (request.cacheStats) request.cacheStats->merge(results[i].cacheStats);

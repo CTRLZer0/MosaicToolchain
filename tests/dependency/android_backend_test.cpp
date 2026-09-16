@@ -182,9 +182,15 @@ int main() {
     // exact normalized image order/content of the serial backend path.
     md::InspectionRequest parallelRequest{path};
     parallelRequest.maximumParallelism = 4U;
+    parallelRequest.maximumWorkingSetBytes = 1U;
+    md::SummaryCacheStats parallelStats;
+    parallelRequest.cacheStats = &parallelStats;
     md::InspectionReport parallelReport;
     status = engine.inspect(parallelRequest, parallelReport);
     assert(status && parallelReport.images.size() == report.images.size());
+    const auto largestMemberBytes = std::max(memberDex().size(), arm64Elf().size() + 1U);
+    assert(parallelStats.peakWorkingSetBytes > 0U);
+    assert(parallelStats.peakWorkingSetBytes <= 2ULL * largestMemberBytes);
     for (std::size_t i = 0; i < report.images.size(); ++i) {
         const auto& serialImage = report.images[i];
         const auto& parallelImage = parallelReport.images[i];

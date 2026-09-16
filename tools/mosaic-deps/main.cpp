@@ -919,10 +919,11 @@ std::filesystem::path defaultCacheDirectory() {
 
 mosaic::core::Status inspectArtifact(md::Engine& engine, const std::filesystem::path& artifact,
                                      bool useCache, const std::filesystem::path& cacheDirectory,
-                                     std::size_t maximumParallelism, md::InspectionReport& report,
-                                     md::SummaryCacheStats& stats) {
+                                     std::size_t maximumParallelism, std::uint64_t maximumWorkingSetBytes,
+                                     md::InspectionReport& report, md::SummaryCacheStats& stats) {
     md::InspectionRequest request{artifact};
     request.maximumParallelism = maximumParallelism;
+    request.maximumWorkingSetBytes = maximumWorkingSetBytes;
     if (!useCache) return engine.inspect(request, report);
     md::SummaryCache cache(cacheDirectory);
     bool hit = false;
@@ -970,6 +971,8 @@ void printCacheStats(const md::SummaryCacheStats& stats, const std::filesystem::
               << " fingerprint-bytes=" << stats.fingerprintBytes
               << " input-validation-hits=" << stats.inputValidationHits
               << " input-validation-misses=" << stats.inputValidationMisses
+              << " working-set-waits=" << stats.workingSetWaits
+              << " peak-working-set-bytes=" << stats.peakWorkingSetBytes
               << " pruned=" << stats.prunedEntries
               << " pruned-bytes=" << stats.prunedBytes << '\n';
 }
@@ -1001,6 +1004,7 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
                                              bool useCache,
                                              const std::filesystem::path& cacheDirectory,
                                              std::size_t maximumParallelism,
+                                             std::uint64_t maximumWorkingSetBytes,
                                              md::SummaryCacheStats& stats,
                                              PlanningBase& out) {
     out = {};
@@ -1032,6 +1036,7 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
             request.cacheStats = &stats;
         }
         request.maximumParallelism = maximumParallelism;
+        request.maximumWorkingSetBytes = maximumWorkingSetBytes;
         request.detail = detail;
         if (detail == md::InspectionDetail::Reachability)
             request.referenceRoots.assign(entryPoints.begin(), entryPoints.end());
@@ -1159,7 +1164,7 @@ void printUsage() {
                "       mosaic-deps gaps [--json] [--clusters N] [--cache DIR] <artifact>\n"
                "       mosaic-deps prewarm [--json] --trace FILE [--images N] [--budget N] [--coverage FRACTION] [--cache DIR] <artifact>\n"
                "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
-               "       common options: --no-cache --cache-stats --jobs N\n"
+               "       common options: --no-cache --cache-stats --jobs N --memory-mib N\n"
                "       mosaic-deps backends\n";
 }
 } // namespace
@@ -1201,6 +1206,7 @@ int main(int argc, char **argv) {
   std::size_t leverageRerank = 128;
   std::size_t gapClusters = 32;
   std::size_t maximumParallelism = 0;
+  std::uint64_t maximumWorkingSetBytes = 0;
   for (int index = 2; index < argc; ++index) {
     const std::string_view arg = argv[index];
     if (arg == "--json" && !json) json = true;
@@ -1208,6 +1214,14 @@ int main(int argc, char **argv) {
     else if (arg == "--cache-stats") showCacheStats = true;
     else if (arg == "--cache" && index + 1 < argc) cacheDirectory = argv[++index];
     else if (arg == "--jobs" && index + 1 < argc) maximumParallelism = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--memory-mib" && index + 1 < argc) {
+      const auto mib = std::stoull(argv[++index]);
+      constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+      if (mib > std::numeric_limits<std::uint64_t>::max() / kMiB) {
+        std::cerr << "mosaic-deps: --memory-mib is too large\n"; return 2;
+      }
+      maximumWorkingSetBytes = static_cast<std::uint64_t>(mib) * kMiB;
+    }
     else if (arg == "--trace" && command != "inspect" && command != "corpus" && index + 1 < argc) tracePath = argv[++index];
     else if (arg == "--entry" && command != "inspect" && command != "corpus" && index + 1 < argc) entryPoints.emplace_back(argv[++index]);
     else if (arg == "--support" && command != "inspect" && index + 1 < argc) supportFiles.emplace_back(argv[++index]);
@@ -1264,7 +1278,7 @@ int main(int argc, char **argv) {
       PlanningBase base;
       auto status = loadOrBuildPlanningBase(engine, artifact, std::span<const std::string>{}, false,
                                             md::InspectionDetail::Summary, useCache, cacheDirectory,
-                                            maximumParallelism, cacheStats, base);
+                                            maximumParallelism, maximumWorkingSetBytes, cacheStats, base);
       if (!status) { std::cerr << "mosaic-deps: " << artifact.string() << ": " << status.message << '\n'; return 1; }
       applyDynamicPlanningFacts(base.state, supportedSymbols, std::span<const md::RuntimeEvidence>{});
       md::materializeIncrementalDemandOrder(base.state);
@@ -1284,7 +1298,7 @@ int main(int argc, char **argv) {
   if (command == "inspect") {
     md::InspectionReport report;
     auto status = inspectArtifact(engine, artifacts.front(), useCache, cacheDirectory, maximumParallelism,
-                                  report, cacheStats);
+                                  maximumWorkingSetBytes, report, cacheStats);
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
     if (json) printReportJson(report); else printReportText(report);
     if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
@@ -1295,6 +1309,7 @@ int main(int argc, char **argv) {
     md::InspectionRequest closureRequest{artifacts.front()};
     closureRequest.detail = md::InspectionDetail::Summary;
     closureRequest.maximumParallelism = maximumParallelism;
+    closureRequest.maximumWorkingSetBytes = maximumWorkingSetBytes;
     if (useCache) {
       closureRequest.incrementalCacheDirectory = cacheDirectory;
       closureRequest.cacheStats = &cacheStats;
@@ -1336,6 +1351,7 @@ int main(int argc, char **argv) {
     md::InspectionRequest closureRequest{artifacts.front()};
     closureRequest.detail = md::InspectionDetail::Summary;
     closureRequest.maximumParallelism = maximumParallelism;
+    closureRequest.maximumWorkingSetBytes = maximumWorkingSetBytes;
     if (useCache) {
       closureRequest.incrementalCacheDirectory = cacheDirectory;
       closureRequest.cacheStats = &cacheStats;
@@ -1396,6 +1412,7 @@ int main(int argc, char **argv) {
       request.rootFingerprintHint = std::move(fingerprintHint);
       request.detail = md::InspectionDetail::Summary;
       request.maximumParallelism = maximumParallelism;
+      request.maximumWorkingSetBytes = maximumWorkingSetBytes;
       if (useCache) {
         request.incrementalCacheDirectory = cacheDirectory;
         request.cacheStats = &cacheStats;
@@ -1524,6 +1541,7 @@ int main(int argc, char **argv) {
     summaryRequest.incrementalCacheDirectory = cacheDirectory;
     summaryRequest.cacheStats = &cacheStats;
     summaryRequest.maximumParallelism = maximumParallelism;
+    summaryRequest.maximumWorkingSetBytes = maximumWorkingSetBytes;
     md::InspectionReport report;
     auto status = engine.inspect(summaryRequest, report);
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
@@ -1545,6 +1563,7 @@ int main(int argc, char **argv) {
       warmRequest.incrementalCacheDirectory = cacheDirectory;
       warmRequest.cacheStats = &cacheStats;
       warmRequest.maximumParallelism = maximumParallelism;
+      warmRequest.maximumWorkingSetBytes = maximumWorkingSetBytes;
       if (selected.path.lexically_normal() != report.root.lexically_normal() &&
           selected.architecture != md::Architecture::Unknown)
         warmRequest.preferredArchitecture = selected.architecture;
@@ -1577,7 +1596,7 @@ int main(int argc, char **argv) {
                                            : md::InspectionDetail::Summary;
   auto status = loadOrBuildPlanningBase(engine, artifacts.front(), entryPoints, rapidTypeAnalysis,
                                         detail, useCache, cacheDirectory, maximumParallelism,
-                                        cacheStats, base);
+                                        maximumWorkingSetBytes, cacheStats, base);
   if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
   if (command == "delta") {
     if (supportFiles.empty() && tracePath.empty()) {

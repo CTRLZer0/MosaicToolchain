@@ -186,3 +186,6 @@ For sufficiently large parallel APK inspections, the ZIP layer may map the archi
 `donor-cover --cost size` uses persisted physical artifact size as a second cost axis, reported in MiB. This is intentionally separate from `api`: API surface approximates semantic porting complexity, while binary size approximates ingestion/storage cost. Virtual members without an independent physical path use a neutral fallback rather than a fabricated size.
 
 Android member workers use longest-processing-time-first scheduling while preserving original ZIP result slots. On a deliberately skewed 124 MiB APK (20 medium ELF members followed by one 42 MiB member), 4-worker no-cache inspection improved from a 0.41 s median to 0.30 s with byte-identical output.
+
+### Memory-aware member scheduling
+`InspectionRequest::maximumWorkingSetBytes` bounds transient Android decode/parse buffers without throttling image-cache hits. The CLI exposes it as `--memory-mib N`; zero uses an automatic per-worker budget. A member larger than the budget may run alone to avoid deadlock/rejecting valid artifacts. Cache stats expose `workingSetWaits` and `peakWorkingSetBytes` for tuning.

@@ -33,6 +33,19 @@ std::string familyOf(std::string_view symbol) {
     return std::string(symbol);
 }
 
+std::string normalizedAPIToken(std::string_view symbol) {
+    if (const auto arrow = symbol.find("->"); arrow != std::string_view::npos)
+        return std::string(symbol.substr(arrow + 2U));
+    constexpr std::string_view objcClass = "_OBJC_CLASS_$_";
+    constexpr std::string_view objcMeta = "_OBJC_METACLASS_$_";
+    constexpr std::string_view objcIvar = "_OBJC_IVAR_$_";
+    if (symbol.starts_with(objcClass)) return "objc-class:" + std::string(symbol.substr(objcClass.size()));
+    if (symbol.starts_with(objcMeta)) return "objc-class:" + std::string(symbol.substr(objcMeta.size()));
+    if (symbol.starts_with(objcIvar)) return "objc-ivar:" + std::string(symbol.substr(objcIvar.size()));
+    if (symbol.size() > 1U && symbol.front() == '_') symbol.remove_prefix(1U);
+    return std::string(symbol);
+}
+
 double priorityFor(const DemandSummary& demand) {
     double score = demand.unresolved ? 500.0 : 0.0;
     score += demand.weakOnly ? 10.0 : 100.0;
@@ -1626,6 +1639,172 @@ core::Status buildCriticalPlan(const IncrementalDemandState& state,
     });
     if (all.size() > options.maximumCandidates) all.resize(options.maximumCandidates);
     out.candidates = std::move(all);
+    return core::Status::ok();
+}
+
+core::Status buildDonorPlan(const InspectionReport& subject,
+                           std::span<const InspectionReport> corpus,
+                           std::string_view symbol,
+                           DonorOptions options,
+                           DonorPlan& out) {
+    out = {};
+    out.symbol = std::string(symbol);
+    if (symbol.empty()) {
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency donor symbol must not be empty");
+    }
+    if (options.maximumCandidates == 0U || options.maximumMatchedSymbols == 0U) {
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency donor budgets must be non-zero");
+    }
+    const auto targetToken = normalizedAPIToken(symbol);
+
+    std::vector<std::string> queryAPI;
+    std::unordered_set<std::string> consumerSet;
+    for (const auto& image : subject.images) {
+        bool consumesTarget = false;
+        for (const auto& imported : image.imports) {
+            if (imported.name == symbol || normalizedAPIToken(imported.name) == targetToken) {
+                consumesTarget = true;
+                break;
+            }
+        }
+        if (!consumesTarget) continue;
+        consumerSet.insert(image.identity);
+        for (const auto& imported : image.imports)
+            if (!imported.name.empty()) queryAPI.push_back(normalizedAPIToken(imported.name));
+    }
+    if (queryAPI.empty() && !subject.images.empty()) {
+        for (const auto& imported : subject.images.front().imports)
+            if (!imported.name.empty()) queryAPI.push_back(normalizedAPIToken(imported.name));
+    }
+    queryAPI.push_back(targetToken);
+    std::sort(queryAPI.begin(), queryAPI.end());
+    queryAPI.erase(std::unique(queryAPI.begin(), queryAPI.end()), queryAPI.end());
+    out.queryAPI = queryAPI;
+    out.consumers.assign(consumerSet.begin(), consumerSet.end());
+    std::sort(out.consumers.begin(), out.consumers.end());
+
+    struct IndexedImage {
+        std::string artifact;
+        const Image* image = nullptr;
+        std::vector<std::string> api;
+        bool exact = false;
+        bool normalized = false;
+    };
+    std::vector<IndexedImage> images;
+    std::unordered_set<std::string> seenImages;
+    for (const auto& report : corpus) {
+        const auto artifact = report.root.lexically_normal().string();
+        for (const auto& image : report.images) {
+            std::string uniqueKey = artifact;
+            uniqueKey.push_back('\x1f');
+            uniqueKey += image.identity;
+            uniqueKey.push_back('\x1f');
+            uniqueKey += image.path.lexically_normal().string();
+            if (!seenImages.insert(std::move(uniqueKey)).second) continue;
+            if (image.exports.empty()) continue;
+            IndexedImage indexed;
+            indexed.artifact = artifact;
+            indexed.image = &image;
+            indexed.api.reserve(image.exports.size());
+            for (const auto& exported : image.exports) {
+                if (exported.name.empty()) continue;
+                indexed.exact = indexed.exact || exported.name == symbol;
+                auto token = normalizedAPIToken(exported.name);
+                indexed.normalized = indexed.normalized || token == targetToken;
+                indexed.api.push_back(std::move(token));
+            }
+            std::sort(indexed.api.begin(), indexed.api.end());
+            indexed.api.erase(std::unique(indexed.api.begin(), indexed.api.end()), indexed.api.end());
+            if (!indexed.api.empty()) images.push_back(std::move(indexed));
+        }
+    }
+    out.corpusImages = images.size();
+    if (images.empty()) return core::Status::ok();
+
+    std::unordered_map<std::string, std::vector<std::uint32_t>> postings;
+    std::size_t postingEntries = 0U;
+    for (const auto& image : images) postingEntries += image.api.size();
+    postings.reserve(std::min<std::size_t>(postingEntries, 1U << 20U));
+    for (std::uint32_t id = 0; id < images.size(); ++id)
+        for (const auto& token : images[id].api) postings[token].push_back(id);
+
+    std::vector<std::size_t> overlap(images.size(), 0U);
+    std::vector<double> weighted(images.size(), 0.0);
+    std::vector<unsigned char> touched(images.size(), 0U);
+    std::vector<std::uint32_t> candidates;
+    for (const auto& token : queryAPI) {
+        const auto found = postings.find(token);
+        if (found == postings.end()) continue;
+        const auto df = found->second.size();
+        const double idf = std::log((static_cast<double>(images.size()) + 1.0) /
+                                    (static_cast<double>(df) + 1.0)) + 1.0;
+        for (const auto id : found->second) {
+            ++out.postingsVisited;
+            ++overlap[id];
+            weighted[id] += idf;
+            if (!touched[id]) { touched[id] = 1U; candidates.push_back(id); }
+        }
+    }
+    for (std::uint32_t id = 0; id < images.size(); ++id) {
+        if ((images[id].exact || images[id].normalized) && !touched[id]) {
+            touched[id] = 1U;
+            candidates.push_back(id);
+        }
+    }
+
+    std::vector<DonorCandidate> ranked;
+    ranked.reserve(candidates.size());
+    for (const auto id : candidates) {
+        const auto& image = images[id];
+        DonorCandidate candidate;
+        candidate.artifact = image.artifact;
+        candidate.image = image.image->identity;
+        candidate.path = image.image->path;
+        candidate.exactSymbol = image.exact;
+        candidate.normalizedSymbol = image.normalized;
+        candidate.sharedAPI = overlap[id];
+        candidate.candidateAPI = image.api.size();
+        candidate.weightedOverlap = weighted[id];
+        const auto unionSize = queryAPI.size() + image.api.size() - overlap[id];
+        candidate.jaccard = unionSize == 0U ? 0.0 :
+            static_cast<double>(overlap[id]) / static_cast<double>(unionSize);
+        candidate.score = (candidate.exactSymbol ? 1000000.0 : 0.0) +
+                          (candidate.normalizedSymbol ? 250000.0 : 0.0) +
+                          100.0 * candidate.weightedOverlap +
+                          1000.0 * candidate.jaccard;
+        ranked.push_back(std::move(candidate));
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const auto& lhs, const auto& rhs) {
+        if (lhs.exactSymbol != rhs.exactSymbol) return lhs.exactSymbol > rhs.exactSymbol;
+        if (lhs.normalizedSymbol != rhs.normalizedSymbol) return lhs.normalizedSymbol > rhs.normalizedSymbol;
+        if (lhs.weightedOverlap != rhs.weightedOverlap) return lhs.weightedOverlap > rhs.weightedOverlap;
+        if (lhs.jaccard != rhs.jaccard) return lhs.jaccard > rhs.jaccard;
+        if (lhs.sharedAPI != rhs.sharedAPI) return lhs.sharedAPI > rhs.sharedAPI;
+        if (lhs.artifact != rhs.artifact) return lhs.artifact < rhs.artifact;
+        return lhs.image < rhs.image;
+    });
+    if (ranked.size() > options.maximumCandidates) ranked.resize(options.maximumCandidates);
+
+    for (auto& candidate : ranked) {
+        const auto foundImage = std::find_if(images.begin(), images.end(), [&](const auto& indexed) {
+            return indexed.artifact == candidate.artifact && indexed.image->identity == candidate.image &&
+                   indexed.image->path == candidate.path;
+        });
+        if (foundImage == images.end()) continue;
+        std::size_t qi = 0U, ci = 0U;
+        while (qi < queryAPI.size() && ci < foundImage->api.size() &&
+               candidate.matchedSymbols.size() < options.maximumMatchedSymbols) {
+            if (queryAPI[qi] < foundImage->api[ci]) ++qi;
+            else if (foundImage->api[ci] < queryAPI[qi]) ++ci;
+            else {
+                candidate.matchedSymbols.push_back(queryAPI[qi]);
+                ++qi; ++ci;
+            }
+        }
+    }
+    out.candidates = std::move(ranked);
     return core::Status::ok();
 }
 

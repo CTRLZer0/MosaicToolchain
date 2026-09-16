@@ -269,6 +269,34 @@ struct CriticalPlan {
     std::size_t iterations = 0;
 };
 
+struct DonorOptions {
+    std::size_t maximumCandidates = 20;
+    std::size_t maximumMatchedSymbols = 16;
+};
+
+struct DonorCandidate {
+    std::string artifact;
+    std::string image;
+    std::filesystem::path path;
+    std::vector<std::string> matchedSymbols;
+    std::size_t sharedAPI = 0;
+    std::size_t candidateAPI = 0;
+    double weightedOverlap = 0.0;
+    double jaccard = 0.0;
+    double score = 0.0;
+    bool exactSymbol = false;
+    bool normalizedSymbol = false;
+};
+
+struct DonorPlan {
+    std::string symbol;
+    std::vector<std::string> consumers;
+    std::vector<std::string> queryAPI;
+    std::vector<DonorCandidate> candidates;
+    std::size_t corpusImages = 0;
+    std::size_t postingsVisited = 0;
+};
+
 struct CorpusMember {
     std::string identity;
     CombinedSummaryIndex summary;
@@ -381,6 +409,11 @@ core::Status buildCriticalPlan(const IncrementalDemandState& state,
                               std::span<const std::string> entryPoints,
                               CriticalOptions options,
                               CriticalPlan& out);
+core::Status buildDonorPlan(const InspectionReport& subject,
+                           std::span<const InspectionReport> corpus,
+                           std::string_view symbol,
+                           DonorOptions options,
+                           DonorPlan& out);
 core::Status buildCorpusPlan(std::span<const CorpusMember> members, CorpusPlan& out);
 
 }  // namespace mosaic::dependency

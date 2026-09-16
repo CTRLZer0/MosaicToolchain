@@ -508,6 +508,67 @@ void printCriticalText(const md::CriticalPlan& plan) {
   }
 }
 
+void printDonorJson(const md::DonorPlan& plan) {
+  std::cout << "{\"symbol\":\"" << jsonEscape(plan.symbol)
+            << "\",\"corpusImages\":" << plan.corpusImages
+            << ",\"postingsVisited\":" << plan.postingsVisited
+            << ",\"consumers\":[";
+  for (std::size_t i = 0; i < plan.consumers.size(); ++i) {
+    if (i) std::cout << ',';
+    std::cout << '"' << jsonEscape(plan.consumers[i]) << '"';
+  }
+  std::cout << "],\"queryAPI\":[";
+  for (std::size_t i = 0; i < plan.queryAPI.size(); ++i) {
+    if (i) std::cout << ',';
+    std::cout << '"' << jsonEscape(plan.queryAPI[i]) << '"';
+  }
+  std::cout << "],\"candidates\":[";
+  for (std::size_t i = 0; i < plan.candidates.size(); ++i) {
+    if (i) std::cout << ',';
+    const auto& c = plan.candidates[i];
+    std::cout << "{\"artifact\":\"" << jsonEscape(c.artifact)
+              << "\",\"image\":\"" << jsonEscape(c.image)
+              << "\",\"path\":\"" << jsonEscape(c.path.string())
+              << "\",\"exactSymbol\":" << (c.exactSymbol ? "true" : "false")
+              << ",\"normalizedSymbol\":" << (c.normalizedSymbol ? "true" : "false")
+              << ",\"sharedAPI\":" << c.sharedAPI
+              << ",\"candidateAPI\":" << c.candidateAPI
+              << ",\"weightedOverlap\":" << c.weightedOverlap
+              << ",\"jaccard\":" << c.jaccard
+              << ",\"score\":" << c.score << ",\"matchedSymbols\":[";
+    for (std::size_t j = 0; j < c.matchedSymbols.size(); ++j) {
+      if (j) std::cout << ',';
+      std::cout << '"' << jsonEscape(c.matchedSymbols[j]) << '"';
+    }
+    std::cout << "]}";
+  }
+  std::cout << "]}\n";
+}
+
+void printDonorText(const md::DonorPlan& plan) {
+  std::cout << "symbol=" << plan.symbol
+            << " consumers=" << plan.consumers.size()
+            << " query-api=" << plan.queryAPI.size()
+            << " corpus-images=" << plan.corpusImages
+            << " postings=" << plan.postingsVisited
+            << " candidates=" << plan.candidates.size() << '\n';
+  for (const auto& c : plan.candidates) {
+    std::cout << c.score
+              << " shared=" << c.sharedAPI << '/' << c.candidateAPI
+              << " jaccard=" << c.jaccard
+              << " weighted=" << c.weightedOverlap
+              << (c.exactSymbol ? " exact" : c.normalizedSymbol ? " normalized" : "")
+              << " artifact=" << c.artifact
+              << " image=" << c.image
+              << " path=" << c.path.string() << '\n';
+    if (!c.matchedSymbols.empty()) {
+      std::cout << "  matched:";
+      for (const auto& matched : c.matchedSymbols) std::cout << ' ' << matched;
+      std::cout << '\n';
+    }
+  }
+}
+
 void printDeltaJson(const md::IncrementalDelta& delta) {
   std::cout << "{\"changedSymbols\":[";
   for (std::size_t i = 0; i < delta.changedSymbols.size(); ++i) {
@@ -858,6 +919,7 @@ void printUsage() {
                "       mosaic-deps delta [--json] [--trace FILE] [--support FILE] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps leverage [--json] [--trace FILE] [--support FILE] [--candidates N] [--rerank N] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps critical [--json] --entry SYMBOL [--entry SYMBOL...] [--candidates N] [--budget N] [--cache DIR] <artifact>\n"
+               "       mosaic-deps donors [--json] --symbol SYMBOL [--candidates N] [--cache DIR] <subject> <donor> [donor...]\n"
                "       mosaic-deps prewarm [--json] --trace FILE [--images N] [--budget N] [--coverage FRACTION] [--cache DIR] <artifact>\n"
                "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
                "       common options: --no-cache --cache-stats --jobs N\n"
@@ -874,7 +936,7 @@ int main(int argc, char **argv) {
   if (argc < 3) { printUsage(); return 2; }
   const std::string_view command = argv[1];
   if (command != "inspect" && command != "plan" && command != "refine" &&
-      command != "impact" && command != "why" && command != "delta" && command != "leverage" && command != "critical" && command != "prewarm" &&
+      command != "impact" && command != "why" && command != "delta" && command != "leverage" && command != "critical" && command != "donors" && command != "prewarm" &&
       command != "corpus") {
     printUsage(); return 2;
   }
@@ -909,17 +971,19 @@ int main(int argc, char **argv) {
     else if (arg == "--support" && command != "inspect" && index + 1 < argc) supportFiles.emplace_back(argv[++index]);
     else if (arg == "--rta" && command != "inspect" && command != "corpus") rapidTypeAnalysis = true;
     else if (arg == "--blocker" && command == "refine" && index + 1 < argc) blockers.emplace_back(argv[++index]);
-    else if (arg == "--symbol" && (command == "impact" || command == "why") && index + 1 < argc) impactSymbols.emplace_back(argv[++index]);
+    else if (arg == "--symbol" && (command == "impact" || command == "why" || command == "donors") && index + 1 < argc) impactSymbols.emplace_back(argv[++index]);
     else if (arg == "--depth" && (command == "refine" || command == "impact" || command == "why" || command == "delta" || command == "leverage") && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--budget" && (command == "refine" || command == "impact" || command == "why" || command == "delta" || command == "leverage" || command == "critical" || command == "prewarm") && index + 1 < argc) refinementBudget = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--images" && command == "prewarm" && index + 1 < argc) prewarmImages = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--coverage" && command == "prewarm" && index + 1 < argc) prewarmCoverage = std::stod(argv[++index]);
-    else if (arg == "--candidates" && (command == "leverage" || command == "critical") && index + 1 < argc) leverageCandidates = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--candidates" && (command == "leverage" || command == "critical" || command == "donors") && index + 1 < argc) leverageCandidates = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--rerank" && command == "leverage" && index + 1 < argc) leverageRerank = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (!arg.empty() && arg.front() == '-') { printUsage(); return 2; }
     else artifacts.emplace_back(argv[index]);
   }
-  if (artifacts.empty() || (command != "corpus" && artifacts.size() != 1)) { printUsage(); return 2; }
+  if (artifacts.empty() ||
+      ((command != "corpus" && command != "donors") && artifacts.size() != 1) ||
+      (command == "donors" && artifacts.size() < 2)) { printUsage(); return 2; }
 
   std::vector<std::string> supportedSymbols;
   for (const auto& supportPath : supportFiles) {
@@ -963,6 +1027,49 @@ int main(int argc, char **argv) {
                                   report, cacheStats);
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
     if (json) printReportJson(report); else printReportText(report);
+    if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
+    return 0;
+  }
+
+  if (command == "donors") {
+    if (impactSymbols.size() != 1U) {
+      std::cerr << "mosaic-deps: donors requires exactly one --symbol\n";
+      return 2;
+    }
+    auto inspectSummaryRoot = [&](const std::filesystem::path& artifact,
+                                  md::InspectionReport& report) -> mosaic::core::Status {
+      md::InspectionRequest request{artifact, false};
+      request.detail = md::InspectionDetail::Summary;
+      request.maximumParallelism = maximumParallelism;
+      if (useCache) {
+        request.incrementalCacheDirectory = cacheDirectory;
+        request.cacheStats = &cacheStats;
+      }
+      return engine.inspect(request, report);
+    };
+    md::InspectionReport subject;
+    auto status = inspectSummaryRoot(artifacts.front(), subject);
+    if (!status) {
+      std::cerr << "mosaic-deps: " << artifacts.front().string() << ": " << status.message << '\n';
+      return 1;
+    }
+    std::vector<md::InspectionReport> corpus;
+    corpus.reserve(artifacts.size() - 1U);
+    for (std::size_t i = 1; i < artifacts.size(); ++i) {
+      md::InspectionReport donor;
+      status = inspectSummaryRoot(artifacts[i], donor);
+      if (!status) {
+        std::cerr << "mosaic-deps: " << artifacts[i].string() << ": " << status.message << '\n';
+        return 1;
+      }
+      corpus.push_back(std::move(donor));
+    }
+    md::DonorOptions options;
+    options.maximumCandidates = leverageCandidates;
+    md::DonorPlan plan;
+    status = md::buildDonorPlan(subject, corpus, impactSymbols.front(), options, plan);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+    if (json) printDonorJson(plan); else printDonorText(plan);
     if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
     return 0;
   }

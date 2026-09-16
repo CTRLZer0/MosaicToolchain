@@ -131,3 +131,11 @@ Projection v2 hashes each dependency/import/export/reference/type record once in
 ### Entry-gated reachability analysis
 
 The combined summary no longer constructs temporary direct/CHA call graphs, subtype tables or RTA reachability when a query has no entry points. Reference edges are still retained in the persistent compact graph for `refine`, `impact` and differential queries. On the development `swift-frontend` workload this reduced the report-to-state cold rebuild from roughly 6.9 s to 5.3 s with identical refinement output; `_main` entry-point output remains byte-identical to the previous reachability/full baselines.
+
+### Semantic donor discovery
+
+`mosaic-deps donors` treats compatibility work as a sparse API-set search rather than byte-level fuzzy matching. The subject's consumer API context is normalized across binary families (for example Mach-O `_foo` and ELF `foo`, plus owner-qualified method tails) and queried against an inverted export index.
+
+Candidate generation is exact over posting lists. Rare shared API tokens receive higher IDF-like weight, then candidates are reranked with exact overlap and Jaccard similarity. Exact symbol matches and normalized cross-platform matches are reported separately, so tooling can distinguish direct implementations from likely semantic donors.
+
+The CLI accepts one subject plus an explicit donor corpus and inspects each artifact in Summary/root-only mode, allowing existing per-image caches to make repeated searches cheap. On the development Xcode corpus, querying `swift-frontend` for `_swift_retain` ranks `libswiftCore.dylib` first with an exact match and hundreds of shared normalized API tokens; the warm search completes in a few hundredths of a second.

@@ -382,5 +382,61 @@ int main() {
                            [](const auto& candidate) { return candidate.componentSize == 2U; }));
     }
 
+    {
+        md::InspectionReport subject;
+        subject.root = "/tmp/subject";
+        md::Image consumer;
+        consumer.identity = "consumer";
+        consumer.imports = {{"_foo", {}, false, 8, 0},
+                            {"_bar", {}, false, 4, 0},
+                            {"_baz", {}, false, 2, 0}};
+        subject.images.push_back(std::move(consumer));
+
+        md::InspectionReport exactDonor;
+        exactDonor.root = "/tmp/exact";
+        md::Image exactImage;
+        exactImage.identity = "exact";
+        exactImage.path = "/tmp/exact.dylib";
+        exactImage.exports = {{"_foo"}, {"_bar"}, {"_baz"}, {"_extra"}};
+        exactDonor.images.push_back(std::move(exactImage));
+
+        md::InspectionReport weakDonor;
+        weakDonor.root = "/tmp/weak";
+        md::Image weakImage;
+        weakImage.identity = "weak";
+        weakImage.path = "/tmp/weak.dylib";
+        weakImage.exports = {{"_foo"}, {"_unrelated"}};
+        weakDonor.images.push_back(std::move(weakImage));
+
+        md::InspectionReport normalizedDonor;
+        normalizedDonor.root = "/tmp/normalized";
+        md::Image normalizedImage;
+        normalizedImage.identity = "normalized";
+        normalizedImage.path = "/tmp/libnormalized.so";
+        normalizedImage.exports = {{"foo"}, {"bar"}, {"baz"}};
+        normalizedDonor.images.push_back(std::move(normalizedImage));
+
+        const std::vector<md::InspectionReport> corpus{exactDonor, weakDonor, normalizedDonor};
+        md::DonorOptions options;
+        options.maximumCandidates = 3;
+        md::DonorPlan donors;
+        assert(md::buildDonorPlan(subject, corpus, "_foo", options, donors));
+        assert(donors.symbol == "_foo");
+        assert(donors.consumers == std::vector<std::string>{"consumer"});
+        assert(donors.corpusImages == 3U);
+        assert(donors.candidates.size() == 3U);
+        assert(donors.candidates[0].artifact == "/tmp/exact");
+        assert(donors.candidates[0].exactSymbol);
+        assert(donors.candidates[0].sharedAPI == 3U);
+        assert(donors.candidates[0].matchedSymbols ==
+               std::vector<std::string>({"bar", "baz", "foo"}));
+        assert(donors.candidates[1].artifact == "/tmp/weak");
+        assert(donors.candidates[1].exactSymbol);
+        assert(donors.candidates[1].sharedAPI == 1U);
+        assert(donors.candidates[2].artifact == "/tmp/normalized");
+        assert(!donors.candidates[2].exactSymbol && donors.candidates[2].normalizedSymbol);
+        assert(donors.candidates[2].sharedAPI == 3U);
+    }
+
     return 0;
 }

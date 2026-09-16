@@ -159,3 +159,7 @@ The donor cache has a two-level layout: immutable per-artifact L1 shards plus a 
 ### Prevalidated artifact fingerprint hints
 
 Higher-level orchestrators that already resolved a root content key can attach that key together with the exact stat witness to an inspection request. The Mach-O backend accepts the hint only while the current root size/mtime still matches; stale hints fall back to normal strong fingerprinting. In the copied Xcode donor corpus this reduced cold full-content fingerprints from nine to five, and a one-donor incremental rebuild from two hashes to one, without changing ranking output.
+
+### Android APK member summaries
+
+APK DEX and native ELF members now use independent content-addressed image summaries. The ZIP layer separates compressed reads from decode/inflate, so the backend hashes the compressed member once, checks the member image cache before decompression, and reuses the same compressed buffer on a miss. Changing one member therefore leaves unchanged `classes*.dex`/`.so` images green across APK revisions. The ZIP reader also bounds compressed allocation separately from uncompressed size. The synthetic APK regression verifies a warm 2/2 member hit and then a one-member rewrite producing exactly one hit plus one miss/store.

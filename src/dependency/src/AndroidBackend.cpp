@@ -4,8 +4,11 @@
 #include "android/ElfImage.h"
 #include "android/ZipArchive.h"
 
+#include <mosaic/dependency/SummaryCache.h>
+
 #include <algorithm>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -40,6 +43,16 @@ std::optional<Architecture> abiFromEntry(std::string_view name) {
 }
 std::filesystem::path memberPath(const std::filesystem::path& apk, std::string_view entry) {
     return std::filesystem::path(apk.string() + "!/" + std::string(entry));
+}
+std::size_t compressedLimit(std::size_t maximumBytes) {
+    constexpr std::size_t allowance = 1024U * 1024U;
+    return maximumBytes > std::numeric_limits<std::size_t>::max() - allowance
+        ? std::numeric_limits<std::size_t>::max()
+        : maximumBytes + allowance;
+}
+std::string memberQueryKey(const ZipEntry& entry, bool dex) {
+    return std::string("android-member-v1;kind=") + (dex ? "dex" : "elf") +
+           ";method=" + std::to_string(entry.compressionMethod);
 }
 std::string_view importOwner(std::string_view symbol) {
     const auto arrow = symbol.find("->");
@@ -90,22 +103,57 @@ public:
 
         constexpr std::size_t kMaximumDexBytes = 256U * 1024U * 1024U;
         constexpr std::size_t kMaximumElfBytes = 512U * 1024U * 1024U;
+        std::optional<SummaryCache> memberCache;
+        if (!request.incrementalCacheDirectory.empty())
+            memberCache.emplace(request.incrementalCacheDirectory);
         for (const auto& entry : archive.entries()) {
             const auto abi = abiFromEntry(entry.name);
             if (!isDexName(entry.name) && !abi) continue;
             if (report.images.size() >= request.maximumImages)
                 return core::Status::error(core::StatusCode::ResourceExhausted,
                                            "Android dependency closure exceeded maximumImages");
-            std::vector<std::byte> bytes;
-            status = archive.read(entry, isDexName(entry.name) ? kMaximumDexBytes : kMaximumElfBytes, bytes);
-            if (!status) {
-                report.failures.push_back({memberPath(request.root, entry.name), status.message});
-                continue;
-            }
+            const bool dexMember = isDexName(entry.name);
+            const std::size_t maximumBytes = dexMember ? kMaximumDexBytes : kMaximumElfBytes;
             Image image;
             image.path = memberPath(request.root, entry.name);
             image.identity = entry.name;
-            if (isDexName(entry.name)) {
+            std::vector<std::byte> bytes;
+            std::string memberKey;
+            std::string queryKey;
+            if (memberCache.has_value()) {
+                std::vector<std::byte> compressed;
+                status = archive.readCompressed(entry, compressedLimit(maximumBytes), compressed);
+                if (!status) {
+                    report.failures.push_back({image.path, status.message});
+                    continue;
+                }
+                status = SummaryCache::contentKey(image.path, std::span<const std::byte>(compressed), memberKey);
+                if (!status) {
+                    report.failures.push_back({image.path, status.message});
+                    continue;
+                }
+                if (request.cacheStats) {
+                    ++request.cacheStats->fingerprintHashes;
+                    request.cacheStats->fingerprintBytes += compressed.size();
+                }
+                queryKey = memberQueryKey(entry, dexMember);
+                bool imageHit = false;
+                status = memberCache->loadImageByKey(memberKey, queryKey, image, imageHit, request.cacheStats);
+                if (!status) return status;
+                if (imageHit) {
+                    report.images.front().dependencies.push_back({entry.name, false});
+                    report.images.push_back(std::move(image));
+                    continue;
+                }
+                status = archive.decode(entry, compressed, maximumBytes, bytes);
+            } else {
+                status = archive.read(entry, maximumBytes, bytes);
+            }
+            if (!status) {
+                report.failures.push_back({image.path, status.message});
+                continue;
+            }
+            if (dexMember) {
                 if (bytes.size() < 8 || std::to_integer<std::uint8_t>(bytes[0]) != 'd' ||
                     std::to_integer<std::uint8_t>(bytes[1]) != 'e' ||
                     std::to_integer<std::uint8_t>(bytes[2]) != 'x' ||
@@ -161,6 +209,8 @@ public:
                 image.imports = std::move(elf.imports);
                 image.exports = std::move(elf.exports);
             }
+            if (memberCache.has_value() && !memberKey.empty())
+                (void)memberCache->storeImageByKey(memberKey, queryKey, image, request.cacheStats);
             report.images.front().dependencies.push_back({entry.name, false});
             report.images.push_back(std::move(image));
         }

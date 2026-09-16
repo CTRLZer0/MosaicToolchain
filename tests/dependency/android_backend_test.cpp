@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include <mosaic/dependency/SummaryCache.h>
+
 namespace md = mosaic::dependency;
 namespace {
 
@@ -90,11 +92,13 @@ std::vector<std::uint8_t> memberDex() {
     return out;
 }
 struct Member { std::string name; std::vector<std::uint8_t> bytes; std::uint32_t crc = 0, offset = 0; };
-std::filesystem::path writeApk(const std::filesystem::path& path) {
+std::filesystem::path writeApk(const std::filesystem::path& path, bool mutateElf = false) {
+    auto elf = arm64Elf();
+    if (mutateElf) elf.push_back(0U);
     std::vector<Member> members{
         {"AndroidManifest.xml", {1,2,3,4}},
         {"classes.dex", memberDex()},
-        {"lib/arm64-v8a/libfoo.so", arm64Elf()},
+        {"lib/arm64-v8a/libfoo.so", std::move(elf)},
     };
     std::vector<std::uint8_t> zip;
     for (auto& m : members) {
@@ -145,8 +149,38 @@ int main() {
     assert(hasImport("Landroid/view/View;->ALPHA:I"));
     const auto* elf = image(report, "lib/arm64-v8a/libfoo.so"); assert(elf && elf->target.architecture == md::Architecture::Arm64);
     assert(elf->dependencies.size() == 1 && elf->dependencies[0].name == "libc.so");
+
+    const auto cacheDirectory = std::filesystem::path(path.string() + ".cache");
+    md::InspectionRequest cachedRequest{path};
+    cachedRequest.incrementalCacheDirectory = cacheDirectory;
+    md::SummaryCacheStats cacheStats;
+    cachedRequest.cacheStats = &cacheStats;
+    md::InspectionReport cached;
+    status = engine.inspect(cachedRequest, cached);
+    assert(status && cached.images.size() == 3U);
+    assert(cacheStats.imageHits == 0U && cacheStats.imageMisses == 2U &&
+           cacheStats.imageStores == 2U);
+
+    cacheStats = {}; cached = {};
+    status = engine.inspect(cachedRequest, cached);
+    assert(status && cached.images.size() == 3U);
+    assert(cacheStats.imageHits == 2U && cacheStats.imageMisses == 0U &&
+           cacheStats.imageStores == 0U);
+
+    writeApk(path, true);
+    cacheStats = {}; cached = {};
+    status = engine.inspect(cachedRequest, cached);
+    assert(status && cached.images.size() == 3U);
+    assert(cacheStats.imageHits == 1U && cacheStats.imageMisses == 1U &&
+           cacheStats.imageStores == 1U);
+    const auto* changedDex = image(cached, "classes.dex");
+    const auto* changedElf = image(cached, "lib/arm64-v8a/libfoo.so");
+    assert(changedDex && changedElf);
+    assert(changedElf->dependencies.size() == 1U && changedElf->dependencies[0].name == "libc.so");
     md::InspectionReport rootOnly; status = engine.inspect({path, false}, rootOnly);
     assert(status && rootOnly.images.size() == 1);
     std::filesystem::remove(path);
+    std::error_code cleanupError;
+    std::filesystem::remove_all(cacheDirectory, cleanupError);
     return 0;
 }

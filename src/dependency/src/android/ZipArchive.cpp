@@ -111,11 +111,12 @@ const ZipEntry* ZipArchive::find(std::string_view name) const noexcept {
     return it == entries_.end() ? nullptr : &*it;
 }
 
-core::Status ZipArchive::read(const ZipEntry& entry, std::size_t maximumBytes,
-                              std::vector<std::byte>& out) const {
+core::Status ZipArchive::readCompressed(const ZipEntry& entry, std::size_t maximumBytes,
+                                        std::vector<std::byte>& out) const {
     out.clear();
-    if (entry.uncompressedSize > maximumBytes)
-        return core::Status::error(core::StatusCode::ResourceExhausted, "APK entry exceeds configured uncompressed limit");
+    if (entry.compressedSize > maximumBytes)
+        return core::Status::error(core::StatusCode::ResourceExhausted,
+                                   "APK entry exceeds configured compressed limit");
     std::ifstream input(path_, std::ios::binary);
     if (!input) return core::Status::error(core::StatusCode::NotFound, "APK archive could not be reopened");
     std::array<std::byte, 30> local{};
@@ -126,18 +127,31 @@ core::Status ZipArchive::read(const ZipEntry& entry, std::size_t maximumBytes,
     const std::uint16_t nameLength = u16(local, 26);
     const std::uint16_t extraLength = u16(local, 28);
     const std::uint64_t dataOffset = static_cast<std::uint64_t>(entry.localHeaderOffset) + 30ULL + nameLength + extraLength;
-    std::vector<std::byte> compressed(entry.compressedSize);
+    out.resize(entry.compressedSize);
     input.seekg(static_cast<std::streamoff>(dataOffset), std::ios::beg);
-    input.read(reinterpret_cast<char*>(compressed.data()), static_cast<std::streamsize>(compressed.size()));
-    if (static_cast<std::size_t>(input.gcount()) != compressed.size()) return invalid("APK compressed entry data is truncated");
+    input.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    if (static_cast<std::size_t>(input.gcount()) != out.size()) {
+        out.clear();
+        return invalid("APK compressed entry data is truncated");
+    }
+    return core::Status::ok();
+}
 
+core::Status ZipArchive::decode(const ZipEntry& entry, std::span<const std::byte> compressed,
+                                std::size_t maximumBytes, std::vector<std::byte>& out) const {
+    out.clear();
+    if (entry.uncompressedSize > maximumBytes)
+        return core::Status::error(core::StatusCode::ResourceExhausted,
+                                   "APK entry exceeds configured uncompressed limit");
+    if (compressed.size() != entry.compressedSize)
+        return invalid("APK compressed entry size does not match central directory");
     if (entry.compressionMethod == 0) {
         if (entry.compressedSize != entry.uncompressedSize) return invalid("stored ZIP entry has mismatched sizes");
-        out = std::move(compressed);
+        out.assign(compressed.begin(), compressed.end());
     } else if (entry.compressionMethod == 8) {
         out.resize(entry.uncompressedSize);
         z_stream stream{};
-        stream.next_in = reinterpret_cast<Bytef*>(compressed.data());
+        stream.next_in = reinterpret_cast<Bytef*>(const_cast<std::byte*>(compressed.data()));
         stream.avail_in = static_cast<uInt>(compressed.size());
         stream.next_out = reinterpret_cast<Bytef*>(out.data());
         stream.avail_out = static_cast<uInt>(out.size());
@@ -154,6 +168,18 @@ core::Status ZipArchive::read(const ZipEntry& entry, std::size_t maximumBytes,
     const auto crc = static_cast<std::uint32_t>(::crc32(0L, reinterpret_cast<const Bytef*>(out.data()), static_cast<uInt>(out.size())));
     if (crc != entry.crc32) { out.clear(); return invalid("APK entry CRC32 does not match central directory"); }
     return core::Status::ok();
+}
+
+core::Status ZipArchive::read(const ZipEntry& entry, std::size_t maximumBytes,
+                              std::vector<std::byte>& out) const {
+    constexpr std::size_t kCompressionOverheadAllowance = 1024U * 1024U;
+    const std::size_t compressedLimit = maximumBytes > std::numeric_limits<std::size_t>::max() - kCompressionOverheadAllowance
+        ? std::numeric_limits<std::size_t>::max()
+        : maximumBytes + kCompressionOverheadAllowance;
+    std::vector<std::byte> compressed;
+    auto status = readCompressed(entry, compressedLimit, compressed);
+    if (!status) return status;
+    return decode(entry, compressed, maximumBytes, out);
 }
 
 }  // namespace mosaic::dependency::android_detail

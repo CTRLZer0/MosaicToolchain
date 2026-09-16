@@ -22,6 +22,10 @@ struct ZipEntry {
 class ZipArchive {
 public:
     static core::Status open(const std::filesystem::path& path, ZipArchive& out);
+    core::Status readCompressed(const ZipEntry& entry, std::size_t maximumBytes,
+                                std::vector<std::byte>& out) const;
+    core::Status decode(const ZipEntry& entry, std::span<const std::byte> compressed,
+                        std::size_t maximumBytes, std::vector<std::byte>& out) const;
     core::Status read(const ZipEntry& entry, std::size_t maximumBytes,
                       std::vector<std::byte>& out) const;
     const std::vector<ZipEntry>& entries() const noexcept { return entries_; }

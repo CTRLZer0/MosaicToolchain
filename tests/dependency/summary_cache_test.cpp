@@ -85,6 +85,49 @@ int main() {
     assert(imageSummary.build.variants[0].sdk.major == 15U);
     assert(!imageSummary.importsComplete && imageSummary.importDiagnostic == image.importDiagnostic);
 
+    // Donor indexes are immutable corpus objects keyed independently of donor
+    // argument order. A corrupted persisted index must become a safe miss.
+    md::DonorIndex donorIndex;
+    md::DonorIndexedImage donorImage;
+    donorImage.artifact = "/tmp/provider";
+    donorImage.image = "libProvider";
+    donorImage.path = "/tmp/libProvider.dylib";
+    donorImage.api = {"bar", "foo"};
+    donorImage.exactSymbols = {"_bar", "_foo"};
+    donorIndex.images.push_back(donorImage);
+    donorIndex.postings["bar"] = {0U};
+    donorIndex.postings["foo"] = {0U};
+    donorIndex.postingEntries = 2U;
+    const std::vector<std::string> donorKeysA{"key-b", "key-a"};
+    const std::vector<std::string> donorKeysB{"key-a", "key-b"};
+    const auto donorCorpusKey = md::SummaryCache::donorCorpusKey(donorKeysA);
+    assert(donorCorpusKey == md::SummaryCache::donorCorpusKey(donorKeysB));
+    assert(cache.storeDonorIndexByKey(donorCorpusKey, donorIndex, &stats));
+    md::DonorIndex restoredDonorIndex;
+    bool donorHit = false;
+    assert(cache.loadDonorIndexByKey(donorCorpusKey, restoredDonorIndex, donorHit, &stats));
+    assert(donorHit && stats.donorIndexHits == 1U && stats.donorIndexStores == 1U);
+    assert(restoredDonorIndex.images.size() == 1U);
+    assert(restoredDonorIndex.images[0].api == donorImage.api);
+    assert(restoredDonorIndex.images[0].exactSymbols == donorImage.exactSymbols);
+    assert(restoredDonorIndex.postings.at("foo") == std::vector<std::uint32_t>{0U});
+    assert(restoredDonorIndex.postingEntries == 2U);
+    const auto donorPath = cache.directory() / "donors" / (donorCorpusKey + ".mdonor");
+    {
+        std::fstream donorFile(donorPath, std::ios::binary | std::ios::in | std::ios::out);
+        assert(donorFile);
+        donorFile.seekg(0, std::ios::end);
+        const auto donorSize = donorFile.tellg();
+        assert(donorSize > 16);
+        donorFile.seekg(donorSize / 2);
+        char byte = 0; donorFile.read(&byte, 1); assert(donorFile);
+        byte ^= 0x5a; donorFile.seekp(donorSize / 2); donorFile.write(&byte, 1); assert(donorFile);
+    }
+    restoredDonorIndex = {}; donorHit = true;
+    assert(cache.loadDonorIndexByKey(donorCorpusKey, restoredDonorIndex, donorHit, &stats));
+    assert(!donorHit && stats.donorIndexMisses >= 1U);
+    assert(!std::filesystem::exists(donorPath));
+
     std::string artifactKey;
     assert(md::SummaryCache::contentKey(artifact, artifactKey));
     const std::string fixtureBytes = "mosaic-cache-fixture-v1";

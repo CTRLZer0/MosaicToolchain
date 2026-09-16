@@ -23,6 +23,7 @@ constexpr std::array<char, 8> kFingerprintMagic{{'M','D','F','P','0','0','0','2'
 constexpr std::array<char, 8> kAnalysisMagic{{'M','D','P','L','A','N','0','3'}};
 constexpr std::array<char, 8> kStateMagic{{'M','D','S','T','A','T','0','5'}};
 constexpr std::array<char, 8> kGraphMagic{{'M','D','G','R','A','F','0','1'}};
+constexpr std::array<char, 8> kDonorMagic{{'M','D','O','N','R','0','0','1'}};
 constexpr std::string_view kSalt = "mosaic-dependency-summary-v7-image-summaries-v1";
 constexpr std::uint32_t kMaximumCollection = 16U * 1024U * 1024U;
 constexpr std::uint32_t kMaximumString = 64U * 1024U * 1024U;
@@ -600,6 +601,61 @@ std::filesystem::path semanticStateCachePath(const std::filesystem::path& direct
 std::filesystem::path inputManifestPath(const std::filesystem::path& directory, std::string_view artifactKey) {
     return directory/(std::string(artifactKey)+".mddeps");
 }
+std::filesystem::path donorIndexCachePath(const std::filesystem::path& directory, std::string_view corpusKey) {
+    return directory/"donors"/(std::string(corpusKey)+".mdonor");
+}
+
+core::Status serializeDonorIndex(const std::filesystem::path& path, const DonorIndex& index) {
+    Writer w(path); if (!w.good()) return ioError("cannot create donor index cache entry");
+    w.bytes(kDonorMagic.data(), kDonorMagic.size());
+    w.count(index.images);
+    for (const auto& image : index.images) {
+        w.string(image.artifact); w.string(image.image); w.string(image.path.string());
+        w.count(image.api); for (const auto& token : image.api) w.string(token);
+        w.count(image.exactSymbols); for (const auto& symbol : image.exactSymbols) w.string(symbol);
+    }
+    std::vector<std::string_view> tokens; tokens.reserve(index.postings.size());
+    for (const auto& [token, _] : index.postings) tokens.emplace_back(token);
+    std::sort(tokens.begin(), tokens.end());
+    w.count(tokens);
+    for (const auto token : tokens) {
+        w.string(token);
+        const auto& ids = index.postings.at(std::string(token));
+        w.count(ids);
+        for (const auto id : ids) w.u32(id);
+    }
+    w.u64(index.postingEntries);
+    return w.close() ? core::Status::ok() : ioError("failed writing donor index cache entry");
+}
+
+core::Status deserializeDonorIndex(const std::filesystem::path& path, DonorIndex& index) {
+    Reader r(path); if (!r.good()) return core::Status::error(core::StatusCode::NotFound, "donor index cache entry not found");
+    std::array<char,8> magic{}; std::uint32_t count=0;
+    if (!r.bytes(magic.data(),magic.size()) || magic != kDonorMagic || !r.count(count))
+        return invalid("donor index cache body is malformed");
+    index={}; index.images.resize(count);
+    for (auto& image : index.images) {
+        std::string pathText;
+        if (!r.string(image.artifact)||!r.string(image.image)||!r.string(pathText)) return invalid("donor image cache body is malformed");
+        image.path=pathText;
+        std::uint32_t n=0; if(!r.count(n)) return invalid("donor api cache body is malformed"); image.api.resize(n);
+        for(auto& token:image.api) if(!r.string(token)) return invalid("donor api token is malformed");
+        if(!r.count(n)) return invalid("donor exact-symbol cache body is malformed"); image.exactSymbols.resize(n);
+        for(auto& symbol:image.exactSymbols) if(!r.string(symbol)) return invalid("donor exact symbol is malformed");
+    }
+    if(!r.count(count)) return invalid("donor postings cache body is malformed");
+    index.postings.reserve(count);
+    for(std::uint32_t i=0;i<count;++i){ std::string token; std::vector<std::uint32_t> ids;
+        std::uint32_t n=0;
+        if(!r.string(token)||!r.count(n)) return invalid("donor posting is malformed");
+        ids.resize(n);
+        for(auto& id:ids) if(!r.u32(id)||id>=index.images.size()) return invalid("donor posting image id is invalid");
+        index.postings.emplace(std::move(token),std::move(ids));
+    }
+    std::uint64_t entries=0; if(!r.u64(entries)) return invalid("donor posting count is malformed");
+    index.postingEntries=static_cast<std::size_t>(entries);
+    return core::Status::ok();
+}
 
 std::filesystem::path normalizedAbsolutePath(const std::filesystem::path& path) {
     std::error_code ec;
@@ -975,10 +1031,41 @@ core::Status SummaryCache::storeSemanticState(std::string_view semanticKey, std:
     if(stats)++stats->semanticStateStores;return core::Status::ok();
 }
 
+std::string SummaryCache::donorCorpusKey(std::span<const std::string> artifactKeys) {
+    std::vector<std::string_view> keys; keys.reserve(artifactKeys.size());
+    for (const auto& key : artifactKeys) keys.emplace_back(key);
+    std::sort(keys.begin(), keys.end());
+    std::string joined;
+    for(const auto key:keys){ joined.push_back('\n'); joined+=std::to_string(key.size()); joined.push_back(':'); joined.append(key); }
+    const auto bytes = std::as_bytes(std::span<const char>(joined.data(), joined.size()));
+    std::string strongKey;
+    const auto status = detail::fingerprintBytes({}, bytes, "mosaic-donor-corpus-v1", false, strongKey);
+    return status ? strongKey : queryFingerprint(joined);
+}
+
+core::Status SummaryCache::loadDonorIndexByKey(std::string_view corpusKey, DonorIndex& index, bool& hit,
+                                                SummaryCacheStats* stats) const {
+    hit=false; const auto path=donorIndexCachePath(directory_,corpusKey);
+    std::error_code ec; if(!std::filesystem::is_regular_file(path,ec)||ec){if(stats)++stats->donorIndexMisses;return core::Status::ok();}
+    auto status=deserializeDonorIndex(path,index); if(!status){std::filesystem::remove(path,ec);if(stats)++stats->donorIndexMisses;return core::Status::ok();}
+    hit=true;if(stats)++stats->donorIndexHits;return core::Status::ok();
+}
+
+core::Status SummaryCache::storeDonorIndexByKey(std::string_view corpusKey, const DonorIndex& index,
+                                                 SummaryCacheStats* stats) const {
+    const auto finalPath=donorIndexCachePath(directory_,corpusKey); std::error_code ec;
+    std::filesystem::create_directories(finalPath.parent_path(),ec); if(ec)return ioError("cannot create donor index cache directory");
+    const auto temp=finalPath.string()+".tmp."+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    auto status=serializeDonorIndex(temp,index); if(!status){std::filesystem::remove(temp,ec);return status;}
+    std::filesystem::remove(finalPath,ec); ec.clear(); std::filesystem::rename(temp,finalPath,ec);
+    if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish donor index cache entry");}
+    if(stats)++stats->donorIndexStores; return core::Status::ok();
+}
+
 core::Status SummaryCache::prune(const SummaryCachePolicy& policy, SummaryCacheStats* stats) const {
     std::error_code ec;if(!std::filesystem::exists(directory_,ec))return core::Status::ok();
     struct Entry{std::filesystem::path path;std::uint64_t size;std::filesystem::file_time_type time;};std::vector<Entry> entries;std::uint64_t total=0;const auto now=std::filesystem::file_time_type::clock::now();
-    for(std::filesystem::recursive_directory_iterator it(directory_,ec),end;!ec&&it!=end;it.increment(ec)){if(!it->is_regular_file(ec))continue;const auto ext=it->path().extension();if(ext!=".mdsum"&&ext!=".mdplan"&&ext!=".mdstate"&&ext!=".mddeps"&&ext!=".mdfp"&&ext!=".mdimage"&&ext!=".mdgraph")continue;const auto size=static_cast<std::uint64_t>(it->file_size(ec));if(ec){ec.clear();continue;}const auto time=it->last_write_time(ec);if(ec){ec.clear();continue;}const auto age=now>=time?std::chrono::duration_cast<std::chrono::seconds>(now-time).count():0;if(policy.maximumAgeSeconds!=0&&static_cast<std::uint64_t>(age)>policy.maximumAgeSeconds){std::filesystem::remove(it->path(),ec);if(!ec&&stats){++stats->prunedEntries;stats->prunedBytes+=size;}ec.clear();continue;}entries.push_back({it->path(),size,time});total+=size;}
+    for(std::filesystem::recursive_directory_iterator it(directory_,ec),end;!ec&&it!=end;it.increment(ec)){if(!it->is_regular_file(ec))continue;const auto ext=it->path().extension();if(ext!=".mdsum"&&ext!=".mdplan"&&ext!=".mdstate"&&ext!=".mddeps"&&ext!=".mdfp"&&ext!=".mdimage"&&ext!=".mdgraph"&&ext!=".mdonor")continue;const auto size=static_cast<std::uint64_t>(it->file_size(ec));if(ec){ec.clear();continue;}const auto time=it->last_write_time(ec);if(ec){ec.clear();continue;}const auto age=now>=time?std::chrono::duration_cast<std::chrono::seconds>(now-time).count():0;if(policy.maximumAgeSeconds!=0&&static_cast<std::uint64_t>(age)>policy.maximumAgeSeconds){std::filesystem::remove(it->path(),ec);if(!ec&&stats){++stats->prunedEntries;stats->prunedBytes+=size;}ec.clear();continue;}entries.push_back({it->path(),size,time});total+=size;}
     if(ec)return ioError("cannot scan dependency summary cache");std::sort(entries.begin(),entries.end(),[](const auto& x,const auto& y){return x.time<y.time;});std::size_t cursor=0;
     while(cursor<entries.size()&&((policy.maximumEntries!=0&&entries.size()-cursor>policy.maximumEntries)||(policy.maximumBytes!=0&&total>policy.maximumBytes))){const auto& entry=entries[cursor++];std::filesystem::remove(entry.path,ec);if(!ec){total-=std::min(total,entry.size);if(stats){++stats->prunedEntries;stats->prunedBytes+=entry.size;}}ec.clear();}return core::Status::ok();
 }

@@ -147,3 +147,7 @@ Donor corpus construction is separated from donor queries through `DonorIndex`. 
 On a synthetic development benchmark with 400 donor images and 100,000 export postings, rebuilding the corpus for 50 queries took about 3.17 s. Building one resident index took about 62 ms and the same 50 queries about 41 ms total, while producing the same posting traversal results. This is the intended integration path for long-lived Mosaic Studio sessions.
 
 `mosaic-deps donors` can also accept multiple `--symbol` values. The explicit donor corpus is indexed once per invocation and every requested gap reuses the same postings. On the development Xcode corpus, four Swift runtime gaps completed in about 0.09 s in one warm batch versus roughly 0.26 s as four separate warm processes, with `libswiftCore.dylib` ranked first for each query.
+
+### Persistent donor corpus indexes
+
+Donor corpora can now be stored as immutable `.mdonor` indexes keyed by a domain-separated SHA-256 digest of the donor artifact content keys. A warm process validates only artifact witnesses/content keys, then loads the posting lists directly without re-inspecting donor images. On the Xcode Swift donor corpus used during development, the first build took about 2.75 s while the next process completed in about 0.03 s with `donor-index-hits=1`, zero donor image misses/stores, and identical ranking output. Corrupted `.mdonor` objects are discarded as cache misses and the format participates in normal cache pruning.

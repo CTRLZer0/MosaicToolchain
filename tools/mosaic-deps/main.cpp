@@ -731,6 +731,9 @@ void printCacheStats(const md::SummaryCacheStats& stats, const std::filesystem::
               << " image-hits=" << stats.imageHits
               << " image-misses=" << stats.imageMisses
               << " image-stores=" << stats.imageStores
+              << " donor-index-hits=" << stats.donorIndexHits
+              << " donor-index-misses=" << stats.donorIndexMisses
+              << " donor-index-stores=" << stats.donorIndexStores
               << " fingerprint-metadata-hits=" << stats.fingerprintMetadataHits
               << " fingerprint-hashes=" << stats.fingerprintHashes
               << " fingerprint-bytes=" << stats.fingerprintBytes
@@ -1054,20 +1057,46 @@ int main(int argc, char **argv) {
       std::cerr << "mosaic-deps: " << artifacts.front().string() << ": " << status.message << '\n';
       return 1;
     }
-    std::vector<md::InspectionReport> corpus;
-    corpus.reserve(artifacts.size() - 1U);
-    for (std::size_t i = 1; i < artifacts.size(); ++i) {
-      md::InspectionReport donor;
-      status = inspectSummaryRoot(artifacts[i], donor);
-      if (!status) {
-        std::cerr << "mosaic-deps: " << artifacts[i].string() << ": " << status.message << '\n';
-        return 1;
-      }
-      corpus.push_back(std::move(donor));
-    }
     md::DonorIndex donorIndex;
-    status = md::buildDonorIndex(corpus, donorIndex);
-    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+    bool donorIndexHit = false;
+    std::string donorCorpusKey;
+    if (useCache) {
+      md::SummaryCache donorCache(cacheDirectory);
+      std::vector<std::string> donorArtifactKeys;
+      donorArtifactKeys.reserve(artifacts.size() - 1U);
+      for (std::size_t i = 1; i < artifacts.size(); ++i) {
+        std::string artifactKey; bool metadataHit = false;
+        status = donorCache.resolveContentKey(artifacts[i], artifactKey, metadataHit, &cacheStats);
+        if (!status) {
+          std::cerr << "mosaic-deps: " << artifacts[i].string() << ": " << status.message << '\n';
+          return 1;
+        }
+        donorArtifactKeys.push_back(std::move(artifactKey));
+      }
+      donorCorpusKey = md::SummaryCache::donorCorpusKey(donorArtifactKeys);
+      status = donorCache.loadDonorIndexByKey(donorCorpusKey, donorIndex, donorIndexHit, &cacheStats);
+      if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+    }
+    if (!donorIndexHit) {
+      std::vector<md::InspectionReport> corpus;
+      corpus.reserve(artifacts.size() - 1U);
+      for (std::size_t i = 1; i < artifacts.size(); ++i) {
+        md::InspectionReport donor;
+        status = inspectSummaryRoot(artifacts[i], donor);
+        if (!status) {
+          std::cerr << "mosaic-deps: " << artifacts[i].string() << ": " << status.message << '\n';
+          return 1;
+        }
+        corpus.push_back(std::move(donor));
+      }
+      status = md::buildDonorIndex(corpus, donorIndex);
+      if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+      if (useCache) {
+        md::SummaryCache donorCache(cacheDirectory);
+        status = donorCache.storeDonorIndexByKey(donorCorpusKey, donorIndex, &cacheStats);
+        if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+      }
+    }
     md::DonorOptions options;
     options.maximumCandidates = leverageCandidates;
     if (json && impactSymbols.size() > 1U) std::cout << "{\"plans\":[";

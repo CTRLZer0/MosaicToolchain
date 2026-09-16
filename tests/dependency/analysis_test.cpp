@@ -268,6 +268,24 @@ int main() {
         assert(compactImpact.consumers == legacyImpact.consumers);
         assert(compactImpact.nodes.size() == 4U);
         assert(compactImpact.nodes.size() == legacyImpact.nodes.size());
+
+        const std::vector<std::string> whyEntries{"D"};
+        md::WhyOptions whyOptions;
+        whyOptions.maximumDepth = 4U;
+        whyOptions.maximumEdges = 32U;
+        md::WhyPlan compactWhy;
+        md::WhyPlan legacyWhy;
+        assert(md::buildWhyPlan(indexed, whyEntries, "C", whyOptions, compactWhy));
+        assert(md::buildWhyPlan(legacy, whyEntries, "C", whyOptions, legacyWhy));
+        assert(compactWhy.found && legacyWhy.found);
+        assert(compactWhy.path == legacyWhy.path);
+        assert((compactWhy.path == std::vector<std::string>{"D", "A", "C"}));
+        assert(compactWhy.traversedEdges == legacyWhy.traversedEdges);
+
+        whyOptions.maximumDepth = 1U;
+        md::WhyPlan limitedWhy;
+        assert(md::buildWhyPlan(indexed, whyEntries, "C", whyOptions, limitedWhy));
+        assert(!limitedWhy.found && limitedWhy.truncated);
         for (std::size_t i = 0; i < compactImpact.nodes.size(); ++i) {
             assert(compactImpact.nodes[i].symbol == legacyImpact.nodes[i].symbol);
             assert(compactImpact.nodes[i].distance == legacyImpact.nodes[i].distance);

@@ -927,6 +927,144 @@ core::Status buildImpactPlan(const IncrementalDemandState& state,
     return core::Status::ok();
 }
 
+core::Status buildWhyPlan(const IncrementalDemandState& state,
+                          std::span<const std::string> entryPoints,
+                          std::string_view target,
+                          WhyOptions options,
+                          WhyPlan& out) {
+    out = {};
+    out.target = std::string(target);
+    if (target.empty()) {
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency why target must not be empty");
+    }
+    if (entryPoints.empty()) {
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency why requires at least one entry point");
+    }
+    if (options.maximumEdges == 0U) {
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency why edge budget must be non-zero");
+    }
+
+    if (const auto demand = state.symbolIndex.find(out.target); demand != state.symbolIndex.end()) {
+        const auto& summary = state.index.demands[demand->second];
+        out.staticReferences = summary.staticReferences;
+        out.actionable = summary.actionable;
+        out.consumers = summary.consumers;
+    }
+
+    std::unordered_set<std::string_view> entries;
+    entries.reserve(entryPoints.size());
+    for (const auto& entry : entryPoints) if (!entry.empty()) entries.insert(entry);
+    if (entries.empty()) {
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency why requires a non-empty entry point");
+    }
+    if (entries.contains(target)) {
+        out.path.push_back(out.target);
+        out.found = true;
+        return core::Status::ok();
+    }
+
+    const auto& compact = state.referenceIndex;
+    const bool compactReady = compact.reverseOffsets.size() == compact.symbolCount() + 1U;
+    if (compactReady) {
+        using SymbolID = CompactReferenceIndex::SymbolID;
+        const auto targetID = compact.findSymbol(target);
+        if (!targetID.has_value()) return core::Status::ok();
+
+        std::vector<unsigned char> entryMask(compact.symbolCount(), 0U);
+        for (const auto entry : entries) {
+            const auto id = compact.findSymbol(entry);
+            if (id.has_value()) entryMask[*id] = 1U;
+        }
+        std::vector<std::size_t> depth(compact.symbolCount(), kUnreachable);
+        std::vector<SymbolID> nextTowardTarget(compact.symbolCount(), CompactReferenceIndex::invalidSymbol);
+        std::queue<SymbolID> pending;
+        depth[*targetID] = 0U;
+        pending.push(*targetID);
+        SymbolID reachedEntry = CompactReferenceIndex::invalidSymbol;
+
+        while (!pending.empty() && reachedEntry == CompactReferenceIndex::invalidSymbol) {
+            const auto current = pending.front(); pending.pop();
+            if (depth[current] >= options.maximumDepth) {
+                if (compact.reverseOffsets[current] != compact.reverseOffsets[current + 1U]) out.truncated = true;
+                continue;
+            }
+            for (std::uint32_t edge = compact.reverseOffsets[current];
+                 edge < compact.reverseOffsets[current + 1U]; ++edge) {
+                if (out.traversedEdges >= options.maximumEdges) {
+                    out.truncated = true;
+                    pending = {};
+                    break;
+                }
+                ++out.traversedEdges;
+                const auto caller = compact.reverseTargets[edge];
+                if (depth[caller] != kUnreachable) continue;
+                depth[caller] = depth[current] + 1U;
+                nextTowardTarget[caller] = current;
+                if (entryMask[caller]) {
+                    reachedEntry = caller;
+                    break;
+                }
+                pending.push(caller);
+            }
+        }
+        if (reachedEntry == CompactReferenceIndex::invalidSymbol) return core::Status::ok();
+
+        for (auto current = reachedEntry; current != CompactReferenceIndex::invalidSymbol;
+             current = nextTowardTarget[current]) {
+            out.path.emplace_back(compact.symbol(current));
+            if (current == *targetID) break;
+        }
+        out.found = !out.path.empty() && out.path.back() == target;
+        return core::Status::ok();
+    }
+
+    std::queue<std::pair<std::string, std::size_t>> pending;
+    std::unordered_map<std::string, std::string> nextTowardTarget;
+    std::unordered_map<std::string, std::size_t> depth;
+    depth.emplace(out.target, 0U);
+    pending.emplace(out.target, 0U);
+    std::string reachedEntry;
+    while (!pending.empty() && reachedEntry.empty()) {
+        auto [current, currentDepth] = std::move(pending.front()); pending.pop();
+        const auto callers = state.reverseReferences.find(current);
+        if (currentDepth >= options.maximumDepth) {
+            if (callers != state.reverseReferences.end() && !callers->second.empty()) out.truncated = true;
+            continue;
+        }
+        if (callers == state.reverseReferences.end()) continue;
+        for (const auto& caller : callers->second) {
+            if (out.traversedEdges >= options.maximumEdges) {
+                out.truncated = true;
+                pending = {};
+                break;
+            }
+            ++out.traversedEdges;
+            if (depth.contains(caller)) continue;
+            depth.emplace(caller, currentDepth + 1U);
+            nextTowardTarget.emplace(caller, current);
+            if (entries.contains(caller)) {
+                reachedEntry = caller;
+                break;
+            }
+            pending.emplace(caller, currentDepth + 1U);
+        }
+    }
+    if (reachedEntry.empty()) return core::Status::ok();
+    for (std::string current = reachedEntry; !current.empty();) {
+        out.path.push_back(current);
+        if (current == out.target) break;
+        const auto next = nextTowardTarget.find(current);
+        if (next == nextTowardTarget.end()) break;
+        current = next->second;
+    }
+    out.found = !out.path.empty() && out.path.back() == out.target;
+    return core::Status::ok();
+}
+
 core::Status buildIncrementalDelta(const IncrementalDemandState& state,
                                    std::span<const std::string> changedSymbols,
                                    ImpactOptions options,

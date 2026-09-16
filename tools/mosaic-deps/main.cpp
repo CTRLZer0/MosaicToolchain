@@ -363,6 +363,44 @@ void printImpactText(const md::ImpactPlan& plan) {
   }
 }
 
+void printWhyJson(const md::WhyPlan& plan) {
+  std::cout << "{\"target\":\"" << jsonEscape(plan.target)
+            << "\",\"found\":" << (plan.found ? "true" : "false")
+            << ",\"actionable\":" << (plan.actionable ? "true" : "false")
+            << ",\"staticReferences\":" << plan.staticReferences
+            << ",\"traversedEdges\":" << plan.traversedEdges
+            << ",\"truncated\":" << (plan.truncated ? "true" : "false")
+            << ",\"path\":[";
+  for (std::size_t i = 0; i < plan.path.size(); ++i) {
+    if (i) std::cout << ',';
+    std::cout << '"' << jsonEscape(plan.path[i]) << '"';
+  }
+  std::cout << "],\"consumers\":[";
+  for (std::size_t i = 0; i < plan.consumers.size(); ++i) {
+    if (i) std::cout << ',';
+    std::cout << '"' << jsonEscape(plan.consumers[i]) << '"';
+  }
+  std::cout << "]}\n";
+}
+
+void printWhyText(const md::WhyPlan& plan) {
+  std::cout << "target=" << plan.target
+            << " found=" << (plan.found ? "yes" : "no")
+            << " actionable=" << (plan.actionable ? "yes" : "no")
+            << " refs=" << plan.staticReferences
+            << " edges=" << plan.traversedEdges
+            << " truncated=" << (plan.truncated ? "yes" : "no") << '\n';
+  if (!plan.path.empty()) {
+    std::cout << "path:\n";
+    for (std::size_t i = 0; i < plan.path.size(); ++i)
+      std::cout << "  " << i << ": " << plan.path[i] << '\n';
+  }
+  if (!plan.consumers.empty()) {
+    std::cout << "consumers:\n";
+    for (const auto& consumer : plan.consumers) std::cout << "  " << consumer << '\n';
+  }
+}
+
 void printLeverageJson(const md::LeveragePlan& plan) {
   std::cout << "{\"graphSymbols\":" << plan.graphSymbols
             << ",\"graphEdges\":" << plan.graphEdges
@@ -755,6 +793,7 @@ void printUsage() {
                "       mosaic-deps plan [--json] [--trace FILE] [--entry SYMBOL] [--support FILE] [--rta] <artifact>\n"
                "       mosaic-deps refine [--json] --blocker SYMBOL [--blocker SYMBOL...] [--trace FILE] [--entry SYMBOL] [--support FILE] [--rta] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps impact [--json] --symbol SYMBOL [--symbol SYMBOL...] [--trace FILE] [--support FILE] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
+               "       mosaic-deps why [--json] --entry SYMBOL [--entry SYMBOL...] --symbol SYMBOL [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps delta [--json] [--trace FILE] [--support FILE] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps leverage [--json] [--trace FILE] [--support FILE] [--candidates N] [--rerank N] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps prewarm [--json] --trace FILE [--images N] [--budget N] [--coverage FRACTION] [--cache DIR] <artifact>\n"
@@ -773,7 +812,7 @@ int main(int argc, char **argv) {
   if (argc < 3) { printUsage(); return 2; }
   const std::string_view command = argv[1];
   if (command != "inspect" && command != "plan" && command != "refine" &&
-      command != "impact" && command != "delta" && command != "leverage" && command != "prewarm" &&
+      command != "impact" && command != "why" && command != "delta" && command != "leverage" && command != "prewarm" &&
       command != "corpus") {
     printUsage(); return 2;
   }
@@ -808,9 +847,9 @@ int main(int argc, char **argv) {
     else if (arg == "--support" && command != "inspect" && index + 1 < argc) supportFiles.emplace_back(argv[++index]);
     else if (arg == "--rta" && command != "inspect" && command != "corpus") rapidTypeAnalysis = true;
     else if (arg == "--blocker" && command == "refine" && index + 1 < argc) blockers.emplace_back(argv[++index]);
-    else if (arg == "--symbol" && command == "impact" && index + 1 < argc) impactSymbols.emplace_back(argv[++index]);
-    else if (arg == "--depth" && (command == "refine" || command == "impact" || command == "delta" || command == "leverage") && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
-    else if (arg == "--budget" && (command == "refine" || command == "impact" || command == "delta" || command == "leverage" || command == "prewarm") && index + 1 < argc) refinementBudget = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--symbol" && (command == "impact" || command == "why") && index + 1 < argc) impactSymbols.emplace_back(argv[++index]);
+    else if (arg == "--depth" && (command == "refine" || command == "impact" || command == "why" || command == "delta" || command == "leverage") && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--budget" && (command == "refine" || command == "impact" || command == "why" || command == "delta" || command == "leverage" || command == "prewarm") && index + 1 < argc) refinementBudget = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--images" && command == "prewarm" && index + 1 < argc) prewarmImages = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--coverage" && command == "prewarm" && index + 1 < argc) prewarmCoverage = std::stod(argv[++index]);
     else if (arg == "--candidates" && command == "leverage" && index + 1 < argc) leverageCandidates = static_cast<std::size_t>(std::stoull(argv[++index]));
@@ -917,8 +956,14 @@ int main(int argc, char **argv) {
     return 0;
   }
 
+  if (command == "why") {
+    if (entryPoints.empty()) { std::cerr << "mosaic-deps: why requires at least one --entry\n"; return 2; }
+    if (impactSymbols.size() != 1U) { std::cerr << "mosaic-deps: why requires exactly one --symbol\n"; return 2; }
+  }
+
   PlanningBase base;
-  const auto detail = (command == "refine" || command == "impact" || command == "delta" || command == "leverage")
+  const auto detail = command == "why" ? md::InspectionDetail::Full
+                    : (command == "refine" || command == "impact" || command == "delta" || command == "leverage")
                           ? md::InspectionDetail::Full
                     : !entryPoints.empty() ? md::InspectionDetail::Reachability
                                            : md::InspectionDetail::Summary;
@@ -954,6 +999,14 @@ int main(int argc, char **argv) {
     status = md::buildRefinementPlan(base.state, blockers, options, refinement);
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
     if (json) printRefinementJson(refinement); else printRefinementText(refinement);
+  } else if (command == "why") {
+    md::WhyOptions options;
+    options.maximumDepth = refinementDepth;
+    options.maximumEdges = refinementBudget;
+    md::WhyPlan why;
+    status = md::buildWhyPlan(base.state, entryPoints, impactSymbols.front(), options, why);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+    if (json) printWhyJson(why); else printWhyText(why);
   } else if (command == "leverage") {
     md::LeverageOptions options;
     options.maximumCandidates = leverageCandidates;

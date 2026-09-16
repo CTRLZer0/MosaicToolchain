@@ -163,6 +163,23 @@ struct ImpactPlan {
     bool truncated = false;
 };
 
+
+struct WhyOptions {
+    std::size_t maximumDepth = 64;
+    std::size_t maximumEdges = 65536;
+};
+
+struct WhyPlan {
+    std::string target;
+    std::vector<std::string> path;
+    std::vector<std::string> consumers;
+    std::uint64_t staticReferences = 0;
+    std::size_t traversedEdges = 0;
+    bool actionable = false;
+    bool found = false;
+    bool truncated = false;
+};
+
 // A differential update records only facts that changed in this iteration, then
 // propagates that delta through the reverse reference graph. Consumers can use
 // this to invalidate UI/query results without recomputing the full plan.
@@ -311,6 +328,11 @@ core::Status buildImpactPlan(const IncrementalDemandState& state,
                              std::span<const std::string> symbols,
                              ImpactOptions options,
                              ImpactPlan& out);
+core::Status buildWhyPlan(const IncrementalDemandState& state,
+                          std::span<const std::string> entryPoints,
+                          std::string_view target,
+                          WhyOptions options,
+                          WhyPlan& out);
 core::Status buildIncrementalDelta(const IncrementalDemandState& state,
                                   std::span<const std::string> changedSymbols,
                                   ImpactOptions options,

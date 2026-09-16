@@ -517,6 +517,17 @@ int main() {
         assert(coveragePlan.selections[1].artifact == "/tmp/coverage-b");
         assert(coveragePlan.selections[1].newlyCovered == 2U);
         assert(coveragePlan.selections[1].cumulativeCoverage > 0.999);
+
+        md::DonorCoverageOptions targetCoverageOptions;
+        targetCoverageOptions.maximumDonors = 2U;
+        targetCoverageOptions.targetCoverage = 0.70;
+        md::DonorCoveragePlan targetCoveragePlan;
+        assert(md::buildDonorCoveragePlan(coverageSubject, coverageIndex,
+                                          targetCoverageOptions, targetCoveragePlan));
+        assert(targetCoveragePlan.selections.size() == 1U);
+        assert(targetCoveragePlan.coveredSymbols == 2U);
+        assert(targetCoveragePlan.selections[0].artifact == "/tmp/coverage-a");
+        assert(targetCoveragePlan.selections[0].cumulativeCoverage >= 0.70);
     }
 
     return 0;

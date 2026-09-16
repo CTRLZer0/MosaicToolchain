@@ -1838,9 +1838,10 @@ core::Status buildDonorCoveragePlan(const InspectionReport& subject,
                                    DonorCoveragePlan& out) {
     out = {};
     out.corpusImages = index.images.size();
-    if (options.maximumDonors == 0U || options.maximumReportedSymbols == 0U)
+    if (options.maximumDonors == 0U || options.maximumReportedSymbols == 0U ||
+        !(options.targetCoverage > 0.0 && options.targetCoverage <= 1.0))
         return core::Status::error(core::StatusCode::InvalidArgument,
-                                   "Dependency donor coverage budgets must be non-zero");
+                                   "Dependency donor coverage budgets/target are invalid");
 
     std::unordered_map<std::string, double> weights;
     for (const auto& image : subject.images) {
@@ -1911,6 +1912,8 @@ core::Status buildDonorCoveragePlan(const InspectionReport& subject,
         out.coveredWeight += selection.newlyCoveredWeight;
         selection.cumulativeCoverage = out.totalWeight == 0.0 ? 0.0 : out.coveredWeight / out.totalWeight;
         out.selections.push_back(std::move(selection));
+        if (out.totalWeight != 0.0 && out.coveredWeight / out.totalWeight >= options.targetCoverage)
+            break;
     }
     out.coveredSymbols = covered.size();
     for (const auto& [token, _] : weights)

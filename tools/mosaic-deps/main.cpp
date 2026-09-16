@@ -990,7 +990,7 @@ void printUsage() {
                "       mosaic-deps leverage [--json] [--trace FILE] [--support FILE] [--candidates N] [--rerank N] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps critical [--json] --entry SYMBOL [--entry SYMBOL...] [--candidates N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps donors [--json] --symbol SYMBOL [--symbol SYMBOL...] [--candidates N] [--cache DIR] <subject> <donor> [donor...]\n"
-               "       mosaic-deps donor-cover [--json] [--closure] [--images N] [--cache DIR] <subject> [donor...]\n"
+               "       mosaic-deps donor-cover [--json] [--closure] [--images N] [--coverage FRACTION] [--cache DIR] <subject> [donor...]\n"
                "       mosaic-deps prewarm [--json] --trace FILE [--images N] [--budget N] [--coverage FRACTION] [--cache DIR] <artifact>\n"
                "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
                "       common options: --no-cache --cache-stats --jobs N\n"
@@ -1027,7 +1027,7 @@ int main(int argc, char **argv) {
   std::size_t refinementDepth = 4;
   std::size_t refinementBudget = command == "critical" ? 1000000U : 4096U;
   std::size_t prewarmImages = 8;
-  double prewarmCoverage = 0.95;
+  double coverageTarget = command == "donor-cover" ? 1.0 : 0.95;
   std::size_t leverageCandidates = 20;
   std::size_t leverageRerank = 128;
   std::size_t maximumParallelism = 0;
@@ -1048,7 +1048,7 @@ int main(int argc, char **argv) {
     else if (arg == "--depth" && (command == "refine" || command == "impact" || command == "why" || command == "delta" || command == "leverage") && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--budget" && (command == "refine" || command == "impact" || command == "why" || command == "delta" || command == "leverage" || command == "critical" || command == "prewarm") && index + 1 < argc) refinementBudget = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--images" && (command == "prewarm" || command == "donor-cover") && index + 1 < argc) prewarmImages = static_cast<std::size_t>(std::stoull(argv[++index]));
-    else if (arg == "--coverage" && command == "prewarm" && index + 1 < argc) prewarmCoverage = std::stod(argv[++index]);
+    else if (arg == "--coverage" && (command == "prewarm" || command == "donor-cover") && index + 1 < argc) coverageTarget = std::stod(argv[++index]);
     else if (arg == "--candidates" && (command == "leverage" || command == "critical" || command == "donors") && index + 1 < argc) leverageCandidates = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--rerank" && command == "leverage" && index + 1 < argc) leverageRerank = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (!arg.empty() && arg.front() == '-') { printUsage(); return 2; }
@@ -1139,6 +1139,7 @@ int main(int argc, char **argv) {
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
     md::DonorCoverageOptions coverageOptions;
     coverageOptions.maximumDonors = prewarmImages;
+    coverageOptions.targetCoverage = coverageTarget;
     md::DonorCoveragePlan coveragePlan;
     status = md::buildDonorCoveragePlan(subject, donorIndex, coverageOptions, coveragePlan);
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
@@ -1242,6 +1243,7 @@ int main(int argc, char **argv) {
     if (command == "donor-cover") {
       md::DonorCoverageOptions coverageOptions;
       coverageOptions.maximumDonors = prewarmImages;
+      coverageOptions.targetCoverage = coverageTarget;
       md::DonorCoveragePlan coveragePlan;
       status = md::buildDonorCoveragePlan(subject, donorIndex, coverageOptions, coveragePlan);
       if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
@@ -1292,7 +1294,7 @@ int main(int argc, char **argv) {
     md::PrewarmOptions options;
     options.maximumImages = prewarmImages;
     options.maximumSymbols = refinementBudget;
-    options.hitCoverage = prewarmCoverage;
+    options.hitCoverage = coverageTarget;
     md::PrewarmPlan plan;
     status = md::buildPrewarmPlan(report, evidence, options, plan);
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }

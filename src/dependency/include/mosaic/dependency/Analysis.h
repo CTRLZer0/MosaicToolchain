@@ -314,6 +314,7 @@ struct DonorIndex {
 struct DonorCoverageOptions {
     std::size_t maximumDonors = 8;
     std::size_t maximumReportedSymbols = 64;
+    double targetCoverage = 1.0;
 };
 
 struct DonorCoverageSelection {

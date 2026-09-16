@@ -132,14 +132,21 @@ core::Status buildProjectionKeys(const InspectionReport& report, ProjectionKeys&
         });
 
         references.add(image->referencesComplete);
-        addCanonicalDigests(references, "reference-record", image->references,
-                            [](StableFingerprint& fp, const ReferenceEdge& edge) {
-            fp.add(edge.from);
-            fp.add(edge.to);
-            fp.add(edge.kind);
-            fp.add(static_cast<std::uint64_t>(edge.count));
-            fp.add(edge.dynamicDispatch);
-        });
+        std::vector<std::array<std::uint64_t, 2>> referenceDigests;
+        referenceDigests.reserve(imageReferenceCount(*image));
+        for (std::size_t referenceIndex = 0; referenceIndex < imageReferenceCount(*image); ++referenceIndex) {
+            const auto edge = imageReferenceAt(*image, referenceIndex);
+            StableFingerprint item("reference-record");
+            item.add(edge.from);
+            item.add(edge.to);
+            item.add(edge.kind);
+            item.add(static_cast<std::uint64_t>(edge.count));
+            item.add(edge.dynamicDispatch);
+            referenceDigests.push_back(item.words());
+        }
+        std::sort(referenceDigests.begin(), referenceDigests.end());
+        references.add(static_cast<std::uint64_t>(referenceDigests.size()));
+        for (const auto& digest : referenceDigests) { references.add(digest[0]); references.add(digest[1]); }
 
         addCanonicalDigests(types, "type-relation-record", image->typeRelations,
                             [](StableFingerprint& fp, const TypeRelation& relation) {

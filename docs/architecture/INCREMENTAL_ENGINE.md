@@ -74,6 +74,21 @@ remain a construction/fallback surface for source compatibility, but cached stat
 the primary representation. This makes graph queries suitable for long-lived Studio sessions and also reduces
 multi-process CLI state load cost.
 
+### Compact per-image reference projections
+
+Full per-image summaries use a dual reference representation. Public/default inspection still materializes
+`ReferenceEdge` strings, while incremental planning can request compact-only images backed by one symbol blob,
+numeric offsets and fixed-size edge records. Projection hashing, CHA/RTA and global CSR construction consume a
+non-owning reference view, so planning no longer reconstructs repeated `from`/`to` strings merely to intern them
+again. The `.mdimage` schema is versioned independently (`MDIMG004`) and bulk-transfers edge records through
+the compressed stream. Planning persists per-image summaries plus the observed-input manifest rather than
+duplicating the Full graph in the monolithic report cache.
+
+On the development Xcode `swift-frontend` Full refinement workload, the compact planning path reduced first-run
+latency from roughly 8.66 s to 7.44 s, peak RSS from about 782 MB to 738 MB, and cache footprint from roughly
+28.36 MB to 11.15 MB while preserving byte-identical output. Default `inspect --json` remains byte-identical
+across no-cache, cold-cache and warm-cache runs.
+
 ### Reverse impact queries
 
 The compact reference index also supports reverse-impact traversal. `mosaic-deps impact`

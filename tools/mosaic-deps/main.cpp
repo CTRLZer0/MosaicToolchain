@@ -1031,6 +1031,7 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
     }
     if (!reportHit) {
         md::InspectionRequest request{artifact};
+        request.materializeReferenceStrings = false;
         if (useCache) {
             request.incrementalCacheDirectory = cacheDirectory;
             request.cacheStats = &stats;
@@ -1043,10 +1044,10 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
         status = engine.inspect(request, report);
         if (!status) return status;
         if (useCache) {
-            if (detail == md::InspectionDetail::Full)
-                (void)cache.storeByKey(artifactKey, report, &stats);
-            else
-                (void)cache.storeInputsByKey(artifactKey, report, &stats);
+            // Planning persists per-image summaries plus the input manifest; the
+            // monolithic Full report duplicates the same reference graph and is
+            // not part of the warm state path.
+            (void)cache.storeInputsByKey(artifactKey, report, &stats);
         }
     }
 

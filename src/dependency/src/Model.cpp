@@ -1,8 +1,66 @@
 #include <mosaic/dependency/Model.h>
 
+#include <algorithm>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 namespace mosaic::dependency {
+
+std::size_t imageReferenceCount(const Image& image) noexcept {
+  return !image.references.empty() ? image.references.size() : image.compactReferences.edges.size();
+}
+
+ReferenceView imageReferenceAt(const Image& image, std::size_t index) noexcept {
+  if (!image.references.empty()) {
+    const auto& edge = image.references[index];
+    return {edge.from, edge.to, edge.kind, edge.count, edge.dynamicDispatch};
+  }
+  const auto& edge = image.compactReferences.edges[index];
+  return {image.compactReferences.symbol(edge.from), image.compactReferences.symbol(edge.to),
+          edge.kind, edge.count, edge.dynamicDispatch};
+}
+
+void buildCompactImageReferences(std::span<const ReferenceEdge> references, CompactImageReferences& compact) {
+  compact = {};
+  if (references.empty()) return;
+  compact.symbolOffsets.reserve(std::min<std::size_t>(references.size() * 2U + 1U, 1U << 20U));
+  compact.symbolOffsets.push_back(0U);
+  compact.edges.reserve(references.size());
+
+  std::unordered_map<std::string_view, std::uint32_t> ids;
+  ids.reserve(std::min<std::size_t>(references.size() * 2U, 1U << 20U));
+  const auto intern = [&](std::string_view symbol) -> std::uint32_t {
+    const auto found = ids.find(symbol);
+    if (found != ids.end()) return found->second;
+    const auto id = static_cast<std::uint32_t>(compact.symbolCount());
+    ids.emplace(symbol, id);
+    compact.symbolStorage.append(symbol);
+    compact.symbolOffsets.push_back(static_cast<std::uint32_t>(compact.symbolStorage.size()));
+    return id;
+  };
+  for (const auto& edge : references) {
+    const auto from = intern(edge.from);
+    const auto to = intern(edge.to);
+    compact.edges.push_back({from, to, edge.kind, edge.count, edge.dynamicDispatch});
+  }
+}
+
+void buildCompactImageReferences(Image& image) {
+  if (!image.compactReferences.edges.empty() || image.references.empty()) return;
+  buildCompactImageReferences(image.references, image.compactReferences);
+}
+
+void materializeImageReferences(Image& image) {
+  if (!image.references.empty() || image.compactReferences.edges.empty()) return;
+  image.references.reserve(image.compactReferences.edges.size());
+  for (const auto& edge : image.compactReferences.edges) {
+    image.references.push_back({std::string(image.compactReferences.symbol(edge.from)),
+                                std::string(image.compactReferences.symbol(edge.to)),
+                                edge.kind, edge.count, edge.dynamicDispatch});
+  }
+}
 
 const char *binaryFormatName(BinaryFormat value) noexcept {
   switch (value) {

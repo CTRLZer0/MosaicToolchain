@@ -127,23 +127,27 @@ resolveDependency(const Image &importer,
   return {false, std::nullopt, std::move(probes)};
 }
 
-Image normalize(const macho::ParsedImage &parsed) {
+Image normalize(macho::ParsedImage&& parsed, bool materializeReferenceStrings) {
   Image image;
-  image.path = parsed.path;
-  image.identity = parsed.identity;
+  image.path = std::move(parsed.path);
+  image.identity = std::move(parsed.identity);
   image.target = parsed.target;
-  image.imports = parsed.imports;
-  image.exports = parsed.exports;
-  image.references = parsed.references;
+  image.imports = std::move(parsed.imports);
+  image.exports = std::move(parsed.exports);
   image.referencesComplete = parsed.referencesComplete;
-  image.build = parsed.build;
+  image.build = std::move(parsed.build);
   image.dependencies.reserve(parsed.dependencies.size());
-  for (const auto &dependency : parsed.dependencies) {
-    image.dependencies.push_back({dependency.name, dependency.weak});
+  for (auto &dependency : parsed.dependencies) {
+    image.dependencies.push_back({std::move(dependency.name), dependency.weak});
   }
-  image.dependencySearchPaths = parsed.runPaths;
+  image.dependencySearchPaths = std::move(parsed.runPaths);
   image.importsComplete = parsed.importsComplete;
-  image.importDiagnostic = parsed.importDiagnostic;
+  image.importDiagnostic = std::move(parsed.importDiagnostic);
+  if (!parsed.references.empty()) {
+    buildCompactImageReferences(parsed.references, image.compactReferences);
+    if (materializeReferenceStrings)
+      image.references = std::move(parsed.references);
+  }
   return image;
 }
 
@@ -169,7 +173,7 @@ core::Status loadOrParseImage(const std::filesystem::path& path,
     macho::ParsedImage parsed;
     auto status = macho::parse(path, parseOptions, parsed);
     if (!status) return status;
-    image = normalize(parsed);
+    image = normalize(std::move(parsed), request.materializeReferenceStrings);
     return core::Status::ok();
   }
 
@@ -210,7 +214,7 @@ core::Status loadOrParseImage(const std::filesystem::path& path,
     if (metadataHit) {
       bool imageHit = false;
       status = cache.loadImageByKey(artifactKey, queryKey, image, imageHit,
-                                    request.cacheStats);
+                                    request.cacheStats, request.materializeReferenceStrings);
       if (!status || imageHit) return status;
     }
 
@@ -248,7 +252,7 @@ core::Status loadOrParseImage(const std::filesystem::path& path,
       if (!(afterHash == witness)) continue;
       bool imageHit = false;
       status = cache.loadImageByKey(artifactKey, queryKey, image, imageHit,
-                                    request.cacheStats);
+                                    request.cacheStats, request.materializeReferenceStrings);
       if (!status || imageHit) return status;
     }
 
@@ -259,7 +263,7 @@ core::Status loadOrParseImage(const std::filesystem::path& path,
     status = cache.witnessArtifact(path, afterParse);
     if (!status) return status;
     if (!(afterParse == witness)) continue;
-    image = normalize(parsed);
+    image = normalize(std::move(parsed), request.materializeReferenceStrings);
     (void)cache.storeImageByKey(artifactKey, queryKey, image, request.cacheStats);
     return core::Status::ok();
   }
@@ -270,7 +274,7 @@ core::Status loadOrParseImage(const std::filesystem::path& path,
 
 core::Status materializeReachabilityProjection(
     InspectionReport& report, std::span<const std::string> roots,
-    Architecture architecture) {
+    Architecture architecture, bool materializeReferenceStrings) {
   if (roots.empty() || report.images.empty()) return core::Status::ok();
 
   std::unordered_map<std::string, std::vector<std::size_t>> exporters;
@@ -310,15 +314,19 @@ core::Status materializeReachabilityProjection(
     auto status = macho::parse(report.images[imageIndex].path, options, parsed);
     if (!status) return status;
 
-    report.images[imageIndex].references = std::move(parsed.references);
+    auto& projected = report.images[imageIndex];
+    projected.references = std::move(parsed.references);
+    projected.compactReferences = {};
+    if (!projected.references.empty()) buildCompactImageReferences(projected);
     // Reachability is deliberately a partial reference projection. The query
     // key carries its roots, so it can never masquerade as Full.
-    report.images[imageIndex].referencesComplete = false;
-    for (const auto& edge : report.images[imageIndex].references) {
-      const auto found = exporters.find(edge.to);
-      if (found == exporters.end()) continue;
+    projected.referencesComplete = false;
+    forEachImageReference(projected, [&](ReferenceView edge) {
+      const auto found = exporters.find(std::string(edge.to));
+      if (found == exporters.end()) return;
       for (const auto provider : found->second) schedule(provider, edge.to);
-    }
+    });
+    if (!materializeReferenceStrings) projected.references.clear();
   }
   return core::Status::ok();
 }
@@ -510,7 +518,7 @@ public:
 
     if (request.detail == InspectionDetail::Reachability) {
       status = materializeReachabilityProjection(inspected, request.referenceRoots,
-                                                 rootArchitecture);
+                                                 rootArchitecture, request.materializeReferenceStrings);
       if (!status) return status;
     }
 

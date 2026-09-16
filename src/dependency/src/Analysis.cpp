@@ -225,8 +225,9 @@ core::Status buildCombinedSummaryIndex(const InspectionReport& report,
         std::vector<std::uint64_t> chaEdges;
         std::size_t callEdges = 0U;
         for (const auto& image : report.images)
-            for (const auto& edge : image.references)
+            forEachImageReference(image, [&](ReferenceView edge) {
                 if (edge.kind == ReferenceKind::Call && !edge.from.empty() && !edge.to.empty()) ++callEdges;
+            });
         directEdges.reserve(callEdges);
         chaEdges.reserve(callEdges);
         const auto encodeEdge = [](std::uint32_t from, std::uint32_t to) {
@@ -234,19 +235,19 @@ core::Status buildCombinedSummaryIndex(const InspectionReport& report,
         };
 
         for (const auto& image : report.images) {
-            for (const auto& edge : image.references) {
-                if (edge.kind != ReferenceKind::Call || edge.from.empty() || edge.to.empty()) continue;
+            forEachImageReference(image, [&](ReferenceView edge) {
+                if (edge.kind != ReferenceKind::Call || edge.from.empty() || edge.to.empty()) return;
                 const auto from = intern(edge.from);
                 const auto to = intern(edge.to);
                 directEdges.push_back(encodeEdge(from, to));
                 chaEdges.push_back(encodeEdge(from, to));
-                if (!edge.dynamicDispatch) continue;
-                const std::string_view target(edge.to);
+                if (!edge.dynamicDispatch) return;
+                const auto target = edge.to;
                 const auto arrow = target.find("->");
-                if (arrow == std::string_view::npos) continue;
+                if (arrow == std::string_view::npos) return;
                 const auto base = target.substr(0U, arrow);
                 const auto candidates = methodsByTail.find(target.substr(arrow + 2U));
-                if (candidates == methodsByTail.end()) continue;
+                if (candidates == methodsByTail.end()) return;
                 for (const auto candidate : candidates->second) {
                     const auto candidateArrow = candidate.find("->");
                     if (candidateArrow == std::string_view::npos) continue;
@@ -256,7 +257,7 @@ core::Status buildCombinedSummaryIndex(const InspectionReport& report,
                     if (isSubtype(candidateOwner, base))
                         chaEdges.push_back(encodeEdge(from, intern(candidate)));
                 }
-            }
+            });
         }
 
         auto reachableDepths = [&](std::vector<std::uint64_t> edges) {
@@ -422,7 +423,7 @@ void rebuildCompactReferences(IncrementalDemandState& state) {
     for (std::size_t i = 0; i < compact.symbols.size(); ++i)
         compact.symbolToID.emplace(compact.symbols[i], static_cast<CompactReferenceIndex::SymbolID>(i));
 
-    const auto count = compact.symbols.size();
+    const auto count = compact.symbolCount();
     compact.forwardOffsets.assign(count + 1U, 0U);
     compact.reverseOffsets.assign(count + 1U, 0U);
     for (const auto& [from, targets] : state.forwardReferences) {
@@ -473,19 +474,19 @@ core::Status buildCompactReferencesFromReport(const InspectionReport& report,
 
     std::size_t rawEdges = 0U;
     for (const auto& image : report.images)
-        for (const auto& edge : image.references)
-            if (!edge.from.empty() && !edge.to.empty() && edge.kind != ReferenceKind::Unknown)
-                ++rawEdges;
+        forEachImageReference(image, [&](ReferenceView edge) {
+            if (!edge.from.empty() && !edge.to.empty() && edge.kind != ReferenceKind::Unknown) ++rawEdges;
+        });
     if (rawEdges == 0U) return core::Status::ok();
 
     std::unordered_set<std::string_view> uniqueSymbols;
     uniqueSymbols.reserve(std::min<std::size_t>(rawEdges * 2U, 1U << 20U));
     for (const auto& image : report.images) {
-        for (const auto& edge : image.references) {
-            if (edge.from.empty() || edge.to.empty() || edge.kind == ReferenceKind::Unknown) continue;
+        forEachImageReference(image, [&](ReferenceView edge) {
+            if (edge.from.empty() || edge.to.empty() || edge.kind == ReferenceKind::Unknown) return;
             uniqueSymbols.emplace(edge.from);
             uniqueSymbols.emplace(edge.to);
-        }
+        });
     }
     if (uniqueSymbols.size() >= static_cast<std::size_t>(CompactReferenceIndex::invalidSymbol))
         return core::Status::error(core::StatusCode::InvalidFormat,
@@ -493,29 +494,37 @@ core::Status buildCompactReferencesFromReport(const InspectionReport& report,
 
     std::vector<std::string_view> orderedSymbols(uniqueSymbols.begin(), uniqueSymbols.end());
     std::sort(orderedSymbols.begin(), orderedSymbols.end());
-    compact.symbols.reserve(orderedSymbols.size());
-    for (const auto symbol : orderedSymbols) compact.symbols.emplace_back(symbol);
+    std::size_t symbolBytes = 0U;
+    for (const auto symbol : orderedSymbols) symbolBytes += symbol.size();
+    compact.symbolStorage.reserve(symbolBytes);
+    compact.symbolOffsets.reserve(orderedSymbols.size() + 1U);
+    compact.symbolOffsets.push_back(0U);
+    for (const auto symbol : orderedSymbols) {
+        compact.symbolStorage.append(symbol);
+        compact.symbolOffsets.push_back(static_cast<std::uint32_t>(compact.symbolStorage.size()));
+    }
 
     std::unordered_map<std::string_view, CompactReferenceIndex::SymbolID> ids;
-    ids.reserve(compact.symbols.size());
-    for (std::size_t i = 0; i < compact.symbols.size(); ++i)
-        ids.emplace(std::string_view(compact.symbols[i]), static_cast<CompactReferenceIndex::SymbolID>(i));
+    ids.reserve(compact.symbolCount());
+    for (std::size_t i = 0; i < compact.symbolCount(); ++i)
+        ids.emplace(compact.symbol(static_cast<CompactReferenceIndex::SymbolID>(i)),
+                    static_cast<CompactReferenceIndex::SymbolID>(i));
 
     std::vector<std::uint64_t> edges;
     edges.reserve(rawEdges);
     for (const auto& image : report.images) {
-        for (const auto& edge : image.references) {
-            if (edge.from.empty() || edge.to.empty() || edge.kind == ReferenceKind::Unknown) continue;
+        forEachImageReference(image, [&](ReferenceView edge) {
+            if (edge.from.empty() || edge.to.empty() || edge.kind == ReferenceKind::Unknown) return;
             const auto from = ids.find(edge.from);
             const auto to = ids.find(edge.to);
-            if (from == ids.end() || to == ids.end()) continue;
+            if (from == ids.end() || to == ids.end()) return;
             edges.push_back((static_cast<std::uint64_t>(from->second) << 32U) | to->second);
-        }
+        });
     }
     std::sort(edges.begin(), edges.end());
     edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
 
-    const auto count = compact.symbols.size();
+    const auto count = compact.symbolCount();
     compact.forwardOffsets.assign(count + 1U, 0U);
     compact.reverseOffsets.assign(count + 1U, 0U);
     for (const auto encoded : edges) {
@@ -1489,12 +1498,12 @@ core::Status buildRefinementPlan(const InspectionReport& report,
     state.index = summary;
     rebuildIncrementalIndexes(state);
     for (const auto& image : report.images) {
-        for (const auto& edge : image.references) {
-            if (edge.from.empty() || edge.to.empty() || edge.kind == ReferenceKind::Unknown) continue;
-            state.forwardReferences[edge.from].push_back(edge.to);
-            state.reverseReferences[edge.to].push_back(edge.from);
+        forEachImageReference(image, [&](ReferenceView edge) {
+            if (edge.from.empty() || edge.to.empty() || edge.kind == ReferenceKind::Unknown) return;
+            state.forwardReferences[std::string(edge.from)].push_back(std::string(edge.to));
+            state.reverseReferences[std::string(edge.to)].push_back(std::string(edge.from));
             ++state.referenceEdges;
-        }
+        });
     }
     return buildRefinementPlan(state, blockers, options, out);
 }

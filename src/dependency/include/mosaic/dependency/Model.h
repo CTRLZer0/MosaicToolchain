@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace mosaic::dependency {
@@ -136,6 +138,38 @@ struct ReferenceEdge {
     bool dynamicDispatch = false;
 };
 
+struct CompactImageReferenceEdge {
+    std::uint32_t from = 0;
+    std::uint32_t to = 0;
+    ReferenceKind kind = ReferenceKind::Unknown;
+    std::uint32_t count = 1;
+    bool dynamicDispatch = false;
+};
+
+struct CompactImageReferences {
+    std::string symbolStorage;
+    std::vector<std::uint32_t> symbolOffsets;
+    std::vector<CompactImageReferenceEdge> edges;
+
+    [[nodiscard]] std::size_t symbolCount() const noexcept {
+        return symbolOffsets.empty() ? 0U : symbolOffsets.size() - 1U;
+    }
+    [[nodiscard]] std::string_view symbol(std::uint32_t id) const noexcept {
+        const auto begin = symbolOffsets[id];
+        const auto end = symbolOffsets[id + 1U];
+        return std::string_view(symbolStorage.data() + begin, end - begin);
+    }
+    [[nodiscard]] bool empty() const noexcept { return edges.empty(); }
+};
+
+struct ReferenceView {
+    std::string_view from;
+    std::string_view to;
+    ReferenceKind kind = ReferenceKind::Unknown;
+    std::uint32_t count = 1;
+    bool dynamicDispatch = false;
+};
+
 struct TypeRelation {
     std::string type;
     std::string supertype;
@@ -154,6 +188,10 @@ struct Image {
     std::vector<SymbolImport> imports;
     std::vector<SymbolExport> exports;
     std::vector<ReferenceEdge> references;
+    // Compact reference storage is the preferred representation for internal
+    // incremental consumers. The owning vector above remains the compatibility
+    // surface and can be materialized on demand.
+    CompactImageReferences compactReferences;
     // False means this image is a lightweight projection: an empty reference set
     // is not proof that the binary contains no reference edges.
     bool referencesComplete = true;
@@ -215,6 +253,10 @@ struct InspectionRequest {
     // only the call graph reachable from these symbols while Full remains the
     // exhaustive reference projection.
     std::vector<std::string> referenceRoots;
+    // Internal planners can keep reference edges in compact numeric form and
+    // avoid allocating duplicate from/to strings. Public behavior remains
+    // compatible because the default materializes Image::references.
+    bool materializeReferenceStrings = true;
     // Optional architecture hint for root-only/prewarm inspections. Backends
     // may ignore it when the artifact format has no architecture selection.
     std::optional<Architecture> preferredArchitecture;
@@ -239,5 +281,24 @@ ContractTransferClass classifyContractTransfer(Target source, Target destination
 const char* buildToolName(std::uint32_t identifier) noexcept;
 std::string versionString(const Version& value);
 std::string sourceVersionString(const SourceVersion& value);
+
+std::size_t imageReferenceCount(const Image& image) noexcept;
+ReferenceView imageReferenceAt(const Image& image, std::size_t index) noexcept;
+void buildCompactImageReferences(std::span<const ReferenceEdge> references, CompactImageReferences& out);
+void buildCompactImageReferences(Image& image);
+void materializeImageReferences(Image& image);
+
+template <class Fn>
+void forEachImageReference(const Image& image, Fn&& fn) {
+    if (!image.references.empty()) {
+        for (const auto& edge : image.references)
+            fn(ReferenceView{edge.from, edge.to, edge.kind, edge.count, edge.dynamicDispatch});
+        return;
+    }
+    for (const auto& edge : image.compactReferences.edges)
+        fn(ReferenceView{image.compactReferences.symbol(edge.from),
+                         image.compactReferences.symbol(edge.to), edge.kind,
+                         edge.count, edge.dynamicDispatch});
+}
 
 }  // namespace mosaic::dependency

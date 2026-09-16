@@ -182,7 +182,8 @@ core::Status inspectAndroidMember(const ZipArchive& archive, const ZipEntry& ent
         result.cacheStats.fingerprintBytes += compressed.size();
         queryKey = memberQueryKey(entry, dexMember);
         bool imageHit = false;
-        status = memberCache->loadImageByKey(memberKey, queryKey, image, imageHit, &result.cacheStats);
+        status = memberCache->loadImageByKey(memberKey, queryKey, image, imageHit, &result.cacheStats,
+                                                 request.materializeReferenceStrings);
         if (!status) return status;
         if (imageHit) { result.image = std::move(image); return core::Status::ok(); }
         if (workingSetLimiter != nullptr)
@@ -236,8 +237,10 @@ core::Status inspectAndroidMember(const ZipArchive& archive, const ZipEntry& ent
         image.imports = std::move(elf.imports);
         image.exports = std::move(elf.exports);
     }
+    if (!image.references.empty()) buildCompactImageReferences(image);
     if (memberCache.has_value() && !memberKey.empty())
         (void)memberCache->storeImageByKey(memberKey, queryKey, image, &result.cacheStats);
+    if (!request.materializeReferenceStrings) image.references.clear();
     result.image = std::move(image);
     return core::Status::ok();
 }

@@ -85,6 +85,17 @@ int main() {
     assert(imageSummary.build.variants[0].sdk.major == 15U);
     assert(!imageSummary.importsComplete && imageSummary.importDiagnostic == image.importDiagnostic);
 
+    md::Image compactImageSummary;
+    bool compactImageHit = false;
+    assert(cache.loadImage(artifact, "macho-image-summary-v1;arch=arm64",
+                           compactImageSummary, compactImageHit, &stats, false));
+    assert(compactImageHit);
+    assert(compactImageSummary.references.empty());
+    assert(md::imageReferenceCount(compactImageSummary) == 1U);
+    const auto compactEdge = md::imageReferenceAt(compactImageSummary, 0U);
+    assert(compactEdge.from == image.references[0].from && compactEdge.to == image.references[0].to);
+    assert(compactEdge.dynamicDispatch == image.references[0].dynamicDispatch);
+
     // Donor indexes are immutable corpus objects keyed independently of donor
     // argument order. A corrupted persisted index must become a safe miss.
     md::DonorIndex donorIndex;

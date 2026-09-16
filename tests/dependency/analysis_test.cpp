@@ -219,7 +219,10 @@ int main() {
 
         md::IncrementalDemandState indexed;
         assert(md::initializeIncrementalDemandState(report, {}, {}, false, indexed));
-        assert(indexed.referenceIndex.symbols.size() == 4U);
+        assert(indexed.referenceIndex.symbolCount() == 4U);
+        assert(indexed.referenceIndex.symbols.empty());
+        assert(!indexed.referenceIndex.symbolStorage.empty());
+        assert(indexed.referenceIndex.symbolOffsets.size() == 5U);
         assert(indexed.referenceIndex.forwardTargets.size() == 4U);
         assert(indexed.referenceEdges == 4U);
         assert(indexed.forwardReferences.empty() && indexed.reverseReferences.empty());

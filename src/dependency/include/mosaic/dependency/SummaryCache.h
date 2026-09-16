@@ -98,13 +98,13 @@ public:
     core::Status storeInputsByKey(std::string_view artifactKey, const InspectionReport& report,
                                   SummaryCacheStats* stats = nullptr) const;
     core::Status loadImage(const std::filesystem::path& artifact, std::string_view queryKey,
-                           Image& image, bool& hit,
-                           SummaryCacheStats* stats = nullptr) const;
+                           Image& image, bool& hit, SummaryCacheStats* stats = nullptr,
+                           bool materializeReferenceStrings = true) const;
     core::Status storeImage(const std::filesystem::path& artifact, std::string_view queryKey,
                             const Image& image, SummaryCacheStats* stats = nullptr) const;
     core::Status loadImageByKey(std::string_view artifactKey, std::string_view queryKey,
-                                Image& image, bool& hit,
-                                SummaryCacheStats* stats = nullptr) const;
+                                Image& image, bool& hit, SummaryCacheStats* stats = nullptr,
+                                bool materializeReferenceStrings = true) const;
     core::Status storeImageByKey(std::string_view artifactKey, std::string_view queryKey,
                                  const Image& image, SummaryCacheStats* stats = nullptr) const;
     core::Status loadDonorIndexByKey(std::string_view corpusKey, DonorIndex& index, bool& hit,

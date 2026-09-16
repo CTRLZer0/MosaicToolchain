@@ -17,7 +17,7 @@
 namespace mosaic::dependency {
 namespace {
 constexpr std::array<char, 8> kMagic{{'M','D','S','U','M','0','0','9'}};
-constexpr std::array<char, 8> kImageMagic{{'M','D','I','M','G','0','0','3'}};
+constexpr std::array<char, 8> kImageMagic{{'M','D','I','M','G','0','0','4'}};
 constexpr std::array<char, 8> kInputMagic{{'M','D','I','N','P','0','0','1'}};
 constexpr std::array<char, 8> kFingerprintMagic{{'M','D','F','P','0','0','0','2'}};
 constexpr std::array<char, 8> kAnalysisMagic{{'M','D','P','L','A','N','0','3'}};
@@ -162,14 +162,21 @@ bool readBuild(Reader& r, BuildMetadata& b) {
     return true;
 }
 
-void writeImage(Writer& w, const Image& image) {
+void writeImage(Writer& w, const Image& image, bool includeReferences = true) {
     w.string(image.path.string()); w.string(image.identity); w.u8(static_cast<std::uint8_t>(image.target.format));
     w.u8(static_cast<std::uint8_t>(image.target.platform)); w.u8(static_cast<std::uint8_t>(image.target.architecture));
     w.count(image.dependencies); for(const auto& d:image.dependencies){w.string(d.name);w.boolean(d.weak);}
     w.count(image.dependencySearchPaths); for(const auto& path:image.dependencySearchPaths)w.string(path);
     w.count(image.imports); for(const auto& s:image.imports){w.string(s.name);w.string(s.provider);w.boolean(s.weak);w.u32(s.referenceCount);w.u64(s.runtimeHits);}
     w.count(image.exports); for(const auto& s:image.exports)w.string(s.name);
-    w.count(image.references); for(const auto& e:image.references){w.string(e.from);w.string(e.to);w.u8(static_cast<std::uint8_t>(e.kind));w.u32(e.count);w.boolean(e.dynamicDispatch);}
+    const auto referenceCount = includeReferences ? imageReferenceCount(image) : 0U;
+    w.u32(static_cast<std::uint32_t>(referenceCount));
+    if (includeReferences) {
+        for (std::size_t index = 0; index < referenceCount; ++index) {
+            const auto e = imageReferenceAt(image, index);
+            w.string(e.from);w.string(e.to);w.u8(static_cast<std::uint8_t>(e.kind));w.u32(e.count);w.boolean(e.dynamicDispatch);
+        }
+    }
     w.boolean(image.referencesComplete);
     w.count(image.typeRelations); for(const auto& rel:image.typeRelations){w.string(rel.type);w.string(rel.supertype);w.boolean(rel.interfaceRelation);}
     w.count(image.instantiatedTypes); for(const auto& type:image.instantiatedTypes)w.string(type);
@@ -191,15 +198,79 @@ bool readImage(Reader& r, Image& image) {
     return readBuild(r,image.build) && r.boolean(image.importsComplete) && r.string(image.importDiagnostic);
 }
 
+void writeU32Vector(Writer& w, const std::vector<std::uint32_t>& values);
+bool readU32Vector(Reader& r, std::vector<std::uint32_t>& values);
+
+void writeCompactImageReferences(Writer& w, const Image& image) {
+    CompactImageReferences built;
+    const CompactImageReferences* compact = &image.compactReferences;
+    if (compact->edges.empty() && !image.references.empty()) {
+        buildCompactImageReferences(image.references, built);
+        compact = &built;
+    }
+    w.string(compact->symbolStorage);
+    writeU32Vector(w, compact->symbolOffsets);
+    w.count(compact->edges);
+    constexpr std::size_t kPackedReferenceBytes = 16U;
+    std::vector<char> raw(compact->edges.size() * kPackedReferenceBytes, 0);
+    const auto putU32 = [&](std::size_t offset, std::uint32_t value) {
+        for (unsigned byte = 0; byte < 4U; ++byte) raw[offset + byte] = static_cast<char>(value >> (byte * 8U));
+    };
+    for (std::size_t i = 0; i < compact->edges.size(); ++i) {
+        const auto& edge = compact->edges[i];
+        const auto base = i * kPackedReferenceBytes;
+        putU32(base, edge.from); putU32(base + 4U, edge.to); putU32(base + 8U, edge.count);
+        raw[base + 12U] = static_cast<char>(edge.kind);
+        raw[base + 13U] = edge.dynamicDispatch ? 1 : 0;
+    }
+    if (!raw.empty()) w.bytes(raw.data(), raw.size());
+}
+
+bool readCompactImageReferences(Reader& r, CompactImageReferences& compact) {
+    compact = {};
+    if (!r.string(compact.symbolStorage, kMaximumSymbolStorage) || !readU32Vector(r, compact.symbolOffsets)) return false;
+    std::uint32_t edgeCount = 0;
+    if (!r.count(edgeCount)) return false;
+    const auto symbolCount = compact.symbolCount();
+    if (compact.symbolOffsets.empty()) {
+        if (!compact.symbolStorage.empty() || edgeCount != 0U) return false;
+    } else {
+        if (compact.symbolOffsets.front() != 0U || compact.symbolOffsets.back() != compact.symbolStorage.size() ||
+            !std::is_sorted(compact.symbolOffsets.begin(), compact.symbolOffsets.end())) return false;
+    }
+    constexpr std::size_t kPackedReferenceBytes = 16U;
+    std::vector<unsigned char> raw(static_cast<std::size_t>(edgeCount) * kPackedReferenceBytes);
+    if (!raw.empty() && !r.bytes(reinterpret_cast<char*>(raw.data()), raw.size())) return false;
+    compact.edges.resize(edgeCount);
+    const auto getU32 = [&](std::size_t offset) {
+        return static_cast<std::uint32_t>(raw[offset]) |
+               (static_cast<std::uint32_t>(raw[offset + 1U]) << 8U) |
+               (static_cast<std::uint32_t>(raw[offset + 2U]) << 16U) |
+               (static_cast<std::uint32_t>(raw[offset + 3U]) << 24U);
+    };
+    for (std::size_t i = 0; i < compact.edges.size(); ++i) {
+        const auto base = i * kPackedReferenceBytes;
+        auto& edge = compact.edges[i];
+        edge.from = getU32(base); edge.to = getU32(base + 4U); edge.count = getU32(base + 8U);
+        const auto kind = raw[base + 12U]; const auto dynamic = raw[base + 13U];
+        if (kind > static_cast<std::uint8_t>(ReferenceKind::Resource) || dynamic > 1U ||
+            raw[base + 14U] != 0U || raw[base + 15U] != 0U ||
+            edge.from >= symbolCount || edge.to >= symbolCount) return false;
+        edge.kind = static_cast<ReferenceKind>(kind); edge.dynamicDispatch = dynamic != 0U;
+    }
+    return true;
+}
+
 core::Status serializeImage(const std::filesystem::path& path, const Image& image) {
     Writer w(path);if(!w.good())return ioError("cannot create dependency image cache entry");
-    w.bytes(kImageMagic.data(),kImageMagic.size());writeImage(w,image);
+    w.bytes(kImageMagic.data(),kImageMagic.size());writeImage(w,image,false);writeCompactImageReferences(w,image);
     return w.close()?core::Status::ok():ioError("failed writing dependency image cache entry");
 }
-core::Status deserializeImage(const std::filesystem::path& path, Image& image) {
+core::Status deserializeImage(const std::filesystem::path& path, Image& image, bool materializeReferenceStrings) {
     Reader r(path);if(!r.good())return core::Status::error(core::StatusCode::NotFound,"dependency image cache entry not found");
     std::array<char,8> magic{};if(!r.bytes(magic.data(),magic.size())||magic!=kImageMagic)return invalid("dependency image cache schema mismatch");
-    image={};if(!readImage(r,image))return invalid("dependency image cache body is malformed");
+    image={};if(!readImage(r,image)||!readCompactImageReferences(r,image.compactReferences))return invalid("dependency image cache body is malformed");
+    if (materializeReferenceStrings) materializeImageReferences(image);
     return core::Status::ok();
 }
 
@@ -926,9 +997,10 @@ core::Status SummaryCache::storeInputsByKey(std::string_view artifactKey, const 
 }
 
 core::Status SummaryCache::loadImage(const std::filesystem::path& artifact, std::string_view queryKey,
-                                         Image& image, bool& hit, SummaryCacheStats* stats) const {
+                                         Image& image, bool& hit, SummaryCacheStats* stats,
+                                         bool materializeReferenceStrings) const {
     std::string key;bool metadataHit=false;auto status=resolveContentKey(artifact,key,metadataHit,stats);if(!status)return status;
-    return loadImageByKey(key,queryKey,image,hit,stats);
+    return loadImageByKey(key,queryKey,image,hit,stats,materializeReferenceStrings);
 }
 
 core::Status SummaryCache::storeImage(const std::filesystem::path& artifact, std::string_view queryKey,
@@ -938,10 +1010,11 @@ core::Status SummaryCache::storeImage(const std::filesystem::path& artifact, std
 }
 
 core::Status SummaryCache::loadImageByKey(std::string_view artifactKey, std::string_view queryKey,
-                                              Image& image, bool& hit, SummaryCacheStats* stats) const {
+                                              Image& image, bool& hit, SummaryCacheStats* stats,
+                                              bool materializeReferenceStrings) const {
     hit=false;const auto path=imageCachePath(directory_,artifactKey,queryKey);std::error_code ec;
     if(!std::filesystem::is_regular_file(path,ec)){if(stats)++stats->imageMisses;return core::Status::ok();}
-    auto status=deserializeImage(path,image);
+    auto status=deserializeImage(path,image,materializeReferenceStrings);
     if(!status){std::filesystem::remove(path,ec);if(stats)++stats->imageMisses;return core::Status::ok();}
     hit=true;if(stats)++stats->imageHits;std::filesystem::last_write_time(path,std::filesystem::file_time_type::clock::now(),ec);return core::Status::ok();
 }

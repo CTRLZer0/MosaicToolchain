@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -41,6 +42,17 @@ std::optional<ThinHeader> thinHeader(std::span<const std::byte> bytes);
 std::optional<Architecture> architectureFor(std::uint32_t cpuType,
                                             std::uint32_t rawSubtype);
 bool sameArchitectureFamily(Architecture lhs, Architecture rhs) noexcept;
+
+class ReadOnlyFileMapping {
+public:
+  static core::Status open(const std::filesystem::path& path, ReadOnlyFileMapping& out);
+  std::span<const std::byte> bytes() const noexcept;
+  explicit operator bool() const noexcept { return static_cast<bool>(storage_); }
+
+private:
+  struct Storage;
+  std::shared_ptr<Storage> storage_;
+};
 
 core::Status readFile(const std::filesystem::path &path,
                       std::vector<std::byte> &out);

@@ -214,9 +214,21 @@ core::Status loadOrParseImage(const std::filesystem::path& path,
       if (!status || imageHit) return status;
     }
 
-    std::vector<std::byte> bytes;
-    status = macho::readFile(path, bytes);
-    if (!status) return status;
+    macho::ReadOnlyFileMapping mapping;
+    std::vector<std::byte> fallbackBytes;
+    std::span<const std::byte> bytes;
+    status = macho::ReadOnlyFileMapping::open(path, mapping);
+    if (status) {
+      bytes = mapping.bytes();
+    } else {
+      if (status.code == core::StatusCode::ResourceExhausted ||
+          status.code == core::StatusCode::NotFound ||
+          status.code == core::StatusCode::InvalidFormat)
+        return status;
+      status = macho::readFile(path, fallbackBytes);
+      if (!status) return status;
+      bytes = fallbackBytes;
+    }
 
     ArtifactWitness afterRead;
     status = cache.witnessArtifact(path, afterRead);
@@ -230,6 +242,10 @@ core::Status loadOrParseImage(const std::filesystem::path& path,
         if (attempt == 0U) continue;
         return status;
       }
+      ArtifactWitness afterHash;
+      status = cache.witnessArtifact(path, afterHash);
+      if (!status) return status;
+      if (!(afterHash == witness)) continue;
       bool imageHit = false;
       status = cache.loadImageByKey(artifactKey, queryKey, image, imageHit,
                                     request.cacheStats);
@@ -237,8 +253,12 @@ core::Status loadOrParseImage(const std::filesystem::path& path,
     }
 
     macho::ParsedImage parsed;
-    status = macho::parse(std::span<const std::byte>(bytes), path, parseOptions, parsed);
+    status = macho::parse(bytes, path, parseOptions, parsed);
     if (!status) return status;
+    ArtifactWitness afterParse;
+    status = cache.witnessArtifact(path, afterParse);
+    if (!status) return status;
+    if (!(afterParse == witness)) continue;
     image = normalize(parsed);
     (void)cache.storeImageByKey(artifactKey, queryKey, image, request.cacheStats);
     return core::Status::ok();

@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <system_error>
 #include <cstring>
 #include <limits>
 #include <span>
@@ -15,18 +14,6 @@
 
 #include "DyldBindDecoder.h"
 #include "ExportTrie.h"
-
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 namespace mosaic::dependency::macho {
 namespace {
@@ -67,79 +54,6 @@ core::Status invalid(std::string_view message) {
 core::Status unsupported(std::string_view message) {
   return core::Status::error(core::StatusCode::Unsupported, message);
 }
-
-class ReadOnlyFileView {
-public:
-  ReadOnlyFileView() = default;
-  ReadOnlyFileView(const ReadOnlyFileView&) = delete;
-  ReadOnlyFileView& operator=(const ReadOnlyFileView&) = delete;
-  ~ReadOnlyFileView() { reset(); }
-
-  core::Status open(const std::filesystem::path& path) {
-    reset();
-    std::error_code ec;
-    const auto rawSize = std::filesystem::file_size(path, ec);
-    if (ec)
-      return core::Status::error(core::StatusCode::NotFound,
-                                 "Mach-O image size could not be read");
-    if (rawSize == 0U) return invalid("Mach-O image is empty");
-    constexpr std::uint64_t kMaximumMappedImageBytes = 1024ULL * 1024ULL * 1024ULL;
-    if (rawSize > kMaximumMappedImageBytes || rawSize > std::numeric_limits<std::size_t>::max())
-      return core::Status::error(core::StatusCode::ResourceExhausted,
-                                 "Mach-O image exceeds inspection size limit");
-    size_ = static_cast<std::size_t>(rawSize);
-#if defined(_WIN32)
-    file_ = CreateFileW(path.c_str(), GENERIC_READ,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file_ == INVALID_HANDLE_VALUE) { reset(); return core::Status::error(core::StatusCode::NotFound, "Mach-O image could not be mapped"); }
-    LARGE_INTEGER mappedSize{};
-    if (!GetFileSizeEx(file_, &mappedSize) || mappedSize.QuadPart < 0 ||
-        static_cast<std::uint64_t>(mappedSize.QuadPart) != rawSize) {
-      reset(); return invalid("Mach-O image size changed while preparing mapping");
-    }
-    mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (!mapping_) { reset(); return core::Status::error(core::StatusCode::InternalError, "Mach-O file mapping could not be created"); }
-    const auto view = MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0);
-    if (!view) { reset(); return core::Status::error(core::StatusCode::InternalError, "Mach-O file mapping view could not be created"); }
-    data_ = reinterpret_cast<const std::byte*>(view);
-#else
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) { reset(); return core::Status::error(core::StatusCode::NotFound, "Mach-O image could not be mapped"); }
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) != rawSize) {
-      ::close(fd); reset(); return invalid("Mach-O image size changed while preparing mapping");
-    }
-    void* view = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
-    ::close(fd);
-    if (view == MAP_FAILED) { reset(); return core::Status::error(core::StatusCode::InternalError, "Mach-O file mapping could not be created"); }
-    data_ = reinterpret_cast<const std::byte*>(view);
-#endif
-    return core::Status::ok();
-  }
-
-  std::span<const std::byte> bytes() const noexcept { return {data_, size_}; }
-
-private:
-  void reset() noexcept {
-#if defined(_WIN32)
-    if (data_) UnmapViewOfFile(data_);
-    if (mapping_) CloseHandle(mapping_);
-    if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
-    file_ = INVALID_HANDLE_VALUE; mapping_ = nullptr;
-#else
-    if (data_ && size_ != 0U) ::munmap(const_cast<std::byte*>(data_), size_);
-#endif
-    data_ = nullptr; size_ = 0U;
-  }
-
-  const std::byte* data_ = nullptr;
-  std::size_t size_ = 0U;
-#if defined(_WIN32)
-  HANDLE file_ = INVALID_HANDLE_VALUE;
-  HANDLE mapping_ = nullptr;
-#endif
-};
 
 core::Status commandString(std::span<const std::byte> slice,
                            std::uint64_t commandOffset,
@@ -702,20 +616,47 @@ core::Status parse(std::span<const std::byte> file,
 
 core::Status parse(const std::filesystem::path &path,
                    const ParseOptions &options, ParsedImage &out) {
-  ReadOnlyFileView mapping;
-  auto status = mapping.open(path);
-  if (status) return parse(mapping.bytes(), path, options, out);
+  for (unsigned attempt = 0; attempt < 2U; ++attempt) {
+    std::error_code ec;
+    const auto beforeSize = std::filesystem::file_size(path, ec);
+    if (ec) return core::Status::error(core::StatusCode::NotFound,
+                                       "Mach-O image size could not be read");
+    const auto beforeTime = std::filesystem::last_write_time(path, ec);
+    if (ec) return core::Status::error(core::StatusCode::NotFound,
+                                       "Mach-O image timestamp could not be read");
 
-  // Mapping is a performance fast path. Preserve the historical buffered read
-  // as a portability/resource fallback when the OS cannot create a view.
-  if (status.code == core::StatusCode::ResourceExhausted ||
-      status.code == core::StatusCode::NotFound ||
-      status.code == core::StatusCode::InvalidFormat)
-    return status;
-  std::vector<std::byte> file;
-  status = readFile(path, file);
-  if (!status) return status;
-  return parse(file, path, options, out);
+    ReadOnlyFileMapping mapping;
+    auto status = ReadOnlyFileMapping::open(path, mapping);
+    if (status) {
+      ParsedImage parsed;
+      status = parse(mapping.bytes(), path, options, parsed);
+      std::error_code afterEc;
+      const auto afterSize = std::filesystem::file_size(path, afterEc);
+      const auto afterTime = afterEc ? std::filesystem::file_time_type{}
+                                     : std::filesystem::last_write_time(path, afterEc);
+      if (!afterEc && afterSize == beforeSize && afterTime == beforeTime) {
+        if (!status) return status;
+        out = std::move(parsed);
+        return core::Status::ok();
+      }
+      if (attempt == 0U) continue;
+      return core::Status::error(core::StatusCode::InternalError,
+                                 "Mach-O image changed repeatedly while mapped");
+    }
+
+    // Mapping is a performance fast path. Preserve the historical buffered read
+    // as a portability/resource fallback when the OS cannot create a view.
+    if (status.code == core::StatusCode::ResourceExhausted ||
+        status.code == core::StatusCode::NotFound ||
+        status.code == core::StatusCode::InvalidFormat)
+      return status;
+    std::vector<std::byte> file;
+    status = readFile(path, file);
+    if (!status) return status;
+    return parse(file, path, options, out);
+  }
+  return core::Status::error(core::StatusCode::InternalError,
+                             "Mach-O image changed repeatedly while mapped");
 }
 
 } // namespace mosaic::dependency::macho

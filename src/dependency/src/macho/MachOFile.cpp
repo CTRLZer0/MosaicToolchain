@@ -6,7 +6,38 @@
 #include <string_view>
 #include <utility>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace mosaic::dependency::macho {
+
+struct ReadOnlyFileMapping::Storage {
+  const std::byte* data = nullptr;
+  std::size_t size = 0U;
+#if defined(_WIN32)
+  HANDLE file = INVALID_HANDLE_VALUE;
+  HANDLE mapping = nullptr;
+  ~Storage() {
+    if (data) UnmapViewOfFile(data);
+    if (mapping) CloseHandle(mapping);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+  }
+#else
+  ~Storage() {
+    if (data && size != 0U) ::munmap(const_cast<std::byte*>(data), size);
+  }
+#endif
+};
+
 namespace {
 
 constexpr std::uint64_t kMaximumImageBytes = 1024ULL * 1024ULL * 1024ULL;
@@ -141,6 +172,62 @@ std::optional<Architecture> architectureFor(std::uint32_t cpuType,
   if (cpuType == kCpuTypeX86_64)
     return Architecture::X86_64;
   return std::nullopt;
+}
+
+core::Status ReadOnlyFileMapping::open(const std::filesystem::path& path,
+                                              ReadOnlyFileMapping& out) {
+  out.storage_.reset();
+  std::error_code ec;
+  const auto rawSize = std::filesystem::file_size(path, ec);
+  if (ec)
+    return core::Status::error(core::StatusCode::NotFound,
+                               "Mach-O image size could not be read");
+  if (rawSize == 0U) return invalid("Mach-O image is empty");
+  if (rawSize > kMaximumImageBytes || rawSize > std::numeric_limits<std::size_t>::max())
+    return core::Status::error(core::StatusCode::ResourceExhausted,
+                               "Mach-O image exceeds inspection size limit");
+  auto storage = std::make_shared<Storage>();
+  storage->size = static_cast<std::size_t>(rawSize);
+#if defined(_WIN32)
+  storage->file = CreateFileW(path.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (storage->file == INVALID_HANDLE_VALUE)
+    return core::Status::error(core::StatusCode::NotFound, "Mach-O image could not be mapped");
+  LARGE_INTEGER mappedSize{};
+  if (!GetFileSizeEx(storage->file, &mappedSize) || mappedSize.QuadPart < 0 ||
+      static_cast<std::uint64_t>(mappedSize.QuadPart) != rawSize)
+    return invalid("Mach-O image size changed while preparing mapping");
+  storage->mapping = CreateFileMappingW(storage->file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+  if (!storage->mapping)
+    return core::Status::error(core::StatusCode::InternalError, "Mach-O file mapping could not be created");
+  const auto view = MapViewOfFile(storage->mapping, FILE_MAP_READ, 0, 0, 0);
+  if (!view)
+    return core::Status::error(core::StatusCode::InternalError, "Mach-O file mapping view could not be created");
+  storage->data = reinterpret_cast<const std::byte*>(view);
+#else
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0)
+    return core::Status::error(core::StatusCode::NotFound, "Mach-O image could not be mapped");
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || st.st_size < 0 ||
+      static_cast<std::uint64_t>(st.st_size) != rawSize) {
+    ::close(fd);
+    return invalid("Mach-O image size changed while preparing mapping");
+  }
+  void* view = ::mmap(nullptr, storage->size, PROT_READ, MAP_PRIVATE, fd, 0);
+  ::close(fd);
+  if (view == MAP_FAILED)
+    return core::Status::error(core::StatusCode::InternalError, "Mach-O file mapping could not be created");
+  storage->data = reinterpret_cast<const std::byte*>(view);
+#endif
+  out.storage_ = std::move(storage);
+  return core::Status::ok();
+}
+
+std::span<const std::byte> ReadOnlyFileMapping::bytes() const noexcept {
+  return storage_ ? std::span<const std::byte>(storage_->data, storage_->size)
+                  : std::span<const std::byte>{};
 }
 
 bool sameArchitectureFamily(Architecture lhs, Architecture rhs) noexcept {

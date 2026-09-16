@@ -191,3 +191,5 @@ Android member workers use longest-processing-time-first scheduling while preser
 `InspectionRequest::maximumWorkingSetBytes` bounds transient Android decode/parse buffers without throttling image-cache hits. The CLI exposes it as `--memory-mib N`; zero uses an automatic per-worker budget. A member larger than the budget may run alone to avoid deadlock/rejecting valid artifacts. Cache stats expose `workingSetWaits` and `peakWorkingSetBytes` for tuning.
 
 - Mach-O path parsing now prefers a read-only file mapping, with buffered-read fallback. On swift-frontend this removed the dominant copy cost from no-cache Summary/Reachability parsing while preserving identical parser output.
+
+- Cold Mach-O cache misses now reuse the same read-only mapping for SHA-256, image-cache lookup, and parsing. Artifact witnesses are rechecked after hashing and parsing so mapping never weakens snapshot consistency.

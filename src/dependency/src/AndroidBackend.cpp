@@ -7,9 +7,11 @@
 #include <mosaic/dependency/SummaryCache.h>
 
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -59,6 +61,110 @@ std::string_view importOwner(std::string_view symbol) {
     return arrow == std::string_view::npos ? symbol : symbol.substr(0, arrow);
 }
 
+
+struct AndroidMemberResult {
+    core::Status status = core::Status::ok();
+    std::optional<Image> image;
+    std::optional<Failure> failure;
+    SummaryCacheStats cacheStats;
+};
+
+core::Status inspectAndroidMember(const ZipArchive& archive, const ZipEntry& entry,
+                                  const InspectionRequest& request,
+                                  AndroidMemberResult& result) {
+    constexpr std::size_t kMaximumDexBytes = 256U * 1024U * 1024U;
+    constexpr std::size_t kMaximumElfBytes = 512U * 1024U * 1024U;
+    const bool dexMember = isDexName(entry.name);
+    const auto abi = abiFromEntry(entry.name);
+    if (!dexMember && !abi)
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Android member is neither DEX nor ABI library");
+    const std::size_t maximumBytes = dexMember ? kMaximumDexBytes : kMaximumElfBytes;
+    Image image;
+    image.path = memberPath(request.root, entry.name);
+    image.identity = entry.name;
+    std::vector<std::byte> bytes;
+    std::string memberKey;
+    std::string queryKey;
+    std::optional<SummaryCache> memberCache;
+    if (!request.incrementalCacheDirectory.empty())
+        memberCache.emplace(request.incrementalCacheDirectory);
+    if (memberCache.has_value()) {
+        std::vector<std::byte> compressed;
+        auto status = archive.readCompressed(entry, compressedLimit(maximumBytes), compressed);
+        if (!status) { result.failure = Failure{image.path, status.message}; return core::Status::ok(); }
+        status = SummaryCache::contentKey(image.path, std::span<const std::byte>(compressed), memberKey);
+        if (!status) { result.failure = Failure{image.path, status.message}; return core::Status::ok(); }
+        ++result.cacheStats.fingerprintHashes;
+        result.cacheStats.fingerprintBytes += compressed.size();
+        queryKey = memberQueryKey(entry, dexMember);
+        bool imageHit = false;
+        status = memberCache->loadImageByKey(memberKey, queryKey, image, imageHit, &result.cacheStats);
+        if (!status) return status;
+        if (imageHit) { result.image = std::move(image); return core::Status::ok(); }
+        status = archive.decode(entry, compressed, maximumBytes, bytes);
+        if (!status) { result.failure = Failure{image.path, status.message}; return core::Status::ok(); }
+    } else {
+        auto status = archive.read(entry, maximumBytes, bytes);
+        if (!status) { result.failure = Failure{image.path, status.message}; return core::Status::ok(); }
+    }
+    if (dexMember) {
+        if (bytes.size() < 8 || std::to_integer<std::uint8_t>(bytes[0]) != 'd' ||
+            std::to_integer<std::uint8_t>(bytes[1]) != 'e' ||
+            std::to_integer<std::uint8_t>(bytes[2]) != 'x' ||
+            std::to_integer<std::uint8_t>(bytes[3]) != '\n') {
+            result.failure = Failure{image.path, "APK DEX member has invalid DEX magic"};
+            return core::Status::ok();
+        }
+        image.target = {BinaryFormat::DEX, Platform::Android, Architecture::Unknown};
+        DexInspection dex;
+        auto status = inspectDex(bytes, dex);
+        if (!status) { result.failure = Failure{image.path, status.message}; return core::Status::ok(); }
+        image.exports.reserve(dex.definedClasses.size() + dex.definedMethods.size());
+        for (auto& klass : dex.definedClasses) image.exports.push_back({std::move(klass)});
+        for (auto& method : dex.definedMethods) image.exports.push_back({std::move(method)});
+        image.imports.reserve(dex.referencedClasses.size() + dex.referencedMethods.size() + dex.referencedFields.size());
+        for (auto& klass : dex.referencedClasses) image.imports.push_back({std::move(klass.name), {}, false, klass.count, 0});
+        for (auto& method : dex.referencedMethods) image.imports.push_back({std::move(method.name), {}, false, method.count, 0});
+        for (auto& field : dex.referencedFields) image.imports.push_back({std::move(field.name), {}, false, field.count, 0});
+        image.references.reserve(dex.referenceEdges.size());
+        for (auto& edge : dex.referenceEdges)
+            image.references.push_back({std::move(edge.from), std::move(edge.to),
+                edge.call ? ReferenceKind::Call : ReferenceKind::Field, edge.count, edge.dynamicDispatch});
+        image.typeRelations.reserve(dex.typeRelations.size());
+        for (auto& relation : dex.typeRelations)
+            image.typeRelations.push_back({std::move(relation.type), std::move(relation.supertype), relation.interfaceRelation});
+        image.instantiatedTypes = std::move(dex.instantiatedTypes);
+        std::sort(image.imports.begin(), image.imports.end(), [](const auto& lhs, const auto& rhs) { return lhs.name < rhs.name; });
+    } else {
+        ElfInspection elf;
+        auto status = inspectElf(bytes, elf);
+        if (!status) { result.failure = Failure{image.path, status.message}; return core::Status::ok(); }
+        if (*abi != Architecture::Unknown && elf.architecture != *abi) {
+            result.failure = Failure{image.path, "APK native library ABI path disagrees with ELF machine"};
+            return core::Status::ok();
+        }
+        image.target = {BinaryFormat::ELF, Platform::Android, elf.architecture};
+        for (auto& needed : elf.needed) image.dependencies.push_back({std::move(needed), false});
+        image.imports = std::move(elf.imports);
+        image.exports = std::move(elf.exports);
+    }
+    if (memberCache.has_value() && !memberKey.empty())
+        (void)memberCache->storeImageByKey(memberKey, queryKey, image, &result.cacheStats);
+    result.image = std::move(image);
+    return core::Status::ok();
+}
+
+std::size_t androidMemberParallelism(const InspectionRequest& request,
+                                     std::size_t members, std::uint64_t compressedBytes) {
+    if (members < 2U) return 1U;
+    if (request.maximumParallelism != 0U)
+        return std::max<std::size_t>(1U, std::min(request.maximumParallelism, members));
+    if (members < 4U || compressedBytes < 8ULL * 1024ULL * 1024ULL) return 1U;
+    const auto hardware = std::max(1U, std::thread::hardware_concurrency());
+    return std::min<std::size_t>({members, static_cast<std::size_t>(hardware), 8U});
+}
+
 class AndroidBackend final : public Backend {
 public:
     std::string_view id() const noexcept override { return "android-apk"; }
@@ -101,118 +207,46 @@ public:
         report.images.push_back(std::move(root));
         if (!request.expandClosure) return core::Status::ok();
 
-        constexpr std::size_t kMaximumDexBytes = 256U * 1024U * 1024U;
-        constexpr std::size_t kMaximumElfBytes = 512U * 1024U * 1024U;
-        std::optional<SummaryCache> memberCache;
-        if (!request.incrementalCacheDirectory.empty())
-            memberCache.emplace(request.incrementalCacheDirectory);
+        std::vector<const ZipEntry*> members;
+        std::uint64_t compressedBytes = 0;
         for (const auto& entry : archive.entries()) {
-            const auto abi = abiFromEntry(entry.name);
-            if (!isDexName(entry.name) && !abi) continue;
-            if (report.images.size() >= request.maximumImages)
-                return core::Status::error(core::StatusCode::ResourceExhausted,
-                                           "Android dependency closure exceeded maximumImages");
-            const bool dexMember = isDexName(entry.name);
-            const std::size_t maximumBytes = dexMember ? kMaximumDexBytes : kMaximumElfBytes;
-            Image image;
-            image.path = memberPath(request.root, entry.name);
-            image.identity = entry.name;
-            std::vector<std::byte> bytes;
-            std::string memberKey;
-            std::string queryKey;
-            if (memberCache.has_value()) {
-                std::vector<std::byte> compressed;
-                status = archive.readCompressed(entry, compressedLimit(maximumBytes), compressed);
-                if (!status) {
-                    report.failures.push_back({image.path, status.message});
-                    continue;
-                }
-                status = SummaryCache::contentKey(image.path, std::span<const std::byte>(compressed), memberKey);
-                if (!status) {
-                    report.failures.push_back({image.path, status.message});
-                    continue;
-                }
-                if (request.cacheStats) {
-                    ++request.cacheStats->fingerprintHashes;
-                    request.cacheStats->fingerprintBytes += compressed.size();
-                }
-                queryKey = memberQueryKey(entry, dexMember);
-                bool imageHit = false;
-                status = memberCache->loadImageByKey(memberKey, queryKey, image, imageHit, request.cacheStats);
-                if (!status) return status;
-                if (imageHit) {
-                    report.images.front().dependencies.push_back({entry.name, false});
-                    report.images.push_back(std::move(image));
-                    continue;
-                }
-                status = archive.decode(entry, compressed, maximumBytes, bytes);
-            } else {
-                status = archive.read(entry, maximumBytes, bytes);
+            if (!isDexName(entry.name) && !abiFromEntry(entry.name)) continue;
+            members.push_back(&entry);
+            compressedBytes += entry.compressedSize;
+        }
+        if (members.size() + 1U > request.maximumImages)
+            return core::Status::error(core::StatusCode::ResourceExhausted,
+                                       "Android dependency closure exceeded maximumImages");
+        std::vector<AndroidMemberResult> results(members.size());
+        const auto workers = androidMemberParallelism(request, members.size(), compressedBytes);
+        if (workers == 1U) {
+            for (std::size_t i = 0; i < members.size(); ++i)
+                results[i].status = inspectAndroidMember(archive, *members[i], request, results[i]);
+        } else {
+            std::atomic<std::size_t> cursor{0U};
+            std::vector<std::jthread> threads;
+            threads.reserve(workers);
+            for (std::size_t worker = 0; worker < workers; ++worker) {
+                threads.emplace_back([&] {
+                    for (;;) {
+                        const auto i = cursor.fetch_add(1U, std::memory_order_relaxed);
+                        if (i >= members.size()) break;
+                        results[i].status = inspectAndroidMember(archive, *members[i], request, results[i]);
+                    }
+                });
             }
-            if (!status) {
-                report.failures.push_back({image.path, status.message});
+            for (auto& thread : threads) thread.join();
+        }
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            if (request.cacheStats) request.cacheStats->merge(results[i].cacheStats);
+            if (!results[i].status) return results[i].status;
+            if (results[i].failure.has_value()) {
+                report.failures.push_back(std::move(*results[i].failure));
                 continue;
             }
-            if (dexMember) {
-                if (bytes.size() < 8 || std::to_integer<std::uint8_t>(bytes[0]) != 'd' ||
-                    std::to_integer<std::uint8_t>(bytes[1]) != 'e' ||
-                    std::to_integer<std::uint8_t>(bytes[2]) != 'x' ||
-                    std::to_integer<std::uint8_t>(bytes[3]) != '\n') {
-                    report.failures.push_back({image.path, "APK DEX member has invalid DEX magic"});
-                    continue;
-                }
-                image.target = {BinaryFormat::DEX, Platform::Android, Architecture::Unknown};
-                DexInspection dex;
-                status = inspectDex(bytes, dex);
-                if (!status) {
-                    report.failures.push_back({image.path, status.message});
-                    continue;
-                }
-                image.exports.reserve(dex.definedClasses.size() + dex.definedMethods.size());
-                for (auto& klass : dex.definedClasses)
-                    image.exports.push_back({std::move(klass)});
-                for (auto& method : dex.definedMethods)
-                    image.exports.push_back({std::move(method)});
-                image.imports.reserve(dex.referencedClasses.size() + dex.referencedMethods.size() +
-                                      dex.referencedFields.size());
-                for (auto& klass : dex.referencedClasses)
-                    image.imports.push_back({std::move(klass.name), {}, false, klass.count, 0});
-                for (auto& method : dex.referencedMethods)
-                    image.imports.push_back({std::move(method.name), {}, false, method.count, 0});
-                for (auto& field : dex.referencedFields)
-                    image.imports.push_back({std::move(field.name), {}, false, field.count, 0});
-                image.references.reserve(dex.referenceEdges.size());
-                for (auto& edge : dex.referenceEdges)
-                    image.references.push_back({std::move(edge.from), std::move(edge.to),
-                        edge.call ? ReferenceKind::Call : ReferenceKind::Field, edge.count,
-                        edge.dynamicDispatch});
-                image.typeRelations.reserve(dex.typeRelations.size());
-                for (auto& relation : dex.typeRelations)
-                    image.typeRelations.push_back({std::move(relation.type),
-                        std::move(relation.supertype), relation.interfaceRelation});
-                image.instantiatedTypes = std::move(dex.instantiatedTypes);
-                std::sort(image.imports.begin(), image.imports.end(),
-                          [](const auto& lhs, const auto& rhs) { return lhs.name < rhs.name; });
-            } else {
-                ElfInspection elf;
-                status = inspectElf(bytes, elf);
-                if (!status) {
-                    report.failures.push_back({image.path, status.message});
-                    continue;
-                }
-                if (*abi != Architecture::Unknown && elf.architecture != *abi) {
-                    report.failures.push_back({image.path, "APK native library ABI path disagrees with ELF machine"});
-                    continue;
-                }
-                image.target = {BinaryFormat::ELF, Platform::Android, elf.architecture};
-                for (auto& needed : elf.needed) image.dependencies.push_back({std::move(needed), false});
-                image.imports = std::move(elf.imports);
-                image.exports = std::move(elf.exports);
-            }
-            if (memberCache.has_value() && !memberKey.empty())
-                (void)memberCache->storeImageByKey(memberKey, queryKey, image, request.cacheStats);
-            report.images.front().dependencies.push_back({entry.name, false});
-            report.images.push_back(std::move(image));
+            if (!results[i].image.has_value()) continue;
+            report.images.front().dependencies.push_back({members[i]->name, false});
+            report.images.push_back(std::move(*results[i].image));
         }
 
         // Resolve class ownership across multidex. DEX imports whose class is

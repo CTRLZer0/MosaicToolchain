@@ -177,6 +177,33 @@ int main() {
     const auto* changedElf = image(cached, "lib/arm64-v8a/libfoo.so");
     assert(changedDex && changedElf);
     assert(changedElf->dependencies.size() == 1U && changedElf->dependencies[0].name == "libc.so");
+    // Parallel member materialization must be deterministic and preserve the
+    // exact normalized image order/content of the serial backend path.
+    md::InspectionRequest parallelRequest{path};
+    parallelRequest.maximumParallelism = 4U;
+    md::InspectionReport parallelReport;
+    status = engine.inspect(parallelRequest, parallelReport);
+    assert(status && parallelReport.images.size() == report.images.size());
+    for (std::size_t i = 0; i < report.images.size(); ++i) {
+        const auto& serialImage = report.images[i];
+        const auto& parallelImage = parallelReport.images[i];
+        assert(serialImage.identity == parallelImage.identity);
+        assert(serialImage.path == parallelImage.path);
+        assert(serialImage.target.format == parallelImage.target.format);
+        assert(serialImage.target.platform == parallelImage.target.platform);
+        assert(serialImage.target.architecture == parallelImage.target.architecture);
+        assert(serialImage.dependencies.size() == parallelImage.dependencies.size());
+        assert(serialImage.imports.size() == parallelImage.imports.size());
+        assert(serialImage.exports.size() == parallelImage.exports.size());
+        assert(serialImage.references.size() == parallelImage.references.size());
+        for (std::size_t j = 0; j < serialImage.dependencies.size(); ++j)
+            assert(serialImage.dependencies[j].name == parallelImage.dependencies[j].name);
+        for (std::size_t j = 0; j < serialImage.imports.size(); ++j)
+            assert(serialImage.imports[j].name == parallelImage.imports[j].name);
+        for (std::size_t j = 0; j < serialImage.exports.size(); ++j)
+            assert(serialImage.exports[j].name == parallelImage.exports[j].name);
+    }
+
     md::InspectionReport rootOnly; status = engine.inspect({path, false}, rootOnly);
     assert(status && rootOnly.images.size() == 1);
     std::filesystem::remove(path);

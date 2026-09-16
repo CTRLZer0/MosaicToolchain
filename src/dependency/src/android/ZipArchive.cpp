@@ -5,10 +5,42 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <system_error>
 
 #include <zlib.h>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace mosaic::dependency::android_detail {
+
+struct ZipArchive::Mapping {
+    const std::byte* data = nullptr;
+    std::size_t size = 0;
+#if defined(_WIN32)
+    HANDLE file = INVALID_HANDLE_VALUE;
+    HANDLE mapping = nullptr;
+    ~Mapping() {
+        if (data) UnmapViewOfFile(data);
+        if (mapping) CloseHandle(mapping);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    }
+#else
+    ~Mapping() {
+        if (data && size != 0U) ::munmap(const_cast<std::byte*>(data), size);
+    }
+#endif
+};
+
 namespace {
 
 std::uint16_t u16(std::span<const std::byte> b, std::size_t o) {
@@ -111,6 +143,76 @@ const ZipEntry* ZipArchive::find(std::string_view name) const noexcept {
     return it == entries_.end() ? nullptr : &*it;
 }
 
+core::Status ZipArchive::mapReadOnly(std::size_t maximumBytes) {
+    if (mapping_) return core::Status::ok();
+    std::error_code ec;
+    const auto rawSize = std::filesystem::file_size(path_, ec);
+    if (ec) return core::Status::error(core::StatusCode::NotFound, "APK archive size could not be read");
+    if (rawSize == 0U) return invalid("APK archive is empty");
+    if (rawSize > maximumBytes)
+        return core::Status::error(core::StatusCode::ResourceExhausted,
+                                   "APK archive exceeds configured mapping limit");
+    const auto size = static_cast<std::size_t>(rawSize);
+    auto mapping = std::make_shared<Mapping>();
+#if defined(_WIN32)
+    mapping->file = CreateFileW(path_.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (mapping->file == INVALID_HANDLE_VALUE)
+        return core::Status::error(core::StatusCode::NotFound, "APK archive could not be mapped");
+    LARGE_INTEGER mappedSize{};
+    if (!GetFileSizeEx(mapping->file, &mappedSize) || mappedSize.QuadPart < 0 ||
+        static_cast<std::uint64_t>(mappedSize.QuadPart) != rawSize)
+        return invalid("APK archive size changed while preparing mapping");
+    mapping->mapping = CreateFileMappingW(mapping->file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mapping->mapping)
+        return core::Status::error(core::StatusCode::InternalError, "APK file mapping could not be created");
+    const auto view = MapViewOfFile(mapping->mapping, FILE_MAP_READ, 0, 0, 0);
+    if (!view)
+        return core::Status::error(core::StatusCode::InternalError, "APK file mapping view could not be created");
+    mapping->data = reinterpret_cast<const std::byte*>(view);
+    mapping->size = size;
+#else
+    const int fd = ::open(path_.c_str(), O_RDONLY);
+    if (fd < 0) return core::Status::error(core::StatusCode::NotFound, "APK archive could not be mapped");
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) != rawSize) {
+        ::close(fd);
+        return invalid("APK archive size changed while preparing mapping");
+    }
+    void* view = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (view == MAP_FAILED)
+        return core::Status::error(core::StatusCode::InternalError, "APK file mapping could not be created");
+    mapping->data = reinterpret_cast<const std::byte*>(view);
+    mapping->size = size;
+#endif
+    mapping_ = std::move(mapping);
+    return core::Status::ok();
+}
+
+core::Status ZipArchive::compressedView(const ZipEntry& entry, std::size_t maximumBytes,
+                                        std::span<const std::byte>& out) const {
+    out = {};
+    if (!mapping_)
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "APK archive does not have a read-only mapping");
+    if (entry.compressedSize > maximumBytes)
+        return core::Status::error(core::StatusCode::ResourceExhausted,
+                                   "APK entry exceeds configured compressed limit");
+    const std::span<const std::byte> bytes(mapping_->data, mapping_->size);
+    if (!within(entry.localHeaderOffset, 30U, bytes.size()) || u32(bytes, entry.localHeaderOffset) != 0x04034b50U)
+        return invalid("APK local entry header is invalid");
+    const std::uint16_t nameLength = u16(bytes, entry.localHeaderOffset + 26U);
+    const std::uint16_t extraLength = u16(bytes, entry.localHeaderOffset + 28U);
+    const std::uint64_t dataOffset = static_cast<std::uint64_t>(entry.localHeaderOffset) + 30ULL +
+                                     nameLength + extraLength;
+    if (!within(dataOffset, entry.compressedSize, bytes.size()))
+        return invalid("APK compressed entry data is truncated");
+    out = bytes.subspan(static_cast<std::size_t>(dataOffset), entry.compressedSize);
+    return core::Status::ok();
+}
+
 core::Status ZipArchive::readCompressed(const ZipEntry& entry, std::size_t maximumBytes,
                                         std::vector<std::byte>& out) const {
     out.clear();
@@ -176,6 +278,12 @@ core::Status ZipArchive::read(const ZipEntry& entry, std::size_t maximumBytes,
     const std::size_t compressedLimit = maximumBytes > std::numeric_limits<std::size_t>::max() - kCompressionOverheadAllowance
         ? std::numeric_limits<std::size_t>::max()
         : maximumBytes + kCompressionOverheadAllowance;
+    if (mapping_) {
+        std::span<const std::byte> compressed;
+        auto status = compressedView(entry, compressedLimit, compressed);
+        if (!status) return status;
+        return decode(entry, compressed, maximumBytes, out);
+    }
     std::vector<std::byte> compressed;
     auto status = readCompressed(entry, compressedLimit, compressed);
     if (!status) return status;

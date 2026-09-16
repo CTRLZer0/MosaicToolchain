@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <mosaic/dependency/SummaryCache.h>
+#include "../../src/dependency/src/android/ZipArchive.h"
 
 namespace md = mosaic::dependency;
 namespace {
@@ -202,6 +203,26 @@ int main() {
             assert(serialImage.imports[j].name == parallelImage.imports[j].name);
         for (std::size_t j = 0; j < serialImage.exports.size(); ++j)
             assert(serialImage.exports[j].name == parallelImage.exports[j].name);
+    }
+
+    {
+        namespace ad = mosaic::dependency::android_detail;
+        ad::ZipArchive archive;
+        assert(ad::ZipArchive::open(path, archive));
+        assert(archive.mapReadOnly(64U * 1024U * 1024U));
+        assert(archive.mapped());
+        const auto* dexEntry = archive.find("classes.dex");
+        assert(dexEntry);
+        std::span<const std::byte> mappedBytes;
+        assert(archive.compressedView(*dexEntry, 16U * 1024U * 1024U, mappedBytes));
+        std::vector<std::byte> streamedBytes;
+        assert(archive.readCompressed(*dexEntry, 16U * 1024U * 1024U, streamedBytes));
+        assert(mappedBytes.size() == streamedBytes.size());
+        assert(std::equal(mappedBytes.begin(), mappedBytes.end(), streamedBytes.begin()));
+        std::vector<std::byte> mappedDecoded, streamedDecoded;
+        assert(archive.decode(*dexEntry, mappedBytes, 16U * 1024U * 1024U, mappedDecoded));
+        assert(archive.decode(*dexEntry, streamedBytes, 16U * 1024U * 1024U, streamedDecoded));
+        assert(mappedDecoded == streamedDecoded);
     }
 
     md::InspectionReport rootOnly; status = engine.inspect({path, false}, rootOnly);

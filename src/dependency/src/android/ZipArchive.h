@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -22,6 +23,10 @@ struct ZipEntry {
 class ZipArchive {
 public:
     static core::Status open(const std::filesystem::path& path, ZipArchive& out);
+    core::Status mapReadOnly(std::size_t maximumBytes);
+    bool mapped() const noexcept { return static_cast<bool>(mapping_); }
+    core::Status compressedView(const ZipEntry& entry, std::size_t maximumBytes,
+                                std::span<const std::byte>& out) const;
     core::Status readCompressed(const ZipEntry& entry, std::size_t maximumBytes,
                                 std::vector<std::byte>& out) const;
     core::Status decode(const ZipEntry& entry, std::span<const std::byte> compressed,
@@ -32,6 +37,8 @@ public:
     const ZipEntry* find(std::string_view name) const noexcept;
 
 private:
+    struct Mapping;
+    std::shared_ptr<Mapping> mapping_;
     std::filesystem::path path_;
     std::vector<ZipEntry> entries_;
 };

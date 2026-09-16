@@ -174,3 +174,6 @@ APK DEX and native ELF members now use independent content-addressed image summa
 
 ### Gap clustering
 `mosaic-deps gaps` groups root imports by resolved provider, DEX/OO owner, Objective-C family, special lookup mode, or native-unresolved fallback. Clusters aggregate static/runtime weight and report whether matching donor images already exist in the resolved closure. This keeps resolution failure explicit instead of treating missing evidence as a proven dependency.
+
+### Zero-copy APK member reads
+For sufficiently large parallel APK inspections, the ZIP layer may map the archive read-only and expose validated spans over compressed members. Hashing and inflate then consume the mapped bytes directly, avoiding one compressed-buffer allocation/copy per member; streaming remains the fallback and the cache identity is unchanged.

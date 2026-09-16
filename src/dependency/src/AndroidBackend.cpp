@@ -90,10 +90,17 @@ core::Status inspectAndroidMember(const ZipArchive& archive, const ZipEntry& ent
     if (!request.incrementalCacheDirectory.empty())
         memberCache.emplace(request.incrementalCacheDirectory);
     if (memberCache.has_value()) {
-        std::vector<std::byte> compressed;
-        auto status = archive.readCompressed(entry, compressedLimit(maximumBytes), compressed);
+        std::vector<std::byte> compressedStorage;
+        std::span<const std::byte> compressed;
+        core::Status status;
+        if (archive.mapped()) {
+            status = archive.compressedView(entry, compressedLimit(maximumBytes), compressed);
+        } else {
+            status = archive.readCompressed(entry, compressedLimit(maximumBytes), compressedStorage);
+            compressed = compressedStorage;
+        }
         if (!status) { result.failure = Failure{image.path, status.message}; return core::Status::ok(); }
-        status = SummaryCache::contentKey(image.path, std::span<const std::byte>(compressed), memberKey);
+        status = SummaryCache::contentKey(image.path, compressed, memberKey);
         if (!status) { result.failure = Failure{image.path, status.message}; return core::Status::ok(); }
         ++result.cacheStats.fingerprintHashes;
         result.cacheStats.fingerprintBytes += compressed.size();
@@ -219,6 +226,10 @@ public:
                                        "Android dependency closure exceeded maximumImages");
         std::vector<AndroidMemberResult> results(members.size());
         const auto workers = androidMemberParallelism(request, members.size(), compressedBytes);
+        if (workers > 1U && compressedBytes >= 8ULL * 1024ULL * 1024ULL) {
+            constexpr std::size_t kMaximumMappedApkBytes = 1024ULL * 1024ULL * 1024ULL;
+            (void)archive.mapReadOnly(kMaximumMappedApkBytes);
+        }
         if (workers == 1U) {
             for (std::size_t i = 0; i < members.size(); ++i)
                 results[i].status = inspectAndroidMember(archive, *members[i], request, results[i]);

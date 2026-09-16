@@ -301,6 +301,7 @@ struct DonorIndexedImage {
     std::string artifact;
     std::string image;
     std::filesystem::path path;
+    std::uint64_t artifactBytes = 0;
     std::vector<std::string> api;
     std::vector<std::string> exactSymbols;
 };
@@ -311,15 +312,15 @@ struct DonorIndex {
     std::size_t postingEntries = 0;
 };
 
-enum class DonorCoverageCostModel { Uniform, ApiSurface };
+enum class DonorCoverageCostModel { Uniform, ApiSurface, BinarySize };
 
 struct DonorCoverageOptions {
     std::size_t maximumDonors = 8;
     std::size_t maximumReportedSymbols = 64;
     double targetCoverage = 1.0;
     DonorCoverageCostModel costModel = DonorCoverageCostModel::Uniform;
-    // Zero means unlimited. Under ApiSurface this is the maximum cumulative
-    // exported API surface admitted by the plan.
+    // Zero means unlimited. The unit follows costModel: exported API count for
+    // ApiSurface, MiB for BinarySize.
     double maximumCost = 0.0;
 };
 
@@ -337,6 +338,7 @@ struct DonorCoverageSelection {
 };
 
 struct DonorCoveragePlan {
+    DonorCoverageCostModel costModel = DonorCoverageCostModel::Uniform;
     std::vector<DonorCoverageSelection> selections;
     std::vector<std::string> uncoveredSymbols;
     std::size_t demandSymbols = 0;
@@ -349,6 +351,7 @@ struct DonorCoveragePlan {
 };
 
 struct DonorContractCoveragePlan {
+    DonorCoverageCostModel costModel = DonorCoverageCostModel::Uniform;
     std::vector<DonorCoverageSelection> selections;
     std::vector<std::string> uncoveredContracts;
     std::size_t demandContracts = 0;

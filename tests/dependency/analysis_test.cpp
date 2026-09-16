@@ -570,6 +570,18 @@ int main() {
         assert(budgetCostPlan.selections[0].cumulativeCost == 1.0);
         assert(budgetCostPlan.coveredSymbols == 1U);
         assert(budgetCostPlan.costBudgetExhausted);
+        md::DonorIndex sizeCostIndex = costIndex;
+        for (auto& image : sizeCostIndex.images) {
+            if (image.artifact == "/tmp/cost-large") image.artifactBytes = 100ULL * 1024ULL * 1024ULL;
+            if (image.artifact == "/tmp/cost-small") image.artifactBytes = 1ULL * 1024ULL * 1024ULL;
+        }
+        md::DonorCoverageOptions sizeCost = uniformCost;
+        sizeCost.costModel = md::DonorCoverageCostModel::BinarySize;
+        md::DonorCoveragePlan sizeCostPlan;
+        assert(md::buildDonorCoveragePlan(costSubject, sizeCostIndex, sizeCost, sizeCostPlan));
+        assert(sizeCostPlan.selections.size() == 1U);
+        assert(sizeCostPlan.selections[0].artifact == "/tmp/cost-small");
+        assert(sizeCostPlan.selections[0].estimatedCost == 1.0);
 
         md::InspectionReport contractSubject;
         md::Image contractConsumer;

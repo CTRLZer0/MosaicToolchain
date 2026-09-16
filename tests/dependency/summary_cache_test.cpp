@@ -92,6 +92,7 @@ int main() {
     donorImage.artifact = "/tmp/provider";
     donorImage.image = "libProvider";
     donorImage.path = "/tmp/libProvider.dylib";
+    donorImage.artifactBytes = 1234567U;
     donorImage.api = {"bar", "foo"};
     donorImage.exactSymbols = {"_bar", "_foo"};
     donorIndex.images.push_back(donorImage);
@@ -108,6 +109,7 @@ int main() {
     assert(cache.loadDonorIndexByKey(donorCorpusKey, restoredDonorIndex, donorHit, &stats));
     assert(donorHit && stats.donorIndexHits == 1U && stats.donorIndexStores == 1U);
     assert(restoredDonorIndex.images.size() == 1U);
+    assert(restoredDonorIndex.images[0].artifactBytes == donorImage.artifactBytes);
     assert(restoredDonorIndex.images[0].api == donorImage.api);
     assert(restoredDonorIndex.images[0].exactSymbols == donorImage.exactSymbols);
     assert(restoredDonorIndex.postings.at("foo") == std::vector<std::uint32_t>{0U});

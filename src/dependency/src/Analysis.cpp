@@ -66,6 +66,14 @@ std::optional<std::string> providerContractToken(std::string_view provider) {
 double donorCoverageCost(const DonorIndexedImage& image, DonorCoverageCostModel model) {
     if (model == DonorCoverageCostModel::ApiSurface)
         return static_cast<double>(std::max<std::size_t>(1U, image.api.size()));
+    if (model == DonorCoverageCostModel::BinarySize) {
+        constexpr double kMiB = 1024.0 * 1024.0;
+        if (image.artifactBytes != 0U)
+            return std::max(0.001, static_cast<double>(image.artifactBytes) / kMiB);
+        // Virtual/archive members do not always have an independently stat-able
+        // path. Keep the fallback neutral rather than fabricating a byte size.
+        return 1.0;
+    }
     return 1.0;
 }
 
@@ -1687,6 +1695,17 @@ core::Status buildDonorIndex(std::span<const InspectionReport> corpus, DonorInde
             indexed.artifact = artifact;
             indexed.image = image.identity;
             indexed.path = image.path;
+            std::error_code sizeError;
+            if (std::filesystem::is_regular_file(image.path, sizeError) && !sizeError) {
+                indexed.artifactBytes = std::filesystem::file_size(image.path, sizeError);
+                if (sizeError) indexed.artifactBytes = 0U;
+            } else {
+                sizeError.clear();
+                if (report.images.size() == 1U && std::filesystem::is_regular_file(report.root, sizeError) && !sizeError) {
+                    indexed.artifactBytes = std::filesystem::file_size(report.root, sizeError);
+                    if (sizeError) indexed.artifactBytes = 0U;
+                }
+            }
             indexed.api.reserve(image.exports.size());
             indexed.exactSymbols.reserve(image.exports.size());
             for (const auto& exported : image.exports) {
@@ -1865,6 +1884,7 @@ core::Status buildDonorCoveragePlan(const InspectionReport& subject,
                                    DonorCoverageOptions options,
                                    DonorCoveragePlan& out) {
     out = {};
+    out.costModel = options.costModel;
     out.corpusImages = index.images.size();
     if (options.maximumDonors == 0U || options.maximumReportedSymbols == 0U ||
         !(options.targetCoverage > 0.0 && options.targetCoverage <= 1.0) ||
@@ -1975,6 +1995,7 @@ core::Status buildDonorContractCoveragePlan(const InspectionReport& subject,
                                            DonorCoverageOptions options,
                                            DonorContractCoveragePlan& out) {
     out = {};
+    out.costModel = options.costModel;
     out.corpusImages = index.images.size();
     if (options.maximumDonors == 0U || options.maximumReportedSymbols == 0U ||
         !(options.targetCoverage > 0.0 && options.targetCoverage <= 1.0))

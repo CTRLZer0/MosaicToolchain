@@ -182,3 +182,5 @@ For sufficiently large parallel APK inspections, the ZIP layer may map the archi
 `donor-cover --cost api` ranks marginal coverage against the square root of the donor API surface. The raw API count is still reported as estimated cost; the sublinear scoring avoids over-penalizing foundational libraries while preferring compact donors when coverage is comparable. `--cost uniform` remains the compatibility/default policy.
 
 `donor-cover --cost api --cost-budget N` adds a hard API-surface budget. Plans expose per-step `cumulativeCost` plus `costBudgetExhausted`, so callers can render a coverage/cost frontier or stop work when a porting budget is consumed.
+
+`donor-cover --cost size` uses persisted physical artifact size as a second cost axis, reported in MiB. This is intentionally separate from `api`: API surface approximates semantic porting complexity, while binary size approximates ingestion/storage cost. Virtual members without an independent physical path use a neutral fallback rather than a fabricated size.

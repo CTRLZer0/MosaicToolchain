@@ -570,9 +570,29 @@ void printDonorText(const md::DonorPlan& plan) {
   }
 }
 
+std::string_view donorCoverageCostModelName(md::DonorCoverageCostModel model) {
+  switch (model) {
+    case md::DonorCoverageCostModel::Uniform: return "uniform";
+    case md::DonorCoverageCostModel::ApiSurface: return "api";
+    case md::DonorCoverageCostModel::BinarySize: return "size";
+  }
+  return "unknown";
+}
+
+std::string_view donorCoverageCostUnit(md::DonorCoverageCostModel model) {
+  switch (model) {
+    case md::DonorCoverageCostModel::Uniform: return "donors";
+    case md::DonorCoverageCostModel::ApiSurface: return "api";
+    case md::DonorCoverageCostModel::BinarySize: return "MiB";
+  }
+  return "unknown";
+}
+
 void printDonorCoverageJson(const md::DonorCoveragePlan& plan) {
   const double coverage = plan.totalWeight == 0.0 ? 0.0 : plan.coveredWeight / plan.totalWeight;
-  std::cout << "{\"demandSymbols\":" << plan.demandSymbols
+  std::cout << "{\"costModel\":\"" << donorCoverageCostModelName(plan.costModel)
+            << "\",\"costUnit\":\"" << donorCoverageCostUnit(plan.costModel)
+            << "\",\"demandSymbols\":" << plan.demandSymbols
             << ",\"coveredSymbols\":" << plan.coveredSymbols
             << ",\"corpusImages\":" << plan.corpusImages
             << ",\"totalWeight\":" << plan.totalWeight
@@ -610,7 +630,9 @@ void printDonorCoverageJson(const md::DonorCoveragePlan& plan) {
 
 void printDonorCoverageText(const md::DonorCoveragePlan& plan) {
   const double coverage = plan.totalWeight == 0.0 ? 0.0 : plan.coveredWeight / plan.totalWeight;
-  std::cout << "demands=" << plan.demandSymbols
+  std::cout << "cost-model=" << donorCoverageCostModelName(plan.costModel)
+            << " cost-unit=" << donorCoverageCostUnit(plan.costModel)
+            << " demands=" << plan.demandSymbols
             << " covered=" << plan.coveredSymbols
             << " corpus-images=" << plan.corpusImages
             << " donors=" << plan.selections.size()
@@ -643,7 +665,9 @@ void printDonorCoverageText(const md::DonorCoveragePlan& plan) {
 
 void printDonorContractCoverageJson(const md::DonorContractCoveragePlan& plan) {
   const double coverage = plan.totalWeight == 0.0 ? 0.0 : plan.coveredWeight / plan.totalWeight;
-  std::cout << "{\"demandContracts\":" << plan.demandContracts
+  std::cout << "{\"costModel\":\"" << donorCoverageCostModelName(plan.costModel)
+            << "\",\"costUnit\":\"" << donorCoverageCostUnit(plan.costModel)
+            << "\",\"demandContracts\":" << plan.demandContracts
             << ",\"coveredContracts\":" << plan.coveredContracts
             << ",\"corpusImages\":" << plan.corpusImages
             << ",\"totalWeight\":" << plan.totalWeight
@@ -681,7 +705,9 @@ void printDonorContractCoverageJson(const md::DonorContractCoveragePlan& plan) {
 
 void printDonorContractCoverageText(const md::DonorContractCoveragePlan& plan) {
   const double coverage = plan.totalWeight == 0.0 ? 0.0 : plan.coveredWeight / plan.totalWeight;
-  std::cout << "contracts=" << plan.demandContracts
+  std::cout << "cost-model=" << donorCoverageCostModelName(plan.costModel)
+            << " cost-unit=" << donorCoverageCostUnit(plan.costModel)
+            << " contracts=" << plan.demandContracts
             << " covered=" << plan.coveredContracts
             << " corpus-images=" << plan.corpusImages
             << " donors=" << plan.selections.size()
@@ -1129,7 +1155,7 @@ void printUsage() {
                "       mosaic-deps leverage [--json] [--trace FILE] [--support FILE] [--candidates N] [--rerank N] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps critical [--json] --entry SYMBOL [--entry SYMBOL...] [--candidates N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps donors [--json] --symbol SYMBOL [--symbol SYMBOL...] [--candidates N] [--cache DIR] <subject> <donor> [donor...]\n"
-               "       mosaic-deps donor-cover [--json] [--closure] [--contracts] [--cost uniform|api] [--cost-budget N] [--images N] [--coverage FRACTION] [--cache DIR] <subject> [donor...]\n"
+               "       mosaic-deps donor-cover [--json] [--closure] [--contracts] [--cost uniform|api|size] [--cost-budget N] [--images N] [--coverage FRACTION] [--cache DIR] <subject> [donor...]\n"
                "       mosaic-deps gaps [--json] [--clusters N] [--cache DIR] <artifact>\n"
                "       mosaic-deps prewarm [--json] --trace FILE [--images N] [--budget N] [--coverage FRACTION] [--cache DIR] <artifact>\n"
                "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
@@ -1192,7 +1218,8 @@ int main(int argc, char **argv) {
       const std::string_view value = argv[++index];
       if (value == "uniform") donorCostModel = md::DonorCoverageCostModel::Uniform;
       else if (value == "api") donorCostModel = md::DonorCoverageCostModel::ApiSurface;
-      else { std::cerr << "mosaic-deps: --cost must be uniform or api\n"; return 2; }
+      else if (value == "size") donorCostModel = md::DonorCoverageCostModel::BinarySize;
+      else { std::cerr << "mosaic-deps: --cost must be uniform, api, or size\n"; return 2; }
     }
     else if (arg == "--cost-budget" && command == "donor-cover" && index + 1 < argc)
       donorCostBudget = std::stod(argv[++index]);
@@ -1208,8 +1235,8 @@ int main(int argc, char **argv) {
     else if (!arg.empty() && arg.front() == '-') { printUsage(); return 2; }
     else artifacts.emplace_back(argv[index]);
   }
-  if (donorCostBudget < 0.0 || (donorCostBudget > 0.0 && donorCostModel != md::DonorCoverageCostModel::ApiSurface)) {
-    std::cerr << "mosaic-deps: --cost-budget requires --cost api and a non-negative budget\n";
+  if (donorCostBudget < 0.0 || (donorCostBudget > 0.0 && donorCostModel == md::DonorCoverageCostModel::Uniform)) {
+    std::cerr << "mosaic-deps: --cost-budget requires --cost api|size and a non-negative budget\n";
     return 2;
   }
   if (artifacts.empty() ||

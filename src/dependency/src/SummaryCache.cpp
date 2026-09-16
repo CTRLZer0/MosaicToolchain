@@ -23,7 +23,7 @@ constexpr std::array<char, 8> kFingerprintMagic{{'M','D','F','P','0','0','0','2'
 constexpr std::array<char, 8> kAnalysisMagic{{'M','D','P','L','A','N','0','3'}};
 constexpr std::array<char, 8> kStateMagic{{'M','D','S','T','A','T','0','5'}};
 constexpr std::array<char, 8> kGraphMagic{{'M','D','G','R','A','F','0','1'}};
-constexpr std::array<char, 8> kDonorMagic{{'M','D','O','N','R','0','0','1'}};
+constexpr std::array<char, 8> kDonorMagic{{'M','D','O','N','R','0','0','2'}};
 constexpr std::string_view kSalt = "mosaic-dependency-summary-v7-image-summaries-v1";
 constexpr std::uint32_t kMaximumCollection = 16U * 1024U * 1024U;
 constexpr std::uint32_t kMaximumString = 64U * 1024U * 1024U;
@@ -613,7 +613,7 @@ core::Status serializeDonorIndex(const std::filesystem::path& path, const DonorI
     w.bytes(kDonorMagic.data(), kDonorMagic.size());
     w.count(index.images);
     for (const auto& image : index.images) {
-        w.string(image.artifact); w.string(image.image); w.string(image.path.string());
+        w.string(image.artifact); w.string(image.image); w.string(image.path.string()); w.u64(image.artifactBytes);
         w.count(image.api); for (const auto& token : image.api) w.string(token);
         w.count(image.exactSymbols); for (const auto& symbol : image.exactSymbols) w.string(symbol);
     }
@@ -639,7 +639,8 @@ core::Status deserializeDonorIndex(const std::filesystem::path& path, DonorIndex
     index={}; index.images.resize(count);
     for (auto& image : index.images) {
         std::string pathText;
-        if (!r.string(image.artifact)||!r.string(image.image)||!r.string(pathText)) return invalid("donor image cache body is malformed");
+        if (!r.string(image.artifact)||!r.string(image.image)||!r.string(pathText)||!r.u64(image.artifactBytes))
+            return invalid("donor image cache body is malformed");
         image.path=pathText;
         std::uint32_t n=0; if(!r.count(n)) return invalid("donor api cache body is malformed"); image.api.resize(n);
         for(auto& token:image.api) if(!r.string(token)) return invalid("donor api token is malformed");

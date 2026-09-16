@@ -182,6 +182,12 @@ struct InputObservation {
 
 enum class InspectionDetail { Summary, Reachability, Full };
 
+struct ArtifactFingerprintHint {
+    std::string contentKey;
+    std::uint64_t size = 0;
+    std::int64_t writeTime = 0;
+};
+
 struct InspectionRequest {
     std::filesystem::path root;
     bool expandClosure = true;
@@ -191,6 +197,10 @@ struct InspectionRequest {
     // unchanged members when only part of a dependency closure changes.
     std::filesystem::path incrementalCacheDirectory;
     SummaryCacheStats* cacheStats = nullptr;
+    // Optional root-only content identity already validated by an orchestrator.
+    // Backends must compare the embedded stat witness with the current root
+    // before trusting the key; stale hints fall back to normal fingerprinting.
+    std::optional<ArtifactFingerprintHint> rootFingerprintHint;
     // 0 selects an implementation-defined hardware-concurrency default.
     // Backends should preserve deterministic output order regardless of this value.
     std::size_t maximumParallelism = 0;

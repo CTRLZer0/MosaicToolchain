@@ -155,3 +155,7 @@ Donor corpora can now be stored as immutable `.mdonor` indexes keyed by a domain
 ### Incremental donor shards
 
 The donor cache has a two-level layout: immutable per-artifact L1 shards plus a merged L2 corpus index. On an L2 miss, unchanged donors are loaded from their content-keyed shards and only changed donors are reinspected; shard merges deduplicate artifact/image/path identities before rebuilding global postings. In the Xcode donor test, changing only one of four donor copies produced three shard hits, one shard miss/store and one donor image reinspection, reducing rebuild latency from about 2.80 s cold to about 0.09 s while preserving identical ranking output.
+
+### Prevalidated artifact fingerprint hints
+
+Higher-level orchestrators that already resolved a root content key can attach that key together with the exact stat witness to an inspection request. The Mach-O backend accepts the hint only while the current root size/mtime still matches; stale hints fall back to normal strong fingerprinting. In the copied Xcode donor corpus this reduced cold full-content fingerprints from nine to five, and a one-donor incremental rebuild from two hashes to one, without changing ranking output.

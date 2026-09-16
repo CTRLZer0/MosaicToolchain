@@ -657,6 +657,39 @@ int main() {
   assert(imageStats.imageHits == 1U && imageStats.imageMisses == 1U &&
          imageStats.imageStores == 1U);
 
+  // A prevalidated root fingerprint may be forwarded by an orchestrator. The
+  // backend must reuse it only while its stat witness still matches.
+  const auto hintedRoot = writeFile(tree.root / "HintedRoot", modernArm64());
+  const auto hintCacheDirectory = tree.root / "hint-cache";
+  md::SummaryCache hintCache(hintCacheDirectory);
+  md::SummaryCacheStats resolveHintStats;
+  std::string hintedKey; bool hintedMetadataHit = false; md::ArtifactWitness hintedWitness;
+  status = hintCache.resolveContentKey(hintedRoot, hintedKey, hintedMetadataHit,
+                                       &resolveHintStats, &hintedWitness);
+  assert(status && resolveHintStats.fingerprintHashes == 1U);
+  md::InspectionRequest hintedRequest{hintedRoot, false};
+  hintedRequest.detail = md::InspectionDetail::Summary;
+  hintedRequest.incrementalCacheDirectory = hintCacheDirectory;
+  hintedRequest.rootFingerprintHint =
+      md::ArtifactFingerprintHint{hintedKey, hintedWitness.size, hintedWitness.writeTime};
+  md::SummaryCacheStats hintedStats; hintedRequest.cacheStats = &hintedStats;
+  md::InspectionReport hintedReport;
+  status = engine.inspect(hintedRequest, hintedReport);
+  assert(status && hintedReport.images.size() == 1U);
+  assert(hintedStats.fingerprintHintHits == 1U);
+  assert(hintedStats.fingerprintHintMisses == 0U && hintedStats.fingerprintHashes == 0U);
+  assert(hintedStats.imageMisses == 1U && hintedStats.imageStores == 1U);
+  {
+    std::ofstream append(hintedRoot, std::ios::binary | std::ios::app);
+    append.put('\0'); assert(append);
+  }
+  hintedStats = {}; hintedReport = {};
+  status = engine.inspect(hintedRequest, hintedReport);
+  assert(status && hintedReport.images.size() == 1U);
+  assert(hintedStats.fingerprintHintHits == 0U && hintedStats.fingerprintHintMisses == 1U);
+  assert(hintedStats.fingerprintHashes == 1U);
+  assert(hintedStats.imageMisses == 1U && hintedStats.imageStores == 1U);
+
   const auto wrapRoot = writeFile(tree.root / "Wraparound", armv7WraparoundBind());
   md::InspectionReport wrapReport;
   status = engine.inspect({wrapRoot, false}, wrapReport);

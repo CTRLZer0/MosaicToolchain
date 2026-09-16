@@ -738,6 +738,8 @@ void printCacheStats(const md::SummaryCacheStats& stats, const std::filesystem::
               << " donor-shard-misses=" << stats.donorShardMisses
               << " donor-shard-stores=" << stats.donorShardStores
               << " fingerprint-metadata-hits=" << stats.fingerprintMetadataHits
+              << " fingerprint-hint-hits=" << stats.fingerprintHintHits
+              << " fingerprint-hint-misses=" << stats.fingerprintHintMisses
               << " fingerprint-hashes=" << stats.fingerprintHashes
               << " fingerprint-bytes=" << stats.fingerprintBytes
               << " input-validation-hits=" << stats.inputValidationHits
@@ -1044,8 +1046,11 @@ int main(int argc, char **argv) {
       return 2;
     }
     auto inspectSummaryRoot = [&](const std::filesystem::path& artifact,
-                                  md::InspectionReport& report) -> mosaic::core::Status {
+                                  md::InspectionReport& report,
+                                  std::optional<md::ArtifactFingerprintHint> fingerprintHint = std::nullopt)
+        -> mosaic::core::Status {
       md::InspectionRequest request{artifact, false};
+      request.rootFingerprintHint = std::move(fingerprintHint);
       request.detail = md::InspectionDetail::Summary;
       request.maximumParallelism = maximumParallelism;
       if (useCache) {
@@ -1064,16 +1069,19 @@ int main(int argc, char **argv) {
     bool donorIndexHit = false;
     std::string donorCorpusKey;
     std::vector<std::string> donorArtifactKeys;
+    std::vector<md::ArtifactFingerprintHint> donorFingerprintHints;
     if (useCache) {
       md::SummaryCache donorCache(cacheDirectory);
       donorArtifactKeys.reserve(artifacts.size() - 1U);
+      donorFingerprintHints.reserve(artifacts.size() - 1U);
       for (std::size_t i = 1; i < artifacts.size(); ++i) {
-        std::string artifactKey; bool metadataHit = false;
-        status = donorCache.resolveContentKey(artifacts[i], artifactKey, metadataHit, &cacheStats);
+        std::string artifactKey; bool metadataHit = false; md::ArtifactWitness provenWitness;
+        status = donorCache.resolveContentKey(artifacts[i], artifactKey, metadataHit, &cacheStats, &provenWitness);
         if (!status) {
           std::cerr << "mosaic-deps: " << artifacts[i].string() << ": " << status.message << '\n';
           return 1;
         }
+        donorFingerprintHints.push_back({artifactKey, provenWitness.size, provenWitness.writeTime});
         donorArtifactKeys.push_back(std::move(artifactKey));
       }
       donorCorpusKey = md::SummaryCache::donorCorpusKey(donorArtifactKeys);
@@ -1091,7 +1099,7 @@ int main(int argc, char **argv) {
           if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
           if (!shardHit) {
             md::InspectionReport donor;
-            status = inspectSummaryRoot(artifacts[i], donor);
+            status = inspectSummaryRoot(artifacts[i], donor, donorFingerprintHints[i - 1U]);
             if (!status) {
               std::cerr << "mosaic-deps: " << artifacts[i].string() << ": " << status.message << '\n';
               return 1;

@@ -174,6 +174,14 @@ core::Status loadOrParseImage(const std::filesystem::path& path,
   }
 
   SummaryCache cache(request.incrementalCacheDirectory);
+  bool rootHintEligible = false;
+  if (request.rootFingerprintHint.has_value() &&
+      !request.rootFingerprintHint->contentKey.empty()) {
+    const auto rootCanonical = canonicalFile(request.root);
+    const auto imageCanonical = canonicalFile(path);
+    rootHintEligible = rootCanonical.has_value() && imageCanonical.has_value() &&
+                       *rootCanonical == *imageCanonical;
+  }
   // A warm invocation stays metadata-only. On a fingerprint miss, read the
   // artifact once and share that immutable snapshot between hashing and parsing.
   for (unsigned attempt = 0; attempt < 2U; ++attempt) {
@@ -183,9 +191,22 @@ core::Status loadOrParseImage(const std::filesystem::path& path,
 
     std::string artifactKey;
     bool metadataHit = false;
-    status = cache.lookupContentKey(path, witness, artifactKey, metadataHit,
-                                    request.cacheStats);
-    if (!status) return status;
+    if (rootHintEligible) {
+      const auto& hint = *request.rootFingerprintHint;
+      if (witness.size == hint.size && witness.writeTime == hint.writeTime) {
+        artifactKey = hint.contentKey;
+        metadataHit = true;
+        if (request.cacheStats) ++request.cacheStats->fingerprintHintHits;
+      } else {
+        rootHintEligible = false;
+        if (request.cacheStats) ++request.cacheStats->fingerprintHintMisses;
+      }
+    }
+    if (!metadataHit) {
+      status = cache.lookupContentKey(path, witness, artifactKey, metadataHit,
+                                      request.cacheStats);
+      if (!status) return status;
+    }
     if (metadataHit) {
       bool imageHit = false;
       status = cache.loadImageByKey(artifactKey, queryKey, image, imageHit,

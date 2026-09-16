@@ -51,6 +51,8 @@ struct SummaryCacheStats {
     std::size_t donorShardMisses = 0;
     std::size_t donorShardStores = 0;
     std::size_t fingerprintMetadataHits = 0;
+    std::size_t fingerprintHintHits = 0;
+    std::size_t fingerprintHintMisses = 0;
     std::size_t fingerprintHashes = 0;
     std::uint64_t fingerprintBytes = 0;
     std::size_t inputValidationHits = 0;
@@ -67,7 +69,9 @@ struct SummaryCacheStats {
         imageHits += other.imageHits; imageMisses += other.imageMisses; imageStores += other.imageStores;
         donorIndexHits += other.donorIndexHits; donorIndexMisses += other.donorIndexMisses; donorIndexStores += other.donorIndexStores;
         donorShardHits += other.donorShardHits; donorShardMisses += other.donorShardMisses; donorShardStores += other.donorShardStores;
-        fingerprintMetadataHits += other.fingerprintMetadataHits; fingerprintHashes += other.fingerprintHashes;
+        fingerprintMetadataHits += other.fingerprintMetadataHits;
+        fingerprintHintHits += other.fingerprintHintHits; fingerprintHintMisses += other.fingerprintHintMisses;
+        fingerprintHashes += other.fingerprintHashes;
         fingerprintBytes += other.fingerprintBytes; inputValidationHits += other.inputValidationHits; inputValidationMisses += other.inputValidationMisses;
         prunedEntries += other.prunedEntries; prunedBytes += other.prunedBytes;
     }
@@ -148,7 +152,8 @@ public:
     // stat witness; changed or racily-clean files fall back to a full content
     // fingerprint and refresh the witness.
     core::Status resolveContentKey(const std::filesystem::path& artifact, std::string& out,
-                                   bool& metadataHit, SummaryCacheStats* stats = nullptr) const;
+                                   bool& metadataHit, SummaryCacheStats* stats = nullptr,
+                                   ArtifactWitness* provenWitness = nullptr) const;
 
     // Snapshot-oriented fingerprint API. It lets a backend reuse bytes it has
     // already read for parsing while preserving the same racy-file checks as

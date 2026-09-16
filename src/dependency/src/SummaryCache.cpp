@@ -743,12 +743,14 @@ core::Status lookupContentKeyWitness(const std::filesystem::path& directory,
 
 core::Status resolveContentKeyFast(const std::filesystem::path& directory,
                                    const std::filesystem::path& artifact, std::string& out,
-                                   bool& metadataHit, SummaryCacheStats* stats) {
+                                   bool& metadataHit, SummaryCacheStats* stats,
+                                   ArtifactWitness* provenWitness = nullptr) {
     metadataHit=false;
     const auto normalized=normalizedAbsolutePath(artifact);
     ArtifactWitness current;auto status=fileWitness(normalized,current);if(!status)return status;
     status=lookupContentKeyWitness(directory,normalized,current,out,metadataHit,stats);
-    if(!status||metadataHit)return status;
+    if(!status)return status;
+    if(metadataHit){if(provenWitness)*provenWitness=current;return status;}
     for(unsigned attempt=0;attempt<2;++attempt){
         ArtifactWitness before;status=fileWitness(normalized,before);if(!status)return status;
         status=SummaryCache::contentKey(normalized,out);if(!status)return status;
@@ -757,6 +759,7 @@ core::Status resolveContentKeyFast(const std::filesystem::path& directory,
         if(!sameWitness(before,after))continue;
         status=writeFingerprintRecord(fingerprintRecordPath(directory,normalized),
                                       normalized.generic_string(),after,out);
+        if(status&&provenWitness)*provenWitness=after;
         return status;
     }
     return ioError("dependency artifact changed while fingerprinting");
@@ -870,8 +873,9 @@ core::Status SummaryCache::resolveContentKeyFromBytes(
 }
 
 core::Status SummaryCache::resolveContentKey(const std::filesystem::path& artifact, std::string& out,
-                                                  bool& metadataHit, SummaryCacheStats* stats) const {
-    return resolveContentKeyFast(directory_, artifact, out, metadataHit, stats);
+                                                  bool& metadataHit, SummaryCacheStats* stats,
+                                                  ArtifactWitness* provenWitness) const {
+    return resolveContentKeyFast(directory_, artifact, out, metadataHit, stats, provenWitness);
 }
 
 core::Status SummaryCache::load(const std::filesystem::path& artifact, InspectionReport& report, bool& hit, SummaryCacheStats* stats) const {

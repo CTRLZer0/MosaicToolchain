@@ -339,6 +339,23 @@ int main() {
         assert(leverage.candidates[0].actionableAffected == 4U);
         assert(leverage.candidates[0].consumerImages == 1U);
 
+        md::CriticalOptions criticalOptions;
+        criticalOptions.maximumCandidates = 4U;
+        criticalOptions.maximumReachableSymbols = 32U;
+        const std::vector<std::string> criticalEntries{"D"};
+        md::CriticalPlan critical;
+        assert(md::buildCriticalPlan(indexed, criticalEntries, criticalOptions, critical));
+        assert(critical.reachableSymbols == 4U);
+        assert(critical.graphEdges == 4U);
+        assert(critical.iterations > 0U);
+        assert(!critical.candidates.empty());
+        assert(critical.candidates[0].symbol == "A");
+        assert(critical.candidates[0].immediateDominator == "D");
+        assert(critical.candidates[0].dominatedSymbols == 3U);
+        assert(critical.candidates[0].actionableDominated == 3U);
+        assert(std::none_of(critical.candidates.begin(), critical.candidates.end(),
+                            [](const auto& candidate) { return candidate.symbol == "D"; }));
+
         md::InspectionReport cyclicReport;
         cyclicReport.backend = "leverage-scc-test";
         md::Image cyclicImage;

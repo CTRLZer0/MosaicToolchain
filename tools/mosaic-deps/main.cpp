@@ -447,6 +447,44 @@ void printLeverageText(const md::LeveragePlan& plan) {
   }
 }
 
+void printCriticalJson(const md::CriticalPlan& plan) {
+  std::cout << "{\"reachableSymbols\":" << plan.reachableSymbols
+            << ",\"graphEdges\":" << plan.graphEdges
+            << ",\"iterations\":" << plan.iterations
+            << ",\"candidates\":[";
+  for (std::size_t i = 0; i < plan.candidates.size(); ++i) {
+    if (i) std::cout << ',';
+    const auto& c = plan.candidates[i];
+    std::cout << "{\"symbol\":\"" << jsonEscape(c.symbol)
+              << "\",\"immediateDominator\":\"" << jsonEscape(c.immediateDominator)
+              << "\",\"dominatedSymbols\":" << c.dominatedSymbols
+              << ",\"actionableDominated\":" << c.actionableDominated
+              << ",\"staticReferences\":" << c.staticReferences
+              << ",\"runtimeHits\":" << c.runtimeHits
+              << ",\"priority\":" << c.priority
+              << ",\"score\":" << c.score
+              << ",\"actionable\":" << (c.actionable ? "true" : "false") << '}';
+  }
+  std::cout << "]}\n";
+}
+
+void printCriticalText(const md::CriticalPlan& plan) {
+  std::cout << "reachable=" << plan.reachableSymbols
+            << " graph-edges=" << plan.graphEdges
+            << " iterations=" << plan.iterations
+            << " candidates=" << plan.candidates.size() << '\n';
+  for (const auto& c : plan.candidates) {
+    std::cout << c.score
+              << " dominated=" << c.dominatedSymbols
+              << " actionable=" << c.actionableDominated
+              << " refs=" << c.staticReferences
+              << " hits=" << c.runtimeHits
+              << (c.actionable ? " actionable" : "");
+    if (!c.immediateDominator.empty()) std::cout << " idom=" << c.immediateDominator;
+    std::cout << ' ' << c.symbol << '\n';
+  }
+}
+
 void printDeltaJson(const md::IncrementalDelta& delta) {
   std::cout << "{\"changedSymbols\":[";
   for (std::size_t i = 0; i < delta.changedSymbols.size(); ++i) {
@@ -796,6 +834,7 @@ void printUsage() {
                "       mosaic-deps why [--json] --entry SYMBOL [--entry SYMBOL...] --symbol SYMBOL [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps delta [--json] [--trace FILE] [--support FILE] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps leverage [--json] [--trace FILE] [--support FILE] [--candidates N] [--rerank N] [--depth N] [--budget N] [--cache DIR] <artifact>\n"
+               "       mosaic-deps critical [--json] --entry SYMBOL [--entry SYMBOL...] [--candidates N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps prewarm [--json] --trace FILE [--images N] [--budget N] [--coverage FRACTION] [--cache DIR] <artifact>\n"
                "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
                "       common options: --no-cache --cache-stats --jobs N\n"
@@ -812,7 +851,7 @@ int main(int argc, char **argv) {
   if (argc < 3) { printUsage(); return 2; }
   const std::string_view command = argv[1];
   if (command != "inspect" && command != "plan" && command != "refine" &&
-      command != "impact" && command != "why" && command != "delta" && command != "leverage" && command != "prewarm" &&
+      command != "impact" && command != "why" && command != "delta" && command != "leverage" && command != "critical" && command != "prewarm" &&
       command != "corpus") {
     printUsage(); return 2;
   }
@@ -829,7 +868,7 @@ int main(int argc, char **argv) {
   std::vector<std::string> impactSymbols;
   bool rapidTypeAnalysis = false;
   std::size_t refinementDepth = 4;
-  std::size_t refinementBudget = 4096;
+  std::size_t refinementBudget = command == "critical" ? 1000000U : 4096U;
   std::size_t prewarmImages = 8;
   double prewarmCoverage = 0.95;
   std::size_t leverageCandidates = 20;
@@ -849,10 +888,10 @@ int main(int argc, char **argv) {
     else if (arg == "--blocker" && command == "refine" && index + 1 < argc) blockers.emplace_back(argv[++index]);
     else if (arg == "--symbol" && (command == "impact" || command == "why") && index + 1 < argc) impactSymbols.emplace_back(argv[++index]);
     else if (arg == "--depth" && (command == "refine" || command == "impact" || command == "why" || command == "delta" || command == "leverage") && index + 1 < argc) refinementDepth = static_cast<std::size_t>(std::stoull(argv[++index]));
-    else if (arg == "--budget" && (command == "refine" || command == "impact" || command == "why" || command == "delta" || command == "leverage" || command == "prewarm") && index + 1 < argc) refinementBudget = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--budget" && (command == "refine" || command == "impact" || command == "why" || command == "delta" || command == "leverage" || command == "critical" || command == "prewarm") && index + 1 < argc) refinementBudget = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--images" && command == "prewarm" && index + 1 < argc) prewarmImages = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--coverage" && command == "prewarm" && index + 1 < argc) prewarmCoverage = std::stod(argv[++index]);
-    else if (arg == "--candidates" && command == "leverage" && index + 1 < argc) leverageCandidates = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--candidates" && (command == "leverage" || command == "critical") && index + 1 < argc) leverageCandidates = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--rerank" && command == "leverage" && index + 1 < argc) leverageRerank = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (!arg.empty() && arg.front() == '-') { printUsage(); return 2; }
     else artifacts.emplace_back(argv[index]);
@@ -961,9 +1000,14 @@ int main(int argc, char **argv) {
     if (impactSymbols.size() != 1U) { std::cerr << "mosaic-deps: why requires exactly one --symbol\n"; return 2; }
   }
 
+  if (command == "critical" && entryPoints.empty()) {
+    std::cerr << "mosaic-deps: critical requires at least one --entry\n";
+    return 2;
+  }
+
   PlanningBase base;
   const auto detail = command == "why" ? md::InspectionDetail::Full
-                    : (command == "refine" || command == "impact" || command == "delta" || command == "leverage")
+                    : (command == "refine" || command == "impact" || command == "delta" || command == "leverage" || command == "critical")
                           ? md::InspectionDetail::Full
                     : !entryPoints.empty() ? md::InspectionDetail::Reachability
                                            : md::InspectionDetail::Summary;
@@ -1007,6 +1051,14 @@ int main(int argc, char **argv) {
     status = md::buildWhyPlan(base.state, entryPoints, impactSymbols.front(), options, why);
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
     if (json) printWhyJson(why); else printWhyText(why);
+  } else if (command == "critical") {
+    md::CriticalOptions options;
+    options.maximumCandidates = leverageCandidates;
+    options.maximumReachableSymbols = refinementBudget;
+    md::CriticalPlan critical;
+    status = md::buildCriticalPlan(base.state, entryPoints, options, critical);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+    if (json) printCriticalJson(critical); else printCriticalText(critical);
   } else if (command == "leverage") {
     md::LeverageOptions options;
     options.maximumCandidates = leverageCandidates;

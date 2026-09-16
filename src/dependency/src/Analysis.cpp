@@ -1450,6 +1450,185 @@ core::Status buildRefinementPlan(const InspectionReport& report,
     return buildRefinementPlan(state, blockers, options, out);
 }
 
+core::Status buildCriticalPlan(const IncrementalDemandState& state,
+                              std::span<const std::string> entryPoints,
+                              CriticalOptions options,
+                              CriticalPlan& out) {
+    out = {};
+    if (entryPoints.empty()) {
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency critical analysis requires at least one entry point");
+    }
+    if (options.maximumCandidates == 0U || options.maximumReachableSymbols == 0U) {
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency critical analysis budgets must be non-zero");
+    }
+
+    const CompactReferenceIndex* graph = &state.referenceIndex;
+    IncrementalDemandState fallback;
+    const auto graphReady = [](const CompactReferenceIndex& index) {
+        return index.forwardOffsets.size() == index.symbolCount() + 1U &&
+               index.reverseOffsets.size() == index.symbolCount() + 1U;
+    };
+    if (!graphReady(*graph) && !state.forwardReferences.empty()) {
+        fallback = state;
+        rebuildIncrementalIndexes(fallback, true);
+        graph = &fallback.referenceIndex;
+    }
+    if (!graphReady(*graph) || graph->symbolCount() == 0U) return core::Status::ok();
+
+    using SymbolID = CompactReferenceIndex::SymbolID;
+    const auto count = graph->symbolCount();
+    const auto virtualRoot = static_cast<SymbolID>(count);
+    std::vector<SymbolID> entries;
+    entries.reserve(entryPoints.size());
+    for (const auto& entry : entryPoints) {
+        if (entry.empty()) continue;
+        const auto id = graph->findSymbol(entry);
+        if (id.has_value()) entries.push_back(*id);
+    }
+    std::sort(entries.begin(), entries.end());
+    entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
+    if (entries.empty()) return core::Status::ok();
+
+    std::vector<unsigned char> visited(count, 0U);
+    std::vector<SymbolID> postorder;
+    postorder.reserve(std::min(count, options.maximumReachableSymbols));
+    struct Frame { SymbolID node; std::uint32_t edge; };
+    std::vector<Frame> stack;
+    bool overBudget = false;
+    for (const auto root : entries) {
+        if (visited[root]) continue;
+        if (postorder.size() + stack.size() >= options.maximumReachableSymbols) { overBudget = true; break; }
+        visited[root] = 1U;
+        stack.push_back({root, graph->forwardOffsets[root]});
+        while (!stack.empty()) {
+            auto& frame = stack.back();
+            const auto end = graph->forwardOffsets[frame.node + 1U];
+            if (frame.edge < end) {
+                const auto target = graph->forwardTargets[frame.edge++];
+                if (visited[target]) continue;
+                if (postorder.size() + stack.size() >= options.maximumReachableSymbols) {
+                    overBudget = true;
+                    continue;
+                }
+                visited[target] = 1U;
+                stack.push_back({target, graph->forwardOffsets[target]});
+                continue;
+            }
+            postorder.push_back(frame.node);
+            stack.pop_back();
+        }
+    }
+    if (overBudget) {
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency critical reachable-symbol budget exceeded");
+    }
+    if (postorder.empty()) return core::Status::ok();
+
+    std::vector<SymbolID> rpo;
+    rpo.reserve(postorder.size() + 1U);
+    rpo.push_back(virtualRoot);
+    for (auto it = postorder.rbegin(); it != postorder.rend(); ++it) rpo.push_back(*it);
+    out.reachableSymbols = postorder.size();
+    out.graphEdges = graph->forwardTargets.size();
+
+    constexpr std::size_t kNoOrder = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> order(count + 1U, kNoOrder);
+    for (std::size_t i = 0; i < rpo.size(); ++i) order[rpo[i]] = i;
+    std::vector<unsigned char> entryMask(count, 0U);
+    for (const auto entry : entries) entryMask[entry] = 1U;
+    std::vector<SymbolID> idom(count + 1U, CompactReferenceIndex::invalidSymbol);
+    idom[virtualRoot] = virtualRoot;
+
+    const auto intersect = [&](SymbolID lhs, SymbolID rhs) {
+        while (lhs != rhs) {
+            while (order[lhs] > order[rhs]) lhs = idom[lhs];
+            while (order[rhs] > order[lhs]) rhs = idom[rhs];
+        }
+        return lhs;
+    };
+
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        ++out.iterations;
+        for (std::size_t rpoIndex = 1U; rpoIndex < rpo.size(); ++rpoIndex) {
+            const auto node = rpo[rpoIndex];
+            SymbolID next = entryMask[node] ? virtualRoot : CompactReferenceIndex::invalidSymbol;
+            for (std::uint32_t edge = graph->reverseOffsets[node];
+                 edge < graph->reverseOffsets[node + 1U]; ++edge) {
+                const auto predecessor = graph->reverseTargets[edge];
+                if (!visited[predecessor] || idom[predecessor] == CompactReferenceIndex::invalidSymbol) continue;
+                next = next == CompactReferenceIndex::invalidSymbol ? predecessor : intersect(predecessor, next);
+            }
+            if (next != CompactReferenceIndex::invalidSymbol && idom[node] != next) {
+                idom[node] = next;
+                changed = true;
+            }
+        }
+    }
+
+    std::unordered_map<std::string_view, const DemandSummary*> demandBySymbol;
+    demandBySymbol.reserve(state.index.demands.size());
+    for (const auto& demand : state.index.demands) demandBySymbol.emplace(demand.symbol, &demand);
+
+    std::vector<std::size_t> dominated(count + 1U, 0U);
+    std::vector<std::size_t> actionable(count + 1U, 0U);
+    for (std::size_t i = 1U; i < rpo.size(); ++i) {
+        const auto node = rpo[i];
+        dominated[node] = 1U;
+        const auto demand = demandBySymbol.find(graph->symbol(node));
+        if (demand != demandBySymbol.end() && demand->second->actionable) actionable[node] = 1U;
+    }
+    for (std::size_t i = rpo.size(); i-- > 1U;) {
+        const auto node = rpo[i];
+        const auto parent = idom[node];
+        if (parent == CompactReferenceIndex::invalidSymbol) continue;
+        dominated[parent] += dominated[node];
+        actionable[parent] += actionable[node];
+    }
+
+    out.candidates.reserve(std::min(options.maximumCandidates, state.index.demands.size()));
+    std::vector<CriticalCandidate> all;
+    all.reserve(state.index.demands.size());
+    for (std::size_t i = 1U; i < rpo.size(); ++i) {
+        const auto node = rpo[i];
+        if (entryMask[node] || actionable[node] == 0U) continue;
+        const auto demand = demandBySymbol.find(graph->symbol(node));
+        CriticalCandidate candidate;
+        candidate.symbol = std::string(graph->symbol(node));
+        const auto parent = idom[node];
+        if (parent != CompactReferenceIndex::invalidSymbol && parent != virtualRoot)
+            candidate.immediateDominator = std::string(graph->symbol(parent));
+        candidate.dominatedSymbols = dominated[node];
+        candidate.actionableDominated = actionable[node];
+        if (demand != demandBySymbol.end()) {
+            const auto& summary = *demand->second;
+            candidate.staticReferences = summary.staticReferences;
+            candidate.runtimeHits = summary.runtimeHits;
+            candidate.priority = summary.priority;
+            candidate.actionable = summary.actionable;
+        }
+        candidate.score = static_cast<double>(candidate.actionableDominated) * 1000.0 +
+                          static_cast<double>(candidate.dominatedSymbols) +
+                          25.0 * std::log2(static_cast<double>(candidate.staticReferences) + 1.0) +
+                          0.01 * candidate.priority;
+        all.push_back(std::move(candidate));
+    }
+    std::sort(all.begin(), all.end(), [](const auto& lhs, const auto& rhs) {
+        if (lhs.actionableDominated != rhs.actionableDominated)
+            return lhs.actionableDominated > rhs.actionableDominated;
+        if (lhs.dominatedSymbols != rhs.dominatedSymbols)
+            return lhs.dominatedSymbols > rhs.dominatedSymbols;
+        if (lhs.priority != rhs.priority) return lhs.priority > rhs.priority;
+        return lhs.symbol < rhs.symbol;
+    });
+    if (all.size() > options.maximumCandidates) all.resize(options.maximumCandidates);
+    out.candidates = std::move(all);
+    return core::Status::ok();
+}
+
 core::Status buildCorpusPlan(std::span<const CorpusMember> members, CorpusPlan& out) {
     out = {};
     struct MutableDemand {

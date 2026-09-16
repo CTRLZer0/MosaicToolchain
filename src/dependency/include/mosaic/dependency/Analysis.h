@@ -244,6 +244,31 @@ struct LeveragePlan {
     std::size_t rerankedCandidates = 0;
 };
 
+
+struct CriticalOptions {
+    std::size_t maximumCandidates = 20;
+    std::size_t maximumReachableSymbols = 1000000;
+};
+
+struct CriticalCandidate {
+    std::string symbol;
+    std::string immediateDominator;
+    std::size_t dominatedSymbols = 0;
+    std::size_t actionableDominated = 0;
+    std::uint64_t staticReferences = 0;
+    std::uint64_t runtimeHits = 0;
+    double priority = 0.0;
+    double score = 0.0;
+    bool actionable = false;
+};
+
+struct CriticalPlan {
+    std::vector<CriticalCandidate> candidates;
+    std::size_t reachableSymbols = 0;
+    std::size_t graphEdges = 0;
+    std::size_t iterations = 0;
+};
+
 struct CorpusMember {
     std::string identity;
     CombinedSummaryIndex summary;
@@ -352,6 +377,10 @@ core::Status buildPrewarmPlan(const InspectionReport& report,
 core::Status buildLeveragePlan(const IncrementalDemandState& state,
                                LeverageOptions options,
                                LeveragePlan& out);
+core::Status buildCriticalPlan(const IncrementalDemandState& state,
+                              std::span<const std::string> entryPoints,
+                              CriticalOptions options,
+                              CriticalPlan& out);
 core::Status buildCorpusPlan(std::span<const CorpusMember> members, CorpusPlan& out);
 
 }  // namespace mosaic::dependency

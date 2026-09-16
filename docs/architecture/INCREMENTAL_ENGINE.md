@@ -189,3 +189,5 @@ Android member workers use longest-processing-time-first scheduling while preser
 
 ### Memory-aware member scheduling
 `InspectionRequest::maximumWorkingSetBytes` bounds transient Android decode/parse buffers without throttling image-cache hits. The CLI exposes it as `--memory-mib N`; zero uses an automatic per-worker budget. A member larger than the budget may run alone to avoid deadlock/rejecting valid artifacts. Cache stats expose `workingSetWaits` and `peakWorkingSetBytes` for tuning.
+
+- Mach-O path parsing now prefers a read-only file mapping, with buffered-read fallback. On swift-frontend this removed the dominant copy cost from no-cache Summary/Reachability parsing while preserving identical parser output.

@@ -123,3 +123,7 @@ On the development `swift-frontend` state this reduced warm `refine` latency fro
 ### Zero-copy projection canonicalization
 
 Projection-key sorting uses non-owning string views rather than materializing temporary symbol-name tuples for every comparison. On the development `swift-frontend` closure this reduced a report-to-state cold rebuild from roughly 9.7 s to 8.0 s with byte-identical query output.
+
+### Canonical multiset projection digests
+
+Projection v2 hashes each dependency/import/export/reference/type record once into a stable 128-bit record digest, sorts fixed-size digests, and folds that canonical multiset into the projection key. This preserves order independence while avoiding repeated long-symbol comparisons during sorting. On the development `swift-frontend` closure, report-to-state rebuild fell from roughly 8.0 s to 6.9 s after the earlier zero-copy sort improvement, with byte-identical refinement output.

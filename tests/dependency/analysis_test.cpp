@@ -66,12 +66,13 @@ int main() {
         md::Image root;
         root.path = "/tmp/root-a";
         root.identity = "root";
-        root.dependencies = {{"child", false}};
+        root.dependencies = {{"child", false}, {"aux", true}};
         root.imports = {{"api.z", "child", false, 2, 0}, {"api.a", {}, true, 1, 0}};
-        root.exports = {{"root.export"}};
-        root.references = {{"entry", "api.z", md::ReferenceKind::Call, 2, false}};
-        root.typeRelations = {{"LRoot;", "LBase;", false}};
-        root.instantiatedTypes = {"LRoot;"};
+        root.exports = {{"root.export"}, {"root.other"}};
+        root.references = {{"entry", "api.z", md::ReferenceKind::Call, 2, false},
+                           {"entry", "api.a", md::ReferenceKind::Call, 1, true}};
+        root.typeRelations = {{"LRoot;", "LBase;", false}, {"LBase;", "LObject;", false}};
+        root.instantiatedTypes = {"LRoot;", "LBase;"};
         root.build.minimumOS = md::Version{1, 0, 0};
         md::Image child;
         child.identity = "child";
@@ -85,7 +86,12 @@ int main() {
         metadataOnly.images[0].build.minimumOS = md::Version{99, 0, 0};
         metadataOnly.failures.push_back({"/tmp/x", "diagnostic changed"});
         metadataOnly.inputs.push_back({"/tmp/input", md::InputObservationKind::MissingFile});
+        std::reverse(metadataOnly.images[0].dependencies.begin(), metadataOnly.images[0].dependencies.end());
         std::reverse(metadataOnly.images[0].imports.begin(), metadataOnly.images[0].imports.end());
+        std::reverse(metadataOnly.images[0].exports.begin(), metadataOnly.images[0].exports.end());
+        std::reverse(metadataOnly.images[0].references.begin(), metadataOnly.images[0].references.end());
+        std::reverse(metadataOnly.images[0].typeRelations.begin(), metadataOnly.images[0].typeRelations.end());
+        std::reverse(metadataOnly.images[0].instantiatedTypes.begin(), metadataOnly.images[0].instantiatedTypes.end());
         md::ProjectionKeys metadataKeys;
         assert(md::buildProjectionKeys(metadataOnly, metadataKeys));
         assert(metadataKeys.planning == base.planning);

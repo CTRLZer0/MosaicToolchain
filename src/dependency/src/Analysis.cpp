@@ -2049,6 +2049,103 @@ core::Status buildDonorContractCoveragePlan(const InspectionReport& subject,
     return core::Status::ok();
 }
 
+core::Status buildGapClusterPlan(const InspectionReport& subject,
+                                 const DonorIndex& index,
+                                 GapClusterOptions options,
+                                 GapClusterPlan& out) {
+    out = {};
+    if (options.maximumClusters == 0U || options.maximumReportedSymbols == 0U)
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency gap cluster budgets must be non-zero");
+
+    std::unordered_map<std::string, std::size_t> donorContracts;
+    for (const auto& image : index.images) {
+        std::unordered_set<std::string> contracts;
+        if (auto token = providerContractToken(image.image)) contracts.insert(*token);
+        if (auto token = providerContractToken(image.path.filename().string())) contracts.insert(*token);
+        for (const auto& symbol : image.exactSymbols)
+            if (auto token = contractToken(symbol)) contracts.insert(*token);
+        for (const auto& contract : contracts) ++donorContracts[contract];
+    }
+
+    struct MutableCluster {
+        GapCluster summary;
+        std::unordered_set<std::string> symbols;
+        std::unordered_set<std::string> weakSymbols;
+        std::unordered_set<std::string> consumers;
+    };
+    std::unordered_map<std::string, MutableCluster> clusters;
+    std::unordered_set<std::string> totalSymbols;
+    for (const auto& image : subject.images) {
+        for (const auto& imported : image.imports) {
+            if (imported.name.empty()) continue;
+            totalSymbols.insert(imported.name);
+            bool providerKnown = false;
+            bool unresolved = false;
+            std::string contract;
+            if (auto provider = providerContractToken(imported.provider)) {
+                contract = *provider;
+                providerKnown = true;
+            } else if (!imported.provider.empty() && imported.provider.front() == '<') {
+                contract = "special:" + imported.provider.substr(1U, imported.provider.size() > 1U ? imported.provider.size() - 2U : 0U);
+                unresolved = true;
+            } else if (auto family = contractToken(imported.name)) {
+                contract = *family;
+                unresolved = true;
+            } else {
+                contract = "unresolved:native";
+                unresolved = true;
+            }
+
+            auto& cluster = clusters[contract];
+            cluster.summary.contract = contract;
+            cluster.summary.providerKnown = cluster.summary.providerKnown || providerKnown;
+            cluster.summary.unresolved = cluster.summary.unresolved || unresolved;
+            cluster.symbols.insert(imported.name);
+            if (imported.weak) cluster.weakSymbols.insert(imported.name);
+            if (!image.identity.empty()) cluster.consumers.insert(image.identity);
+            cluster.summary.staticReferences += imported.referenceCount;
+            cluster.summary.runtimeHits += imported.runtimeHits;
+            double weight = imported.weak ? 0.5 : 1.0;
+            weight += std::log2(static_cast<double>(imported.referenceCount) + 1.0);
+            if (imported.runtimeHits != 0U)
+                weight += 4.0 * std::log2(static_cast<double>(imported.runtimeHits) + 1.0);
+            cluster.summary.weight += weight;
+        }
+    }
+
+    out.totalSymbols = totalSymbols.size();
+    out.totalClusters = clusters.size();
+    std::vector<GapCluster> ranked;
+    ranked.reserve(clusters.size());
+    for (auto& [contract, mutableCluster] : clusters) {
+        auto& cluster = mutableCluster.summary;
+        cluster.symbolCount = mutableCluster.symbols.size();
+        cluster.weakSymbols = mutableCluster.weakSymbols.size();
+        cluster.consumers.assign(mutableCluster.consumers.begin(), mutableCluster.consumers.end());
+        std::sort(cluster.consumers.begin(), cluster.consumers.end());
+        std::vector<std::string> symbols(mutableCluster.symbols.begin(), mutableCluster.symbols.end());
+        std::sort(symbols.begin(), symbols.end());
+        if (symbols.size() > options.maximumReportedSymbols) symbols.resize(options.maximumReportedSymbols);
+        cluster.sampleSymbols = std::move(symbols);
+        if (const auto found = donorContracts.find(contract); found != donorContracts.end())
+            cluster.donorImages = found->second;
+        if (cluster.unresolved) ++out.unresolvedClusters;
+        if (cluster.donorImages != 0U) ++out.donorBackedClusters;
+        out.totalWeight += cluster.weight;
+        ranked.push_back(std::move(cluster));
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const auto& lhs, const auto& rhs) {
+        if (lhs.weight != rhs.weight) return lhs.weight > rhs.weight;
+        if (lhs.runtimeHits != rhs.runtimeHits) return lhs.runtimeHits > rhs.runtimeHits;
+        if (lhs.staticReferences != rhs.staticReferences) return lhs.staticReferences > rhs.staticReferences;
+        return lhs.contract < rhs.contract;
+    });
+    if (ranked.size() > options.maximumClusters) ranked.resize(options.maximumClusters);
+    out.clusters = std::move(ranked);
+    return core::Status::ok();
+}
+
 core::Status buildDonorPlan(const InspectionReport& subject,
                            std::span<const InspectionReport> corpus,
                            std::string_view symbol,

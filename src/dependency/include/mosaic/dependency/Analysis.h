@@ -347,6 +347,34 @@ struct DonorContractCoveragePlan {
     double coveredWeight = 0.0;
 };
 
+struct GapClusterOptions {
+    std::size_t maximumClusters = 32;
+    std::size_t maximumReportedSymbols = 12;
+};
+
+struct GapCluster {
+    std::string contract;
+    std::vector<std::string> sampleSymbols;
+    std::vector<std::string> consumers;
+    std::size_t symbolCount = 0;
+    std::size_t weakSymbols = 0;
+    std::size_t donorImages = 0;
+    std::uint64_t staticReferences = 0;
+    std::uint64_t runtimeHits = 0;
+    double weight = 0.0;
+    bool providerKnown = false;
+    bool unresolved = false;
+};
+
+struct GapClusterPlan {
+    std::vector<GapCluster> clusters;
+    std::size_t totalSymbols = 0;
+    std::size_t totalClusters = 0;
+    std::size_t unresolvedClusters = 0;
+    std::size_t donorBackedClusters = 0;
+    double totalWeight = 0.0;
+};
+
 struct CorpusMember {
     std::string identity;
     CombinedSummaryIndex summary;
@@ -479,6 +507,10 @@ core::Status buildDonorPlan(const InspectionReport& subject,
                            std::string_view symbol,
                            DonorOptions options,
                            DonorPlan& out);
+core::Status buildGapClusterPlan(const InspectionReport& subject,
+                                 const DonorIndex& index,
+                                 GapClusterOptions options,
+                                 GapClusterPlan& out);
 core::Status buildCorpusPlan(std::span<const CorpusMember> members, CorpusPlan& out);
 
 }  // namespace mosaic::dependency

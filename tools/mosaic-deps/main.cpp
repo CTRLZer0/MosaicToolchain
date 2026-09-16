@@ -692,6 +692,64 @@ void printDonorContractCoverageText(const md::DonorContractCoveragePlan& plan) {
   }
 }
 
+void printGapClustersJson(const md::GapClusterPlan& plan) {
+  std::cout << "{\"totalSymbols\":" << plan.totalSymbols
+            << ",\"totalClusters\":" << plan.totalClusters
+            << ",\"unresolvedClusters\":" << plan.unresolvedClusters
+            << ",\"donorBackedClusters\":" << plan.donorBackedClusters
+            << ",\"totalWeight\":" << plan.totalWeight
+            << ",\"clusters\":[";
+  for (std::size_t i = 0; i < plan.clusters.size(); ++i) {
+    if (i) std::cout << ',';
+    const auto& c = plan.clusters[i];
+    std::cout << "{\"contract\":\"" << jsonEscape(c.contract)
+              << "\",\"symbolCount\":" << c.symbolCount
+              << ",\"weakSymbols\":" << c.weakSymbols
+              << ",\"donorImages\":" << c.donorImages
+              << ",\"staticReferences\":" << c.staticReferences
+              << ",\"runtimeHits\":" << c.runtimeHits
+              << ",\"weight\":" << c.weight
+              << ",\"providerKnown\":" << (c.providerKnown ? "true" : "false")
+              << ",\"unresolved\":" << (c.unresolved ? "true" : "false")
+              << ",\"consumers\":[";
+    for (std::size_t j = 0; j < c.consumers.size(); ++j) {
+      if (j) std::cout << ',';
+      std::cout << '"' << jsonEscape(c.consumers[j]) << '"';
+    }
+    std::cout << "],\"sampleSymbols\":[";
+    for (std::size_t j = 0; j < c.sampleSymbols.size(); ++j) {
+      if (j) std::cout << ',';
+      std::cout << '"' << jsonEscape(c.sampleSymbols[j]) << '"';
+    }
+    std::cout << "]}";
+  }
+  std::cout << "]}\n";
+}
+
+void printGapClustersText(const md::GapClusterPlan& plan) {
+  std::cout << "symbols=" << plan.totalSymbols
+            << " clusters=" << plan.totalClusters
+            << " unresolved=" << plan.unresolvedClusters
+            << " donor-backed=" << plan.donorBackedClusters
+            << " weight=" << plan.totalWeight << '\n';
+  for (std::size_t i = 0; i < plan.clusters.size(); ++i) {
+    const auto& c = plan.clusters[i];
+    std::cout << (i + 1U) << ". weight=" << c.weight
+              << " symbols=" << c.symbolCount
+              << " refs=" << c.staticReferences
+              << " runtime=" << c.runtimeHits
+              << " donors=" << c.donorImages
+              << (c.providerKnown ? " provider-known" : "")
+              << (c.unresolved ? " unresolved" : "")
+              << " contract=" << c.contract << '\n';
+    if (!c.sampleSymbols.empty()) {
+      std::cout << "  sample:";
+      for (const auto& symbol : c.sampleSymbols) std::cout << ' ' << symbol;
+      std::cout << '\n';
+    }
+  }
+}
+
 void printDeltaJson(const md::IncrementalDelta& delta) {
   std::cout << "{\"changedSymbols\":[";
   for (std::size_t i = 0; i < delta.changedSymbols.size(); ++i) {
@@ -1052,6 +1110,7 @@ void printUsage() {
                "       mosaic-deps critical [--json] --entry SYMBOL [--entry SYMBOL...] [--candidates N] [--budget N] [--cache DIR] <artifact>\n"
                "       mosaic-deps donors [--json] --symbol SYMBOL [--symbol SYMBOL...] [--candidates N] [--cache DIR] <subject> <donor> [donor...]\n"
                "       mosaic-deps donor-cover [--json] [--closure] [--contracts] [--images N] [--coverage FRACTION] [--cache DIR] <subject> [donor...]\n"
+               "       mosaic-deps gaps [--json] [--clusters N] [--cache DIR] <artifact>\n"
                "       mosaic-deps prewarm [--json] --trace FILE [--images N] [--budget N] [--coverage FRACTION] [--cache DIR] <artifact>\n"
                "       mosaic-deps corpus [--json] [--support FILE] [--cache DIR] <artifact> [artifact...]\n"
                "       common options: --no-cache --cache-stats --jobs N\n"
@@ -1068,7 +1127,7 @@ int main(int argc, char **argv) {
   if (argc < 3) { printUsage(); return 2; }
   const std::string_view command = argv[1];
   if (command != "inspect" && command != "plan" && command != "refine" &&
-      command != "impact" && command != "why" && command != "delta" && command != "leverage" && command != "critical" && command != "donors" && command != "donor-cover" && command != "prewarm" &&
+      command != "impact" && command != "why" && command != "delta" && command != "leverage" && command != "critical" && command != "donors" && command != "donor-cover" && command != "gaps" && command != "prewarm" &&
       command != "corpus") {
     printUsage(); return 2;
   }
@@ -1092,6 +1151,7 @@ int main(int argc, char **argv) {
   double coverageTarget = command == "donor-cover" ? 1.0 : 0.95;
   std::size_t leverageCandidates = 20;
   std::size_t leverageRerank = 128;
+  std::size_t gapClusters = 32;
   std::size_t maximumParallelism = 0;
   for (int index = 2; index < argc; ++index) {
     const std::string_view arg = argv[index];
@@ -1114,6 +1174,7 @@ int main(int argc, char **argv) {
     else if (arg == "--coverage" && (command == "prewarm" || command == "donor-cover") && index + 1 < argc) coverageTarget = std::stod(argv[++index]);
     else if (arg == "--candidates" && (command == "leverage" || command == "critical" || command == "donors") && index + 1 < argc) leverageCandidates = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (arg == "--rerank" && command == "leverage" && index + 1 < argc) leverageRerank = static_cast<std::size_t>(std::stoull(argv[++index]));
+    else if (arg == "--clusters" && command == "gaps" && index + 1 < argc) gapClusters = static_cast<std::size_t>(std::stoull(argv[++index]));
     else if (!arg.empty() && arg.front() == '-') { printUsage(); return 2; }
     else artifacts.emplace_back(argv[index]);
   }
@@ -1165,6 +1226,47 @@ int main(int argc, char **argv) {
                                   report, cacheStats);
     if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
     if (json) printReportJson(report); else printReportText(report);
+    if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
+    return 0;
+  }
+
+  if (command == "gaps") {
+    md::InspectionRequest closureRequest{artifacts.front()};
+    closureRequest.detail = md::InspectionDetail::Summary;
+    closureRequest.maximumParallelism = maximumParallelism;
+    if (useCache) {
+      closureRequest.incrementalCacheDirectory = cacheDirectory;
+      closureRequest.cacheStats = &cacheStats;
+    }
+    md::InspectionReport closureReport;
+    auto status = engine.inspect(closureRequest, closureReport);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+    if (closureReport.images.empty()) {
+      std::cerr << "mosaic-deps: dependency closure contains no root image\n";
+      return 1;
+    }
+    md::InspectionReport subject;
+    subject.backend = closureReport.backend;
+    subject.root = closureReport.root;
+    subject.images.push_back(closureReport.images.front());
+    std::vector<md::InspectionReport> corpus;
+    corpus.reserve(closureReport.images.size() - 1U);
+    for (std::size_t i = 1; i < closureReport.images.size(); ++i) {
+      md::InspectionReport donor;
+      donor.backend = closureReport.backend;
+      donor.root = closureReport.images[i].path;
+      donor.images.push_back(closureReport.images[i]);
+      corpus.push_back(std::move(donor));
+    }
+    md::DonorIndex donorIndex;
+    status = md::buildDonorIndex(corpus, donorIndex);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+    md::GapClusterOptions gapOptions;
+    gapOptions.maximumClusters = gapClusters;
+    md::GapClusterPlan gapPlan;
+    status = md::buildGapClusterPlan(subject, donorIndex, gapOptions, gapPlan);
+    if (!status) { std::cerr << "mosaic-deps: " << status.message << '\n'; return 1; }
+    if (json) printGapClustersJson(gapPlan); else printGapClustersText(gapPlan);
     if (showCacheStats && useCache) printCacheStats(cacheStats, cacheDirectory);
     return 0;
   }

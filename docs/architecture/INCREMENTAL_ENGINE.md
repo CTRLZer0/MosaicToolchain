@@ -171,3 +171,6 @@ APK DEX and native ELF members now use independent content-addressed image summa
 ### Closure-derived donor coverage
 
 `donor-cover --closure` builds the donor corpus directly from the subject's resolved dependency closure. The root image remains the subject while resolved child images become donor candidates. It uses `InspectionDetail::Summary`, so warm runs reuse query-aware per-image summaries without polluting the full inspection report cache. On the Xcode `swift-frontend` corpus, eight automatically selected closure donors cover roughly 67% of the weighted root import demand while warm execution remains interactive.
+
+### Gap clustering
+`mosaic-deps gaps` groups root imports by resolved provider, DEX/OO owner, Objective-C family, special lookup mode, or native-unresolved fallback. Clusters aggregate static/runtime weight and report whether matching donor images already exist in the resolved closure. This keeps resolution failure explicit instead of treating missing evidence as a proven dependency.

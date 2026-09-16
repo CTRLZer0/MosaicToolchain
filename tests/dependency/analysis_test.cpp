@@ -562,6 +562,40 @@ int main() {
         assert(contractPlan.selections[0].newlyCovered == 2U);
         assert(contractPlan.selections[1].artifact == "/tmp/contract-b");
         assert(contractPlan.selections[1].newlyCovered == 1U);
+
+        md::InspectionReport gapSubject;
+        md::Image gapConsumer; gapConsumer.identity = "gap-consumer";
+        gapConsumer.imports = {
+            {"_foo", "@rpath/libFoo.dylib", false, 16, 0},
+            {"_bar", "@rpath/libFoo.dylib", false, 8, 0},
+            {"Landroid/view/View;->draw()V", {}, false, 4, 0},
+            {"_mystery", {}, false, 2, 0},
+            {"_weakThing", "<weak-lookup>", true, 1, 0},
+        };
+        gapSubject.images.push_back(std::move(gapConsumer));
+        md::InspectionReport gapDonorA; gapDonorA.root = "/tmp/gap-foo";
+        md::Image gapDonorAImage; gapDonorAImage.identity = "@rpath/libFoo.dylib";
+        gapDonorAImage.exports = {{"_foo"}, {"_bar"}};
+        gapDonorA.images.push_back(std::move(gapDonorAImage));
+        md::InspectionReport gapDonorB; gapDonorB.root = "/tmp/gap-android";
+        md::Image gapDonorBImage; gapDonorBImage.identity = "classes.dex";
+        gapDonorBImage.exports = {{"Landroid/view/View;->layout()V"}};
+        gapDonorB.images.push_back(std::move(gapDonorBImage));
+        const std::vector<md::InspectionReport> gapCorpus{gapDonorA, gapDonorB};
+        md::DonorIndex gapIndex; assert(md::buildDonorIndex(gapCorpus, gapIndex));
+        md::GapClusterOptions gapOptions; gapOptions.maximumClusters = 8U;
+        md::GapClusterPlan gapPlan;
+        assert(md::buildGapClusterPlan(gapSubject, gapIndex, gapOptions, gapPlan));
+        assert(gapPlan.totalSymbols == 5U);
+        assert(gapPlan.totalClusters == 4U);
+        assert(gapPlan.unresolvedClusters == 3U);
+        assert(gapPlan.donorBackedClusters == 2U);
+        assert(!gapPlan.clusters.empty());
+        assert(gapPlan.clusters[0].contract == "provider:libFoo.dylib");
+        assert(gapPlan.clusters[0].symbolCount == 2U);
+        assert(gapPlan.clusters[0].donorImages == 1U);
+        assert(gapPlan.clusters[0].providerKnown);
+        assert(!gapPlan.clusters[0].unresolved);
     }
 
     return 0;

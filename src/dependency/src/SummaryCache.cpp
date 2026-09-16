@@ -992,6 +992,29 @@ core::Status SummaryCache::loadState(const std::filesystem::path& artifact, std:
     return loadStateByKey(key,queryKey,state,hit,stats);
 }
 
+core::Status publishStateAlias(const std::filesystem::path& source,
+                                  const std::filesystem::path& finalPath) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(source, ec) || ec)
+        return core::Status::error(core::StatusCode::NotFound,
+                                   "source dependency state cache entry is missing");
+    std::filesystem::create_directories(finalPath.parent_path(), ec);
+    if (ec) return ioError("cannot create dependency state alias directory");
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto temp = std::filesystem::path(finalPath.string() + ".tmp.alias." + std::to_string(stamp));
+    std::filesystem::remove(temp, ec); ec.clear();
+    std::filesystem::create_hard_link(source, temp, ec);
+    if (ec) {
+        ec.clear();
+        std::filesystem::copy_file(source, temp, std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) { std::filesystem::remove(temp, ec); return ioError("cannot clone dependency state cache entry"); }
+    }
+    std::filesystem::remove(finalPath, ec); ec.clear();
+    std::filesystem::rename(temp, finalPath, ec);
+    if (ec) { std::filesystem::remove(temp, ec); return ioError("cannot publish dependency state alias"); }
+    return core::Status::ok();
+}
+
 core::Status SummaryCache::storeState(const std::filesystem::path& artifact, std::string_view queryKey,
                                       const IncrementalDemandState& state, SummaryCacheStats* stats) const {
     std::string key;bool metadataHit=false;auto status=resolveContentKey(artifact,key,metadataHit,stats);if(!status)return status;
@@ -1037,6 +1060,26 @@ core::Status SummaryCache::storeSemanticState(std::string_view semanticKey, std:
     std::filesystem::remove(finalPath,ec);ec.clear();std::filesystem::rename(temp,finalPath,ec);
     if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish semantic dependency state cache entry");}
     if(stats)++stats->semanticStateStores;return core::Status::ok();
+}
+
+core::Status SummaryCache::linkSemanticStateFromArtifact(std::string_view artifactKey,
+                                                          std::string_view semanticKey,
+                                                          std::string_view queryKey,
+                                                          SummaryCacheStats* stats) const {
+    auto status = publishStateAlias(stateCachePath(directory_, artifactKey, queryKey),
+                                    semanticStateCachePath(directory_, semanticKey, queryKey));
+    if (status && stats) ++stats->semanticStateStores;
+    return status;
+}
+
+core::Status SummaryCache::linkStateFromSemantic(std::string_view semanticKey,
+                                                  std::string_view artifactKey,
+                                                  std::string_view queryKey,
+                                                  SummaryCacheStats* stats) const {
+    auto status = publishStateAlias(semanticStateCachePath(directory_, semanticKey, queryKey),
+                                    stateCachePath(directory_, artifactKey, queryKey));
+    if (status && stats) ++stats->stateStores;
+    return status;
 }
 
 std::string SummaryCache::donorCorpusKey(std::span<const std::string> artifactKeys) {

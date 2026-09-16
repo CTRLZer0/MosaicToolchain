@@ -1060,7 +1060,9 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
         if (semanticHit) {
             // Promote a semantically green state under the current content key
             // so the next invocation takes the zero-parse warm path.
-            (void)cache.storeStateByKey(artifactKey, queryKey, out.state, &stats);
+            auto promotionStatus = cache.linkStateFromSemantic(projections.planning, artifactKey, queryKey, &stats);
+            if (!promotionStatus)
+                (void)cache.storeStateByKey(artifactKey, queryKey, out.state, &stats);
             md::SummaryCachePolicy policy;
             (void)cache.pruneIfNeeded(policy, 20U * 60U, &stats);
             return mosaic::core::Status::ok();
@@ -1073,7 +1075,9 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
     if (!status) return status;
     if (useCache) {
         (void)cache.storeStateByKey(artifactKey, queryKey, out.state, &stats);
-        (void)cache.storeSemanticState(projections.planning, queryKey, out.state, &stats);
+        auto semanticStoreStatus = cache.linkSemanticStateFromArtifact(artifactKey, projections.planning, queryKey, &stats);
+        if (!semanticStoreStatus)
+            (void)cache.storeSemanticState(projections.planning, queryKey, out.state, &stats);
         md::SummaryCachePolicy policy;
         (void)cache.pruneIfNeeded(policy, 20U * 60U, &stats);
     }

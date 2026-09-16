@@ -232,6 +232,20 @@ int main() {
     assert(semanticHit && stats.semanticStateHits == 1);
     assert(semanticState.referenceEdges == 1);
 
+    // Artifact and semantic state entries contain the same immutable payload.
+    // Publishing aliases must preserve round-trip behavior in both directions;
+    // filesystems without hard-link support transparently use a copy fallback.
+    const std::string aliasQuery = "entry=alias;rta=0";
+    assert(cache.storeStateByKey(artifactKey, aliasQuery, state, &stats));
+    assert(cache.linkSemanticStateFromArtifact(artifactKey, "semantic-linked", aliasQuery, &stats));
+    md::IncrementalDemandState linkedSemantic; bool linkedSemanticHit = false;
+    assert(cache.loadSemanticState("semantic-linked", aliasQuery, linkedSemantic, linkedSemanticHit, &stats));
+    assert(linkedSemanticHit && linkedSemantic.referenceEdges == state.referenceEdges);
+    assert(cache.linkStateFromSemantic("semantic-linked", artifactKey, aliasQuery, &stats));
+    md::IncrementalDemandState linkedArtifact; bool linkedArtifactHit = false;
+    assert(cache.loadStateByKey(artifactKey, aliasQuery, linkedArtifact, linkedArtifactHit, &stats));
+    assert(linkedArtifactHit && linkedArtifact.referenceEdges == state.referenceEdges);
+
     // Shared graph sidecars are immutable content-addressed objects. Corrupting
     // one must invalidate every state that references it rather than exposing a
     // partially decoded or stale graph.

@@ -195,3 +195,5 @@ Android member workers use longest-processing-time-first scheduling while preser
 - Cold Mach-O cache misses now reuse the same read-only mapping for SHA-256, image-cache lookup, and parsing. Artifact witnesses are rechecked after hashing and parsing so mapping never weakens snapshot consistency.
 
 - The CLI no longer publishes legacy `.mdplan` entries on every planning miss or semantic promotion. The richer `.mdstate` path is the only automatic planner cache; explicit `load/storeAnalysis` APIs remain available for compatibility.
+
+- Artifact-keyed and semantic `.mdstate` entries now share the same immutable state payload when possible: the cache publishes a hard-link alias and falls back to a file copy or ordinary serialization on unsupported filesystems.

@@ -148,6 +148,17 @@ public:
     core::Status storeSemanticState(std::string_view semanticKey, std::string_view queryKey,
                                     const IncrementalDemandState& state,
                                     SummaryCacheStats* stats = nullptr) const;
+    // Artifact and semantic states serialize the same immutable payload. These
+    // helpers publish an alias from an already-written state, preferring a
+    // hard link and falling back to a file copy when links are unavailable.
+    core::Status linkSemanticStateFromArtifact(std::string_view artifactKey,
+                                               std::string_view semanticKey,
+                                               std::string_view queryKey,
+                                               SummaryCacheStats* stats = nullptr) const;
+    core::Status linkStateFromSemantic(std::string_view semanticKey,
+                                       std::string_view artifactKey,
+                                       std::string_view queryKey,
+                                       SummaryCacheStats* stats = nullptr) const;
     core::Status prune(const SummaryCachePolicy& policy,
                        SummaryCacheStats* stats = nullptr) const;
     core::Status pruneIfNeeded(const SummaryCachePolicy& policy, std::uint64_t intervalSeconds,

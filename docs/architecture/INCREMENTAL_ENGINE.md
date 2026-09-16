@@ -127,3 +127,7 @@ Projection-key sorting uses non-owning string views rather than materializing te
 ### Canonical multiset projection digests
 
 Projection v2 hashes each dependency/import/export/reference/type record once into a stable 128-bit record digest, sorts fixed-size digests, and folds that canonical multiset into the projection key. This preserves order independence while avoiding repeated long-symbol comparisons during sorting. On the development `swift-frontend` closure, report-to-state rebuild fell from roughly 8.0 s to 6.9 s after the earlier zero-copy sort improvement, with byte-identical refinement output.
+
+### Entry-gated reachability analysis
+
+The combined summary no longer constructs temporary direct/CHA call graphs, subtype tables or RTA reachability when a query has no entry points. Reference edges are still retained in the persistent compact graph for `refine`, `impact` and differential queries. On the development `swift-frontend` workload this reduced the report-to-state cold rebuild from roughly 6.9 s to 5.3 s with identical refinement output; `_main` entry-point output remains byte-identical to the previous reachability/full baselines.

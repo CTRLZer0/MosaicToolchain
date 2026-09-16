@@ -95,99 +95,103 @@ core::Status buildCombinedSummaryIndex(const InspectionReport& report,
         for (const auto& symbol : image.exports)
             exactProviders[symbol.name].insert(image.identity);
 
-    std::unordered_map<std::string, std::vector<std::string>> typeParents;
-    for (const auto& image : report.images)
-        for (const auto& relation : image.typeRelations)
-            if (!relation.type.empty() && !relation.supertype.empty())
-                typeParents[relation.type].push_back(relation.supertype);
+    std::unordered_map<std::string, std::size_t> directDepth;
+    std::unordered_map<std::string, std::size_t> entryDepth;
+    if (!entryPoints.empty()) {
+        std::unordered_map<std::string, std::vector<std::string>> typeParents;
+        for (const auto& image : report.images)
+            for (const auto& relation : image.typeRelations)
+                if (!relation.type.empty() && !relation.supertype.empty())
+                    typeParents[relation.type].push_back(relation.supertype);
 
-    std::unordered_map<std::string, std::vector<std::string>> methodsByTail;
-    for (const auto& image : report.images) {
-        for (const auto& symbol : image.exports) {
-            const auto arrow = symbol.name.find("->");
-            if (arrow == std::string::npos || symbol.name.find('(', arrow + 2U) == std::string::npos) continue;
-            methodsByTail[symbol.name.substr(arrow + 2U)].push_back(symbol.name);
-        }
-    }
-    std::unordered_map<std::string, bool> subtypeCache;
-    auto isSubtype = [&](std::string_view candidate, std::string_view base) {
-        const std::string cacheKey = std::string(candidate) + '\x1f' + std::string(base);
-        if (const auto cached = subtypeCache.find(cacheKey); cached != subtypeCache.end())
-            return cached->second;
-        bool result = candidate == base;
-        std::vector<std::string> pendingTypes;
-        if (!result) pendingTypes.emplace_back(candidate);
-        std::unordered_set<std::string> visited;
-        while (!pendingTypes.empty() && !result) {
-            auto current = std::move(pendingTypes.back()); pendingTypes.pop_back();
-            if (!visited.insert(current).second) continue;
-            const auto found = typeParents.find(current);
-            if (found == typeParents.end()) continue;
-            for (const auto& parent : found->second) {
-                if (parent == base) { result = true; break; }
-                pendingTypes.push_back(parent);
+        std::unordered_map<std::string, std::vector<std::string>> methodsByTail;
+        for (const auto& image : report.images) {
+            for (const auto& symbol : image.exports) {
+                const auto arrow = symbol.name.find("->");
+                if (arrow == std::string::npos || symbol.name.find('(', arrow + 2U) == std::string::npos) continue;
+                methodsByTail[symbol.name.substr(arrow + 2U)].push_back(symbol.name);
             }
         }
-        subtypeCache.emplace(cacheKey, result);
-        return result;
-    };
-
-    std::unordered_set<std::string> instantiatedTypes;
-    for (const auto& image : report.images)
-        for (const auto& type : image.instantiatedTypes)
-            if (!type.empty()) instantiatedTypes.insert(type);
-    for (const auto& entry : entryPoints) {
-        const auto owner = ownerOf(entry);
-        if (!owner.empty() && owner.front() == 'L' && owner.back() == ';')
-            instantiatedTypes.emplace(owner);
-    }
-
-    std::unordered_map<std::string, std::unordered_set<std::string>> directAdjacency;
-    std::unordered_map<std::string, std::unordered_set<std::string>> chaAdjacency;
-    for (const auto& image : report.images) {
-        for (const auto& edge : image.references) {
-            if (edge.kind != ReferenceKind::Call || edge.from.empty() || edge.to.empty()) continue;
-            directAdjacency[edge.from].insert(edge.to);
-            auto& targets = chaAdjacency[edge.from];
-            targets.insert(edge.to);
-            if (!edge.dynamicDispatch) continue;
-            const auto arrow = edge.to.find("->");
-            if (arrow == std::string::npos) continue;
-            const std::string_view base(edge.to.data(), arrow);
-            const auto candidates = methodsByTail.find(edge.to.substr(arrow + 2U));
-            if (candidates == methodsByTail.end()) continue;
-            for (const auto& candidate : candidates->second) {
-                const auto candidateArrow = candidate.find("->");
-                if (candidateArrow == std::string::npos) continue;
-                const std::string_view candidateOwner(candidate.data(), candidateArrow);
-                if (rapidTypeAnalysis && candidateOwner != base &&
-                    !instantiatedTypes.contains(std::string(candidateOwner))) continue;
-                if (isSubtype(candidateOwner, base)) targets.insert(candidate);
+        std::unordered_map<std::string, bool> subtypeCache;
+        auto isSubtype = [&](std::string_view candidate, std::string_view base) {
+            const std::string cacheKey = std::string(candidate) + '\x1f' + std::string(base);
+            if (const auto cached = subtypeCache.find(cacheKey); cached != subtypeCache.end())
+                return cached->second;
+            bool result = candidate == base;
+            std::vector<std::string> pendingTypes;
+            if (!result) pendingTypes.emplace_back(candidate);
+            std::unordered_set<std::string> visited;
+            while (!pendingTypes.empty() && !result) {
+                auto current = std::move(pendingTypes.back()); pendingTypes.pop_back();
+                if (!visited.insert(current).second) continue;
+                const auto found = typeParents.find(current);
+                if (found == typeParents.end()) continue;
+                for (const auto& parent : found->second) {
+                    if (parent == base) { result = true; break; }
+                    pendingTypes.push_back(parent);
+                }
             }
-        }
-    }
-    auto reachableDepths = [&](const auto& adjacency) {
-        std::unordered_map<std::string, std::size_t> depths;
-        std::queue<std::string> queue;
+            subtypeCache.emplace(cacheKey, result);
+            return result;
+        };
+
+        std::unordered_set<std::string> instantiatedTypes;
+        for (const auto& image : report.images)
+            for (const auto& type : image.instantiatedTypes)
+                if (!type.empty()) instantiatedTypes.insert(type);
         for (const auto& entry : entryPoints) {
-            if (entry.empty() || depths.contains(entry)) continue;
-            depths.emplace(entry, 0); queue.push(entry);
+            const auto owner = ownerOf(entry);
+            if (!owner.empty() && owner.front() == 'L' && owner.back() == ';')
+                instantiatedTypes.emplace(owner);
         }
-        while (!queue.empty()) {
-            auto current = std::move(queue.front()); queue.pop();
-            const auto currentDepth = depths[current];
-            const auto found = adjacency.find(current);
-            if (found == adjacency.end()) continue;
-            for (const auto& target : found->second) {
-                if (depths.contains(target)) continue;
-                depths.emplace(target, currentDepth + 1U);
-                queue.push(target);
+
+        std::unordered_map<std::string, std::unordered_set<std::string>> directAdjacency;
+        std::unordered_map<std::string, std::unordered_set<std::string>> chaAdjacency;
+        for (const auto& image : report.images) {
+            for (const auto& edge : image.references) {
+                if (edge.kind != ReferenceKind::Call || edge.from.empty() || edge.to.empty()) continue;
+                directAdjacency[edge.from].insert(edge.to);
+                auto& targets = chaAdjacency[edge.from];
+                targets.insert(edge.to);
+                if (!edge.dynamicDispatch) continue;
+                const auto arrow = edge.to.find("->");
+                if (arrow == std::string::npos) continue;
+                const std::string_view base(edge.to.data(), arrow);
+                const auto candidates = methodsByTail.find(edge.to.substr(arrow + 2U));
+                if (candidates == methodsByTail.end()) continue;
+                for (const auto& candidate : candidates->second) {
+                    const auto candidateArrow = candidate.find("->");
+                    if (candidateArrow == std::string::npos) continue;
+                    const std::string_view candidateOwner(candidate.data(), candidateArrow);
+                    if (rapidTypeAnalysis && candidateOwner != base &&
+                        !instantiatedTypes.contains(std::string(candidateOwner))) continue;
+                    if (isSubtype(candidateOwner, base)) targets.insert(candidate);
+                }
             }
         }
-        return depths;
-    };
-    const auto directDepth = reachableDepths(directAdjacency);
-    const auto entryDepth = reachableDepths(chaAdjacency);
+        auto reachableDepths = [&](const auto& adjacency) {
+            std::unordered_map<std::string, std::size_t> depths;
+            std::queue<std::string> queue;
+            for (const auto& entry : entryPoints) {
+                if (entry.empty() || depths.contains(entry)) continue;
+                depths.emplace(entry, 0); queue.push(entry);
+            }
+            while (!queue.empty()) {
+                auto current = std::move(queue.front()); queue.pop();
+                const auto currentDepth = depths[current];
+                const auto found = adjacency.find(current);
+                if (found == adjacency.end()) continue;
+                for (const auto& target : found->second) {
+                    if (depths.contains(target)) continue;
+                    depths.emplace(target, currentDepth + 1U);
+                    queue.push(target);
+                }
+            }
+            return depths;
+        };
+            directDepth = reachableDepths(directAdjacency);
+            entryDepth = reachableDepths(chaAdjacency);
+    }
 
     std::unordered_map<std::string, DemandSummary> demandBySymbol;
     for (std::size_t i = 0; i < report.images.size(); ++i) {

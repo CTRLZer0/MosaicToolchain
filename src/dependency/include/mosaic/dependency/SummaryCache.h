@@ -47,6 +47,9 @@ struct SummaryCacheStats {
     std::size_t donorIndexHits = 0;
     std::size_t donorIndexMisses = 0;
     std::size_t donorIndexStores = 0;
+    std::size_t donorShardHits = 0;
+    std::size_t donorShardMisses = 0;
+    std::size_t donorShardStores = 0;
     std::size_t fingerprintMetadataHits = 0;
     std::size_t fingerprintHashes = 0;
     std::uint64_t fingerprintBytes = 0;
@@ -63,6 +66,7 @@ struct SummaryCacheStats {
         graphHits += other.graphHits; graphMisses += other.graphMisses; graphStores += other.graphStores;
         imageHits += other.imageHits; imageMisses += other.imageMisses; imageStores += other.imageStores;
         donorIndexHits += other.donorIndexHits; donorIndexMisses += other.donorIndexMisses; donorIndexStores += other.donorIndexStores;
+        donorShardHits += other.donorShardHits; donorShardMisses += other.donorShardMisses; donorShardStores += other.donorShardStores;
         fingerprintMetadataHits += other.fingerprintMetadataHits; fingerprintHashes += other.fingerprintHashes;
         fingerprintBytes += other.fingerprintBytes; inputValidationHits += other.inputValidationHits; inputValidationMisses += other.inputValidationMisses;
         prunedEntries += other.prunedEntries; prunedBytes += other.prunedBytes;
@@ -97,6 +101,10 @@ public:
     core::Status loadDonorIndexByKey(std::string_view corpusKey, DonorIndex& index, bool& hit,
                                       SummaryCacheStats* stats = nullptr) const;
     core::Status storeDonorIndexByKey(std::string_view corpusKey, const DonorIndex& index,
+                                       SummaryCacheStats* stats = nullptr) const;
+    core::Status loadDonorShardByKey(std::string_view artifactKey, DonorIndex& index, bool& hit,
+                                      SummaryCacheStats* stats = nullptr) const;
+    core::Status storeDonorShardByKey(std::string_view artifactKey, const DonorIndex& index,
                                        SummaryCacheStats* stats = nullptr) const;
     static std::string donorCorpusKey(std::span<const std::string> artifactKeys);
     core::Status loadAnalysis(const std::filesystem::path& artifact, std::string_view queryKey,

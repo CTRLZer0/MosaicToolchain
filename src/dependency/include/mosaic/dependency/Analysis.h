@@ -424,6 +424,7 @@ core::Status buildCriticalPlan(const IncrementalDemandState& state,
                               CriticalOptions options,
                               CriticalPlan& out);
 core::Status buildDonorIndex(std::span<const InspectionReport> corpus, DonorIndex& out);
+core::Status mergeDonorIndexes(std::span<const DonorIndex> shards, DonorIndex& out);
 core::Status queryDonorIndex(const InspectionReport& subject,
                             const DonorIndex& index,
                             std::string_view symbol,

@@ -128,6 +128,15 @@ int main() {
     assert(!donorHit && stats.donorIndexMisses >= 1U);
     assert(!std::filesystem::exists(donorPath));
 
+    const std::string donorArtifactKey = "donor-artifact-key";
+    assert(cache.storeDonorShardByKey(donorArtifactKey, donorIndex, &stats));
+    md::DonorIndex restoredDonorShard;
+    bool donorShardHit = false;
+    assert(cache.loadDonorShardByKey(donorArtifactKey, restoredDonorShard, donorShardHit, &stats));
+    assert(donorShardHit && stats.donorShardHits == 1U && stats.donorShardStores == 1U);
+    assert(restoredDonorShard.images.size() == 1U);
+    assert(restoredDonorShard.postings.at("bar") == std::vector<std::uint32_t>{0U});
+
     std::string artifactKey;
     assert(md::SummaryCache::contentKey(artifact, artifactKey));
     const std::string fixtureBytes = "mosaic-cache-fixture-v1";

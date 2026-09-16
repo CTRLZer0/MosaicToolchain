@@ -1683,6 +1683,27 @@ core::Status buildDonorIndex(std::span<const InspectionReport> corpus, DonorInde
     return core::Status::ok();
 }
 
+core::Status mergeDonorIndexes(std::span<const DonorIndex> shards, DonorIndex& out) {
+    out = {};
+    std::unordered_set<std::string> seenImages;
+    for (const auto& shard : shards) {
+        for (const auto& image : shard.images) {
+            std::string uniqueKey = image.artifact;
+            uniqueKey.push_back('\x1f');
+            uniqueKey += image.image;
+            uniqueKey.push_back('\x1f');
+            uniqueKey += image.path.lexically_normal().string();
+            if (!seenImages.insert(std::move(uniqueKey)).second) continue;
+            out.images.push_back(image);
+        }
+    }
+    for (const auto& image : out.images) out.postingEntries += image.api.size();
+    out.postings.reserve(std::min<std::size_t>(out.postingEntries, 1U << 20U));
+    for (std::uint32_t id = 0; id < out.images.size(); ++id)
+        for (const auto& token : out.images[id].api) out.postings[token].push_back(id);
+    return core::Status::ok();
+}
+
 core::Status queryDonorIndex(const InspectionReport& subject,
                             const DonorIndex& index,
                             std::string_view symbol,

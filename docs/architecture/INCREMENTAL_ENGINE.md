@@ -151,3 +151,7 @@ On a synthetic development benchmark with 400 donor images and 100,000 export po
 ### Persistent donor corpus indexes
 
 Donor corpora can now be stored as immutable `.mdonor` indexes keyed by a domain-separated SHA-256 digest of the donor artifact content keys. A warm process validates only artifact witnesses/content keys, then loads the posting lists directly without re-inspecting donor images. On the Xcode Swift donor corpus used during development, the first build took about 2.75 s while the next process completed in about 0.03 s with `donor-index-hits=1`, zero donor image misses/stores, and identical ranking output. Corrupted `.mdonor` objects are discarded as cache misses and the format participates in normal cache pruning.
+
+### Incremental donor shards
+
+The donor cache has a two-level layout: immutable per-artifact L1 shards plus a merged L2 corpus index. On an L2 miss, unchanged donors are loaded from their content-keyed shards and only changed donors are reinspected; shard merges deduplicate artifact/image/path identities before rebuilding global postings. In the Xcode donor test, changing only one of four donor copies produced three shard hits, one shard miss/store and one donor image reinspection, reducing rebuild latency from about 2.80 s cold to about 0.09 s while preserving identical ranking output.

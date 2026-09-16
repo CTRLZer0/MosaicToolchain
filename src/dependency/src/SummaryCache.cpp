@@ -604,6 +604,9 @@ std::filesystem::path inputManifestPath(const std::filesystem::path& directory, 
 std::filesystem::path donorIndexCachePath(const std::filesystem::path& directory, std::string_view corpusKey) {
     return directory/"donors"/(std::string(corpusKey)+".mdonor");
 }
+std::filesystem::path donorShardCachePath(const std::filesystem::path& directory, std::string_view artifactKey) {
+    return directory/"donors"/"shards"/(std::string(artifactKey)+".mdonor");
+}
 
 core::Status serializeDonorIndex(const std::filesystem::path& path, const DonorIndex& index) {
     Writer w(path); if (!w.good()) return ioError("cannot create donor index cache entry");
@@ -1060,6 +1063,25 @@ core::Status SummaryCache::storeDonorIndexByKey(std::string_view corpusKey, cons
     std::filesystem::remove(finalPath,ec); ec.clear(); std::filesystem::rename(temp,finalPath,ec);
     if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish donor index cache entry");}
     if(stats)++stats->donorIndexStores; return core::Status::ok();
+}
+
+core::Status SummaryCache::loadDonorShardByKey(std::string_view artifactKey, DonorIndex& index, bool& hit,
+                                                SummaryCacheStats* stats) const {
+    hit=false; const auto path=donorShardCachePath(directory_,artifactKey);
+    std::error_code ec; if(!std::filesystem::is_regular_file(path,ec)||ec){if(stats)++stats->donorShardMisses;return core::Status::ok();}
+    auto status=deserializeDonorIndex(path,index); if(!status){std::filesystem::remove(path,ec);if(stats)++stats->donorShardMisses;return core::Status::ok();}
+    hit=true;if(stats)++stats->donorShardHits;return core::Status::ok();
+}
+
+core::Status SummaryCache::storeDonorShardByKey(std::string_view artifactKey, const DonorIndex& index,
+                                                 SummaryCacheStats* stats) const {
+    const auto finalPath=donorShardCachePath(directory_,artifactKey); std::error_code ec;
+    std::filesystem::create_directories(finalPath.parent_path(),ec); if(ec)return ioError("cannot create donor shard cache directory");
+    const auto temp=finalPath.string()+".tmp."+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    auto status=serializeDonorIndex(temp,index); if(!status){std::filesystem::remove(temp,ec);return status;}
+    std::filesystem::remove(finalPath,ec); ec.clear(); std::filesystem::rename(temp,finalPath,ec);
+    if(ec){std::filesystem::remove(temp,ec);return ioError("cannot publish donor shard cache entry");}
+    if(stats)++stats->donorShardStores; return core::Status::ok();
 }
 
 core::Status SummaryCache::prune(const SummaryCachePolicy& policy, SummaryCacheStats* stats) const {

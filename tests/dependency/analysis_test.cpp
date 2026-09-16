@@ -455,6 +455,32 @@ int main() {
         assert(donors.candidates[2].artifact == "/tmp/normalized");
         assert(!donors.candidates[2].exactSymbol && donors.candidates[2].normalizedSymbol);
         assert(donors.candidates[2].sharedAPI == 3U);
+
+        std::vector<md::DonorIndex> donorShards;
+        for (const auto& report : corpus) {
+            md::DonorIndex shard;
+            const std::span<const md::InspectionReport> one(&report, 1U);
+            assert(md::buildDonorIndex(one, shard));
+            donorShards.push_back(std::move(shard));
+        }
+        md::DonorIndex mergedDonors;
+        assert(md::mergeDonorIndexes(donorShards, mergedDonors));
+        md::DonorPlan mergedPlan;
+        assert(md::queryDonorIndex(subject, mergedDonors, "_foo", options, mergedPlan));
+        assert(mergedPlan.corpusImages == donors.corpusImages);
+        assert(mergedPlan.candidates.size() == donors.candidates.size());
+        for (std::size_t i = 0; i < donors.candidates.size(); ++i) {
+            assert(mergedPlan.candidates[i].artifact == donors.candidates[i].artifact);
+            assert(mergedPlan.candidates[i].image == donors.candidates[i].image);
+            assert(mergedPlan.candidates[i].sharedAPI == donors.candidates[i].sharedAPI);
+            assert(mergedPlan.candidates[i].exactSymbol == donors.candidates[i].exactSymbol);
+            assert(mergedPlan.candidates[i].normalizedSymbol == donors.candidates[i].normalizedSymbol);
+        }
+        donorShards.push_back(donorShards.front());
+        md::DonorIndex deduplicatedMerge;
+        assert(md::mergeDonorIndexes(donorShards, deduplicatedMerge));
+        assert(deduplicatedMerge.images.size() == 3U);
+        assert(deduplicatedMerge.postingEntries == mergedDonors.postingEntries);
     }
 
     return 0;

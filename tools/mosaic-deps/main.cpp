@@ -1087,8 +1087,11 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
 void applyDynamicPlanningFacts(md::IncrementalDemandState& state,
                                std::span<const std::string> supportedSymbols,
                                std::span<const md::RuntimeEvidence> evidence) {
-    (void)md::applySupportedSymbolsDeferred(state, supportedSymbols);
+    // Runtime evidence can introduce demand-only symbols that were absent from
+    // the static artifact graph. Materialize those demands first so a support
+    // catalog from the runtime can mark the same observed symbols non-actionable.
     (void)md::applyRuntimeEvidenceDeferred(state, evidence);
+    (void)md::applySupportedSymbolsDeferred(state, supportedSymbols);
 }
 
 void printCorpusText(const md::CorpusPlan& plan) {
@@ -1603,9 +1606,9 @@ int main(int argc, char **argv) {
       std::cerr << "mosaic-deps: delta requires --support and/or --trace\n";
       return 2;
     }
-    auto changed = md::applySupportedSymbolsDeferred(base.state, supportedSymbols);
-    auto runtimeChanged = md::applyRuntimeEvidenceDeferred(base.state, evidence);
-    changed.insert(changed.end(), runtimeChanged.begin(), runtimeChanged.end());
+    auto changed = md::applyRuntimeEvidenceDeferred(base.state, evidence);
+    auto supportChanged = md::applySupportedSymbolsDeferred(base.state, supportedSymbols);
+    changed.insert(changed.end(), supportChanged.begin(), supportChanged.end());
     std::sort(changed.begin(), changed.end());
     changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
     md::ImpactOptions options;

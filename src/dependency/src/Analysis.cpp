@@ -1832,6 +1832,95 @@ core::Status queryDonorIndex(const InspectionReport& subject,
     return core::Status::ok();
 }
 
+core::Status buildDonorCoveragePlan(const InspectionReport& subject,
+                                   const DonorIndex& index,
+                                   DonorCoverageOptions options,
+                                   DonorCoveragePlan& out) {
+    out = {};
+    out.corpusImages = index.images.size();
+    if (options.maximumDonors == 0U || options.maximumReportedSymbols == 0U)
+        return core::Status::error(core::StatusCode::InvalidArgument,
+                                   "Dependency donor coverage budgets must be non-zero");
+
+    std::unordered_map<std::string, double> weights;
+    for (const auto& image : subject.images) {
+        for (const auto& imported : image.imports) {
+            if (imported.name.empty()) continue;
+            const auto token = normalizedAPIToken(imported.name);
+            double weight = imported.weak ? 0.5 : 1.0;
+            weight += std::log2(static_cast<double>(imported.referenceCount) + 1.0);
+            if (imported.runtimeHits != 0U)
+                weight += 4.0 * std::log2(static_cast<double>(imported.runtimeHits) + 1.0);
+            weights[token] += weight;
+        }
+    }
+    out.demandSymbols = weights.size();
+    for (const auto& [_, weight] : weights) out.totalWeight += weight;
+    if (weights.empty() || index.images.empty()) return core::Status::ok();
+
+    std::vector<double> gain(index.images.size(), 0.0);
+    std::vector<std::size_t> gainSymbols(index.images.size(), 0U);
+    for (const auto& [token, weight] : weights) {
+        const auto posting = index.postings.find(token);
+        if (posting == index.postings.end()) continue;
+        for (const auto id : posting->second) {
+            if (id >= index.images.size()) continue;
+            gain[id] += weight;
+            ++gainSymbols[id];
+        }
+    }
+
+    std::vector<unsigned char> selected(index.images.size(), 0U);
+    std::unordered_set<std::string> covered;
+    covered.reserve(weights.size());
+    for (std::size_t step = 0; step < options.maximumDonors; ++step) {
+        std::size_t best = index.images.size();
+        for (std::size_t id = 0; id < index.images.size(); ++id) {
+            if (selected[id] || gain[id] <= 0.0) continue;
+            if (best == index.images.size() || gain[id] > gain[best] ||
+                (gain[id] == gain[best] && gainSymbols[id] > gainSymbols[best]) ||
+                (gain[id] == gain[best] && gainSymbols[id] == gainSymbols[best] &&
+                 std::tie(index.images[id].artifact, index.images[id].image) <
+                 std::tie(index.images[best].artifact, index.images[best].image)))
+                best = id;
+        }
+        if (best == index.images.size()) break;
+        selected[best] = 1U;
+        DonorCoverageSelection selection;
+        selection.artifact = index.images[best].artifact;
+        selection.image = index.images[best].image;
+        selection.path = index.images[best].path;
+        std::size_t newlyCoveredCount = 0U;
+        for (const auto& token : index.images[best].api) {
+            const auto weightIt = weights.find(token);
+            if (weightIt == weights.end() || !covered.insert(token).second) continue;
+            ++newlyCoveredCount;
+            if (selection.newlyCoveredSymbols.size() < options.maximumReportedSymbols)
+                selection.newlyCoveredSymbols.push_back(token);
+            selection.newlyCoveredWeight += weightIt->second;
+            const auto posting = index.postings.find(token);
+            if (posting == index.postings.end()) continue;
+            for (const auto id : posting->second) {
+                if (id >= index.images.size()) continue;
+                gain[id] = std::max(0.0, gain[id] - weightIt->second);
+                if (gainSymbols[id] != 0U) --gainSymbols[id];
+            }
+        }
+        std::sort(selection.newlyCoveredSymbols.begin(), selection.newlyCoveredSymbols.end());
+        selection.newlyCovered = newlyCoveredCount;
+        out.coveredWeight += selection.newlyCoveredWeight;
+        selection.cumulativeCoverage = out.totalWeight == 0.0 ? 0.0 : out.coveredWeight / out.totalWeight;
+        out.selections.push_back(std::move(selection));
+    }
+    out.coveredSymbols = covered.size();
+    for (const auto& [token, _] : weights)
+        if (!covered.contains(token)) out.uncoveredSymbols.push_back(token);
+    std::sort(out.uncoveredSymbols.begin(), out.uncoveredSymbols.end());
+    if (out.uncoveredSymbols.size() > options.maximumReportedSymbols)
+        out.uncoveredSymbols.resize(options.maximumReportedSymbols);
+    return core::Status::ok();
+}
+
 core::Status buildDonorPlan(const InspectionReport& subject,
                            std::span<const InspectionReport> corpus,
                            std::string_view symbol,

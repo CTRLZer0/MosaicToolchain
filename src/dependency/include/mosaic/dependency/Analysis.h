@@ -311,6 +311,31 @@ struct DonorIndex {
     std::size_t postingEntries = 0;
 };
 
+struct DonorCoverageOptions {
+    std::size_t maximumDonors = 8;
+    std::size_t maximumReportedSymbols = 64;
+};
+
+struct DonorCoverageSelection {
+    std::string artifact;
+    std::string image;
+    std::filesystem::path path;
+    std::vector<std::string> newlyCoveredSymbols;
+    std::size_t newlyCovered = 0;
+    double newlyCoveredWeight = 0.0;
+    double cumulativeCoverage = 0.0;
+};
+
+struct DonorCoveragePlan {
+    std::vector<DonorCoverageSelection> selections;
+    std::vector<std::string> uncoveredSymbols;
+    std::size_t demandSymbols = 0;
+    std::size_t coveredSymbols = 0;
+    std::size_t corpusImages = 0;
+    double totalWeight = 0.0;
+    double coveredWeight = 0.0;
+};
+
 struct CorpusMember {
     std::string identity;
     CombinedSummaryIndex summary;
@@ -430,6 +455,10 @@ core::Status queryDonorIndex(const InspectionReport& subject,
                             std::string_view symbol,
                             DonorOptions options,
                             DonorPlan& out);
+core::Status buildDonorCoveragePlan(const InspectionReport& subject,
+                                   const DonorIndex& index,
+                                   DonorCoverageOptions options,
+                                   DonorCoveragePlan& out);
 core::Status buildDonorPlan(const InspectionReport& subject,
                            std::span<const InspectionReport> corpus,
                            std::string_view symbol,

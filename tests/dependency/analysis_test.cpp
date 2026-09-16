@@ -481,6 +481,42 @@ int main() {
         assert(md::mergeDonorIndexes(donorShards, deduplicatedMerge));
         assert(deduplicatedMerge.images.size() == 3U);
         assert(deduplicatedMerge.postingEntries == mergedDonors.postingEntries);
+
+        md::InspectionReport coverageSubject;
+        md::Image coverageConsumer;
+        coverageConsumer.identity = "coverage-consumer";
+        coverageConsumer.imports = {{"_hot", {}, false, 128, 0},
+                                    {"_alpha", {}, false, 8, 0},
+                                    {"_beta", {}, false, 1, 0},
+                                    {"_gamma", {}, false, 1, 0}};
+        coverageSubject.images.push_back(std::move(coverageConsumer));
+        md::InspectionReport coverageA; coverageA.root = "/tmp/coverage-a";
+        md::Image coverageAImage; coverageAImage.identity = "coverage-a";
+        coverageAImage.exports = {{"_hot"}, {"_alpha"}};
+        coverageA.images.push_back(std::move(coverageAImage));
+        md::InspectionReport coverageB; coverageB.root = "/tmp/coverage-b";
+        md::Image coverageBImage; coverageBImage.identity = "coverage-b";
+        coverageBImage.exports = {{"_beta"}, {"_gamma"}};
+        coverageB.images.push_back(std::move(coverageBImage));
+        md::InspectionReport coverageC; coverageC.root = "/tmp/coverage-c";
+        md::Image coverageCImage; coverageCImage.identity = "coverage-c";
+        coverageCImage.exports = {{"_hot"}};
+        coverageC.images.push_back(std::move(coverageCImage));
+        const std::vector<md::InspectionReport> coverageCorpus{coverageA, coverageB, coverageC};
+        md::DonorIndex coverageIndex;
+        assert(md::buildDonorIndex(coverageCorpus, coverageIndex));
+        md::DonorCoverageOptions coverageOptions; coverageOptions.maximumDonors = 2U;
+        md::DonorCoveragePlan coveragePlan;
+        assert(md::buildDonorCoveragePlan(coverageSubject, coverageIndex, coverageOptions, coveragePlan));
+        assert(coveragePlan.demandSymbols == 4U);
+        assert(coveragePlan.coveredSymbols == 4U);
+        assert(coveragePlan.uncoveredSymbols.empty());
+        assert(coveragePlan.selections.size() == 2U);
+        assert(coveragePlan.selections[0].artifact == "/tmp/coverage-a");
+        assert(coveragePlan.selections[0].newlyCovered == 2U);
+        assert(coveragePlan.selections[1].artifact == "/tmp/coverage-b");
+        assert(coveragePlan.selections[1].newlyCovered == 2U);
+        assert(coveragePlan.selections[1].cumulativeCoverage > 0.999);
     }
 
     return 0;

@@ -163,3 +163,7 @@ Higher-level orchestrators that already resolved a root content key can attach t
 ### Android APK member summaries
 
 APK DEX and native ELF members now use independent content-addressed image summaries. The ZIP layer separates compressed reads from decode/inflate, so the backend hashes the compressed member once, checks the member image cache before decompression, and reuses the same compressed buffer on a miss. Changing one member therefore leaves unchanged `classes*.dex`/`.so` images green across APK revisions. The ZIP reader also bounds compressed allocation separately from uncompressed size. The synthetic APK regression verifies a warm 2/2 member hit and then a one-member rewrite producing exactly one hit plus one miss/store.
+
+### Weighted donor coverage
+
+`donor-cover` reuses the persistent donor inverted index to choose a small set of images that maximizes weighted subject-API coverage. Strong imports and frequently referenced/runtime-observed APIs receive more weight. Selection is incremental over posting lists: when a donor is chosen, only postings for newly covered tokens have their remaining gain updated. This avoids rescanning the whole corpus for each greedy step and stops early when additional donors provide no new coverage.

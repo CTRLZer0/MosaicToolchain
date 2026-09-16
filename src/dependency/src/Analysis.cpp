@@ -350,6 +350,91 @@ void rebuildCompactReferences(IncrementalDemandState& state) {
                   compact.reverseTargets.begin() + compact.reverseOffsets[id + 1U]);
     }
 }
+
+
+core::Status buildCompactReferencesFromReport(const InspectionReport& report,
+                                              IncrementalDemandState& state) {
+    auto& compact = state.referenceIndex;
+    compact = {};
+    state.forwardReferences.clear();
+    state.reverseReferences.clear();
+    state.referenceEdges = 0U;
+
+    std::size_t rawEdges = 0U;
+    for (const auto& image : report.images)
+        for (const auto& edge : image.references)
+            if (!edge.from.empty() && !edge.to.empty() && edge.kind != ReferenceKind::Unknown)
+                ++rawEdges;
+    if (rawEdges == 0U) return core::Status::ok();
+
+    std::unordered_set<std::string_view> uniqueSymbols;
+    uniqueSymbols.reserve(std::min<std::size_t>(rawEdges * 2U, 1U << 20U));
+    for (const auto& image : report.images) {
+        for (const auto& edge : image.references) {
+            if (edge.from.empty() || edge.to.empty() || edge.kind == ReferenceKind::Unknown) continue;
+            uniqueSymbols.emplace(edge.from);
+            uniqueSymbols.emplace(edge.to);
+        }
+    }
+    if (uniqueSymbols.size() >= static_cast<std::size_t>(CompactReferenceIndex::invalidSymbol))
+        return core::Status::error(core::StatusCode::InvalidFormat,
+                                   "dependency reference graph has too many unique symbols");
+
+    std::vector<std::string_view> orderedSymbols(uniqueSymbols.begin(), uniqueSymbols.end());
+    std::sort(orderedSymbols.begin(), orderedSymbols.end());
+    compact.symbols.reserve(orderedSymbols.size());
+    for (const auto symbol : orderedSymbols) compact.symbols.emplace_back(symbol);
+
+    std::unordered_map<std::string_view, CompactReferenceIndex::SymbolID> ids;
+    ids.reserve(compact.symbols.size());
+    for (std::size_t i = 0; i < compact.symbols.size(); ++i)
+        ids.emplace(std::string_view(compact.symbols[i]), static_cast<CompactReferenceIndex::SymbolID>(i));
+
+    std::vector<std::uint64_t> edges;
+    edges.reserve(rawEdges);
+    for (const auto& image : report.images) {
+        for (const auto& edge : image.references) {
+            if (edge.from.empty() || edge.to.empty() || edge.kind == ReferenceKind::Unknown) continue;
+            const auto from = ids.find(edge.from);
+            const auto to = ids.find(edge.to);
+            if (from == ids.end() || to == ids.end()) continue;
+            edges.push_back((static_cast<std::uint64_t>(from->second) << 32U) | to->second);
+        }
+    }
+    std::sort(edges.begin(), edges.end());
+    edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+
+    const auto count = compact.symbols.size();
+    compact.forwardOffsets.assign(count + 1U, 0U);
+    compact.reverseOffsets.assign(count + 1U, 0U);
+    for (const auto encoded : edges) {
+        const auto from = static_cast<CompactReferenceIndex::SymbolID>(encoded >> 32U);
+        const auto to = static_cast<CompactReferenceIndex::SymbolID>(encoded);
+        ++compact.forwardOffsets[from + 1U];
+        ++compact.reverseOffsets[to + 1U];
+    }
+    for (std::size_t i = 1; i <= count; ++i) {
+        compact.forwardOffsets[i] += compact.forwardOffsets[i - 1U];
+        compact.reverseOffsets[i] += compact.reverseOffsets[i - 1U];
+    }
+
+    compact.forwardTargets.reserve(edges.size());
+    std::vector<std::uint64_t> reverseEdges;
+    reverseEdges.reserve(edges.size());
+    for (const auto encoded : edges) {
+        const auto from = static_cast<CompactReferenceIndex::SymbolID>(encoded >> 32U);
+        const auto to = static_cast<CompactReferenceIndex::SymbolID>(encoded);
+        compact.forwardTargets.push_back(to);
+        reverseEdges.push_back((static_cast<std::uint64_t>(to) << 32U) | from);
+    }
+    std::sort(reverseEdges.begin(), reverseEdges.end());
+    compact.reverseTargets.reserve(reverseEdges.size());
+    for (const auto encoded : reverseEdges)
+        compact.reverseTargets.push_back(static_cast<CompactReferenceIndex::SymbolID>(encoded));
+
+    state.referenceEdges = edges.size();
+    return core::Status::ok();
+}
 }  // namespace
 
 void rebuildIncrementalIndexes(IncrementalDemandState& state, bool rebuildReferences) {
@@ -368,21 +453,8 @@ core::Status initializeIncrementalDemandState(const InspectionReport& report,
                                             rapidTypeAnalysis, out.index);
     if (!status) return status;
     rebuildIncrementalIndexes(out, false);
-    for (const auto& image : report.images) {
-        for (const auto& edge : image.references) {
-            if (edge.from.empty() || edge.to.empty() || edge.kind == ReferenceKind::Unknown) continue;
-            out.forwardReferences[edge.from].push_back(edge.to);
-            out.reverseReferences[edge.to].push_back(edge.from);
-            ++out.referenceEdges;
-        }
-    }
-    for (auto* graph : {&out.forwardReferences, &out.reverseReferences}) {
-        for (auto& [_, targets] : *graph) {
-            std::sort(targets.begin(), targets.end());
-            targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
-        }
-    }
-    rebuildIncrementalIndexes(out, true);
+    status = buildCompactReferencesFromReport(report, out);
+    if (!status) return status;
     return core::Status::ok();
 }
 

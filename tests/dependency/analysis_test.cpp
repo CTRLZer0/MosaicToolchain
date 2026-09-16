@@ -168,6 +168,10 @@ int main() {
             {"A", "C", md::ReferenceKind::Call, 1, false},
             {"B", "C", md::ReferenceKind::Call, 1, false},
             {"D", "A", md::ReferenceKind::Call, 1, false},
+            // Duplicate observations collapse to one relation in both the
+            // cold-built CSR and the legacy adjacency fallback.
+            {"A", "B", md::ReferenceKind::Call, 3, false},
+            {"ignored", "target", md::ReferenceKind::Unknown, 1, false},
         };
         for (const auto* symbol : {"A", "B", "C", "D"})
             image.imports.push_back({symbol, {}, false, 1, 0});
@@ -177,6 +181,8 @@ int main() {
         assert(md::initializeIncrementalDemandState(report, {}, {}, false, indexed));
         assert(indexed.referenceIndex.symbols.size() == 4U);
         assert(indexed.referenceIndex.forwardTargets.size() == 4U);
+        assert(indexed.referenceEdges == 4U);
+        assert(indexed.forwardReferences.empty() && indexed.reverseReferences.empty());
 
         const std::vector<std::string> blockers{"A"};
         md::RefinementOptions options;
@@ -187,6 +193,21 @@ int main() {
 
         auto legacy = indexed;
         legacy.referenceIndex = {};
+        legacy.forwardReferences.clear();
+        legacy.reverseReferences.clear();
+        legacy.referenceEdges = 0U;
+        for (const auto& edge : report.images[0].references) {
+            if (edge.from.empty() || edge.to.empty() || edge.kind == md::ReferenceKind::Unknown) continue;
+            legacy.forwardReferences[edge.from].push_back(edge.to);
+            legacy.reverseReferences[edge.to].push_back(edge.from);
+            ++legacy.referenceEdges;
+        }
+        for (auto* graph : {&legacy.forwardReferences, &legacy.reverseReferences}) {
+            for (auto& [_, targets] : *graph) {
+                std::sort(targets.begin(), targets.end());
+                targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+            }
+        }
         md::RefinementPlan legacyPlan;
         assert(md::buildRefinementPlan(legacy, blockers, options, legacyPlan));
         assert(compactPlan.traversedEdges == legacyPlan.traversedEdges);

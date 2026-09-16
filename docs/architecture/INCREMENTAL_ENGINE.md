@@ -177,3 +177,6 @@ APK DEX and native ELF members now use independent content-addressed image summa
 
 ### Zero-copy APK member reads
 For sufficiently large parallel APK inspections, the ZIP layer may map the archive read-only and expose validated spans over compressed members. Hashing and inflate then consume the mapped bytes directly, avoiding one compressed-buffer allocation/copy per member; streaming remains the fallback and the cache identity is unchanged.
+
+### Cost-aware donor coverage
+`donor-cover --cost api` ranks marginal coverage against the square root of the donor API surface. The raw API count is still reported as estimated cost; the sublinear scoring avoids over-penalizing foundational libraries while preferring compact donors when coverage is comparable. `--cost uniform` remains the compatibility/default policy.

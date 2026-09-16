@@ -311,10 +311,13 @@ struct DonorIndex {
     std::size_t postingEntries = 0;
 };
 
+enum class DonorCoverageCostModel { Uniform, ApiSurface };
+
 struct DonorCoverageOptions {
     std::size_t maximumDonors = 8;
     std::size_t maximumReportedSymbols = 64;
     double targetCoverage = 1.0;
+    DonorCoverageCostModel costModel = DonorCoverageCostModel::Uniform;
 };
 
 struct DonorCoverageSelection {
@@ -324,6 +327,8 @@ struct DonorCoverageSelection {
     std::vector<std::string> newlyCoveredSymbols;
     std::size_t newlyCovered = 0;
     double newlyCoveredWeight = 0.0;
+    double estimatedCost = 1.0;
+    double efficiency = 0.0;
     double cumulativeCoverage = 0.0;
 };
 
@@ -335,6 +340,7 @@ struct DonorCoveragePlan {
     std::size_t corpusImages = 0;
     double totalWeight = 0.0;
     double coveredWeight = 0.0;
+    double totalCost = 0.0;
 };
 
 struct DonorContractCoveragePlan {
@@ -345,6 +351,7 @@ struct DonorContractCoveragePlan {
     std::size_t corpusImages = 0;
     double totalWeight = 0.0;
     double coveredWeight = 0.0;
+    double totalCost = 0.0;
 };
 
 struct GapClusterOptions {

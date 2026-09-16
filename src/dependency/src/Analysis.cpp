@@ -63,6 +63,17 @@ std::optional<std::string> providerContractToken(std::string_view provider) {
     return "provider:" + std::string(provider);
 }
 
+double donorCoverageCost(const DonorIndexedImage& image, DonorCoverageCostModel model) {
+    if (model == DonorCoverageCostModel::ApiSurface)
+        return static_cast<double>(std::max<std::size_t>(1U, image.api.size()));
+    return 1.0;
+}
+
+double donorCoverageScoreCost(const DonorIndexedImage& image, DonorCoverageCostModel model) {
+    const double raw = donorCoverageCost(image, model);
+    return model == DonorCoverageCostModel::ApiSurface ? std::sqrt(raw) : raw;
+}
+
 double priorityFor(const DemandSummary& demand) {
     double score = demand.unresolved ? 500.0 : 0.0;
     score += demand.weakOnly ? 10.0 : 100.0;
@@ -1895,9 +1906,13 @@ core::Status buildDonorCoveragePlan(const InspectionReport& subject,
         std::size_t best = index.images.size();
         for (std::size_t id = 0; id < index.images.size(); ++id) {
             if (selected[id] || gain[id] <= 0.0) continue;
-            if (best == index.images.size() || gain[id] > gain[best] ||
-                (gain[id] == gain[best] && gainSymbols[id] > gainSymbols[best]) ||
-                (gain[id] == gain[best] && gainSymbols[id] == gainSymbols[best] &&
+            const double efficiency = gain[id] / donorCoverageScoreCost(index.images[id], options.costModel);
+            const double bestEfficiency = best == index.images.size()
+                ? -1.0 : gain[best] / donorCoverageScoreCost(index.images[best], options.costModel);
+            if (best == index.images.size() || efficiency > bestEfficiency ||
+                (efficiency == bestEfficiency && gain[id] > gain[best]) ||
+                (efficiency == bestEfficiency && gain[id] == gain[best] && gainSymbols[id] > gainSymbols[best]) ||
+                (efficiency == bestEfficiency && gain[id] == gain[best] && gainSymbols[id] == gainSymbols[best] &&
                  std::tie(index.images[id].artifact, index.images[id].image) <
                  std::tie(index.images[best].artifact, index.images[best].image)))
                 best = id;
@@ -1908,6 +1923,9 @@ core::Status buildDonorCoveragePlan(const InspectionReport& subject,
         selection.artifact = index.images[best].artifact;
         selection.image = index.images[best].image;
         selection.path = index.images[best].path;
+        selection.estimatedCost = donorCoverageCost(index.images[best], options.costModel);
+        selection.efficiency = gain[best] / donorCoverageScoreCost(index.images[best], options.costModel);
+        out.totalCost += selection.estimatedCost;
         std::size_t newlyCoveredCount = 0U;
         for (const auto& token : index.images[best].api) {
             const auto weightIt = weights.find(token);
@@ -2004,9 +2022,13 @@ core::Status buildDonorContractCoveragePlan(const InspectionReport& subject,
         std::size_t best = index.images.size();
         for (std::size_t id = 0; id < index.images.size(); ++id) {
             if (selected[id] || gain[id] <= 0.0) continue;
-            if (best == index.images.size() || gain[id] > gain[best] ||
-                (gain[id] == gain[best] && gainContracts[id] > gainContracts[best]) ||
-                (gain[id] == gain[best] && gainContracts[id] == gainContracts[best] &&
+            const double efficiency = gain[id] / donorCoverageScoreCost(index.images[id], options.costModel);
+            const double bestEfficiency = best == index.images.size()
+                ? -1.0 : gain[best] / donorCoverageScoreCost(index.images[best], options.costModel);
+            if (best == index.images.size() || efficiency > bestEfficiency ||
+                (efficiency == bestEfficiency && gain[id] > gain[best]) ||
+                (efficiency == bestEfficiency && gain[id] == gain[best] && gainContracts[id] > gainContracts[best]) ||
+                (efficiency == bestEfficiency && gain[id] == gain[best] && gainContracts[id] == gainContracts[best] &&
                  std::tie(index.images[id].artifact, index.images[id].image) <
                  std::tie(index.images[best].artifact, index.images[best].image)))
                 best = id;
@@ -2017,6 +2039,9 @@ core::Status buildDonorContractCoveragePlan(const InspectionReport& subject,
         selection.artifact = index.images[best].artifact;
         selection.image = index.images[best].image;
         selection.path = index.images[best].path;
+        selection.estimatedCost = donorCoverageCost(index.images[best], options.costModel);
+        selection.efficiency = gain[best] / donorCoverageScoreCost(index.images[best], options.costModel);
+        out.totalCost += selection.estimatedCost;
         std::size_t newlyCoveredCount = 0U;
         for (const auto& contract : imageContracts[best]) {
             const auto weightIt = weights.find(contract);

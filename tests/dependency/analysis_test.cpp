@@ -529,6 +529,37 @@ int main() {
         assert(targetCoveragePlan.selections[0].artifact == "/tmp/coverage-a");
         assert(targetCoveragePlan.selections[0].cumulativeCoverage >= 0.70);
 
+        // Cost-aware coverage should prefer a compact donor even when a much
+        // larger API surface has higher absolute marginal coverage.
+        md::InspectionReport costSubject;
+        md::Image costConsumer; costConsumer.identity = "cost-consumer";
+        costConsumer.imports = {{"_costA", {}, false, 1, 0}, {"_costB", {}, false, 1, 0}};
+        costSubject.images.push_back(std::move(costConsumer));
+        md::InspectionReport costLarge; costLarge.root = "/tmp/cost-large";
+        md::Image costLargeImage; costLargeImage.identity = "cost-large";
+        costLargeImage.exports = {{"_costA"}, {"_costB"}};
+        for (int i = 0; i < 98; ++i) costLargeImage.exports.push_back({"_filler" + std::to_string(i)});
+        costLarge.images.push_back(std::move(costLargeImage));
+        md::InspectionReport costSmall; costSmall.root = "/tmp/cost-small";
+        md::Image costSmallImage; costSmallImage.identity = "cost-small";
+        costSmallImage.exports = {{"_costA"}};
+        costSmall.images.push_back(std::move(costSmallImage));
+        const std::vector<md::InspectionReport> costCorpus{costLarge, costSmall};
+        md::DonorIndex costIndex; assert(md::buildDonorIndex(costCorpus, costIndex));
+        md::DonorCoverageOptions uniformCost; uniformCost.maximumDonors = 1U;
+        md::DonorCoveragePlan uniformCostPlan;
+        assert(md::buildDonorCoveragePlan(costSubject, costIndex, uniformCost, uniformCostPlan));
+        assert(uniformCostPlan.selections.size() == 1U);
+        assert(uniformCostPlan.selections[0].artifact == "/tmp/cost-large");
+        md::DonorCoverageOptions apiCost = uniformCost;
+        apiCost.costModel = md::DonorCoverageCostModel::ApiSurface;
+        md::DonorCoveragePlan apiCostPlan;
+        assert(md::buildDonorCoveragePlan(costSubject, costIndex, apiCost, apiCostPlan));
+        assert(apiCostPlan.selections.size() == 1U);
+        assert(apiCostPlan.selections[0].artifact == "/tmp/cost-small");
+        assert(apiCostPlan.selections[0].estimatedCost == 1.0);
+        assert(apiCostPlan.coveredSymbols == 1U);
+
         md::InspectionReport contractSubject;
         md::Image contractConsumer;
         contractConsumer.identity = "contract-consumer";

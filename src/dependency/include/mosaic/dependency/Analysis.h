@@ -297,6 +297,20 @@ struct DonorPlan {
     std::size_t postingsVisited = 0;
 };
 
+struct DonorIndexedImage {
+    std::string artifact;
+    std::string image;
+    std::filesystem::path path;
+    std::vector<std::string> api;
+    std::vector<std::string> exactSymbols;
+};
+
+struct DonorIndex {
+    std::vector<DonorIndexedImage> images;
+    std::unordered_map<std::string, std::vector<std::uint32_t>> postings;
+    std::size_t postingEntries = 0;
+};
+
 struct CorpusMember {
     std::string identity;
     CombinedSummaryIndex summary;
@@ -409,6 +423,12 @@ core::Status buildCriticalPlan(const IncrementalDemandState& state,
                               std::span<const std::string> entryPoints,
                               CriticalOptions options,
                               CriticalPlan& out);
+core::Status buildDonorIndex(std::span<const InspectionReport> corpus, DonorIndex& out);
+core::Status queryDonorIndex(const InspectionReport& subject,
+                            const DonorIndex& index,
+                            std::string_view symbol,
+                            DonorOptions options,
+                            DonorPlan& out);
 core::Status buildDonorPlan(const InspectionReport& subject,
                            std::span<const InspectionReport> corpus,
                            std::string_view symbol,

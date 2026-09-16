@@ -419,8 +419,27 @@ int main() {
         const std::vector<md::InspectionReport> corpus{exactDonor, weakDonor, normalizedDonor};
         md::DonorOptions options;
         options.maximumCandidates = 3;
+        md::DonorIndex donorIndex;
+        assert(md::buildDonorIndex(corpus, donorIndex));
+        assert(donorIndex.images.size() == 3U);
+        assert(donorIndex.postingEntries == 9U);
+        md::DonorPlan indexedDonors;
+        assert(md::queryDonorIndex(subject, donorIndex, "_foo", options, indexedDonors));
+
         md::DonorPlan donors;
         assert(md::buildDonorPlan(subject, corpus, "_foo", options, donors));
+        assert(indexedDonors.symbol == donors.symbol);
+        assert(indexedDonors.consumers == donors.consumers);
+        assert(indexedDonors.queryAPI == donors.queryAPI);
+        assert(indexedDonors.postingsVisited == donors.postingsVisited);
+        assert(indexedDonors.candidates.size() == donors.candidates.size());
+        for (std::size_t i = 0; i < donors.candidates.size(); ++i) {
+            assert(indexedDonors.candidates[i].artifact == donors.candidates[i].artifact);
+            assert(indexedDonors.candidates[i].image == donors.candidates[i].image);
+            assert(indexedDonors.candidates[i].matchedSymbols == donors.candidates[i].matchedSymbols);
+            assert(indexedDonors.candidates[i].exactSymbol == donors.candidates[i].exactSymbol);
+            assert(indexedDonors.candidates[i].normalizedSymbol == donors.candidates[i].normalizedSymbol);
+        }
         assert(donors.symbol == "_foo");
         assert(donors.consumers == std::vector<std::string>{"consumer"});
         assert(donors.corpusImages == 3U);

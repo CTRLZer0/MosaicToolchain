@@ -139,3 +139,9 @@ The combined summary no longer constructs temporary direct/CHA call graphs, subt
 Candidate generation is exact over posting lists. Rare shared API tokens receive higher IDF-like weight, then candidates are reranked with exact overlap and Jaccard similarity. Exact symbol matches and normalized cross-platform matches are reported separately, so tooling can distinguish direct implementations from likely semantic donors.
 
 The CLI accepts one subject plus an explicit donor corpus and inspects each artifact in Summary/root-only mode, allowing existing per-image caches to make repeated searches cheap. On the development Xcode corpus, querying `swift-frontend` for `_swift_retain` ranks `libswiftCore.dylib` first with an exact match and hundreds of shared normalized API tokens; the warm search completes in a few hundredths of a second.
+
+### Reusable donor corpus index
+
+Donor corpus construction is separated from donor queries through `DonorIndex`. Normalized export sets and posting lists are built once, then `queryDonorIndex` can service many compatibility gaps without rescanning or re-interning corpus exports. `buildDonorPlan` remains as a convenience wrapper for one-shot callers.
+
+On a synthetic development benchmark with 400 donor images and 100,000 export postings, rebuilding the corpus for 50 queries took about 3.17 s. Building one resident index took about 62 ms and the same 50 queries about 41 ms total, while producing the same posting traversal results. This is the intended integration path for long-lived Mosaic Studio sessions.

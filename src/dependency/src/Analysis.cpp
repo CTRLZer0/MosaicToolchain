@@ -1642,11 +1642,52 @@ core::Status buildCriticalPlan(const IncrementalDemandState& state,
     return core::Status::ok();
 }
 
-core::Status buildDonorPlan(const InspectionReport& subject,
-                           std::span<const InspectionReport> corpus,
-                           std::string_view symbol,
-                           DonorOptions options,
-                           DonorPlan& out) {
+core::Status buildDonorIndex(std::span<const InspectionReport> corpus, DonorIndex& out) {
+    out = {};
+    std::unordered_set<std::string> seenImages;
+    for (const auto& report : corpus) {
+        const auto artifact = report.root.lexically_normal().string();
+        for (const auto& image : report.images) {
+            std::string uniqueKey = artifact;
+            uniqueKey.push_back('\x1f');
+            uniqueKey += image.identity;
+            uniqueKey.push_back('\x1f');
+            uniqueKey += image.path.lexically_normal().string();
+            if (!seenImages.insert(std::move(uniqueKey)).second || image.exports.empty()) continue;
+
+            DonorIndexedImage indexed;
+            indexed.artifact = artifact;
+            indexed.image = image.identity;
+            indexed.path = image.path;
+            indexed.api.reserve(image.exports.size());
+            indexed.exactSymbols.reserve(image.exports.size());
+            for (const auto& exported : image.exports) {
+                if (exported.name.empty()) continue;
+                indexed.exactSymbols.push_back(exported.name);
+                indexed.api.push_back(normalizedAPIToken(exported.name));
+            }
+            std::sort(indexed.api.begin(), indexed.api.end());
+            indexed.api.erase(std::unique(indexed.api.begin(), indexed.api.end()), indexed.api.end());
+            std::sort(indexed.exactSymbols.begin(), indexed.exactSymbols.end());
+            indexed.exactSymbols.erase(
+                std::unique(indexed.exactSymbols.begin(), indexed.exactSymbols.end()),
+                indexed.exactSymbols.end());
+            if (!indexed.api.empty()) out.images.push_back(std::move(indexed));
+        }
+    }
+
+    for (const auto& image : out.images) out.postingEntries += image.api.size();
+    out.postings.reserve(std::min<std::size_t>(out.postingEntries, 1U << 20U));
+    for (std::uint32_t id = 0; id < out.images.size(); ++id)
+        for (const auto& token : out.images[id].api) out.postings[token].push_back(id);
+    return core::Status::ok();
+}
+
+core::Status queryDonorIndex(const InspectionReport& subject,
+                            const DonorIndex& index,
+                            std::string_view symbol,
+                            DonorOptions options,
+                            DonorPlan& out) {
     out = {};
     out.symbol = std::string(symbol);
     if (symbol.empty()) {
@@ -1684,61 +1725,18 @@ core::Status buildDonorPlan(const InspectionReport& subject,
     out.queryAPI = queryAPI;
     out.consumers.assign(consumerSet.begin(), consumerSet.end());
     std::sort(out.consumers.begin(), out.consumers.end());
+    out.corpusImages = index.images.size();
+    if (index.images.empty()) return core::Status::ok();
 
-    struct IndexedImage {
-        std::string artifact;
-        const Image* image = nullptr;
-        std::vector<std::string> api;
-        bool exact = false;
-        bool normalized = false;
-    };
-    std::vector<IndexedImage> images;
-    std::unordered_set<std::string> seenImages;
-    for (const auto& report : corpus) {
-        const auto artifact = report.root.lexically_normal().string();
-        for (const auto& image : report.images) {
-            std::string uniqueKey = artifact;
-            uniqueKey.push_back('\x1f');
-            uniqueKey += image.identity;
-            uniqueKey.push_back('\x1f');
-            uniqueKey += image.path.lexically_normal().string();
-            if (!seenImages.insert(std::move(uniqueKey)).second) continue;
-            if (image.exports.empty()) continue;
-            IndexedImage indexed;
-            indexed.artifact = artifact;
-            indexed.image = &image;
-            indexed.api.reserve(image.exports.size());
-            for (const auto& exported : image.exports) {
-                if (exported.name.empty()) continue;
-                indexed.exact = indexed.exact || exported.name == symbol;
-                auto token = normalizedAPIToken(exported.name);
-                indexed.normalized = indexed.normalized || token == targetToken;
-                indexed.api.push_back(std::move(token));
-            }
-            std::sort(indexed.api.begin(), indexed.api.end());
-            indexed.api.erase(std::unique(indexed.api.begin(), indexed.api.end()), indexed.api.end());
-            if (!indexed.api.empty()) images.push_back(std::move(indexed));
-        }
-    }
-    out.corpusImages = images.size();
-    if (images.empty()) return core::Status::ok();
-
-    std::unordered_map<std::string, std::vector<std::uint32_t>> postings;
-    std::size_t postingEntries = 0U;
-    for (const auto& image : images) postingEntries += image.api.size();
-    postings.reserve(std::min<std::size_t>(postingEntries, 1U << 20U));
-    for (std::uint32_t id = 0; id < images.size(); ++id)
-        for (const auto& token : images[id].api) postings[token].push_back(id);
-
-    std::vector<std::size_t> overlap(images.size(), 0U);
-    std::vector<double> weighted(images.size(), 0.0);
-    std::vector<unsigned char> touched(images.size(), 0U);
+    std::vector<std::size_t> overlap(index.images.size(), 0U);
+    std::vector<double> weighted(index.images.size(), 0.0);
+    std::vector<unsigned char> touched(index.images.size(), 0U);
     std::vector<std::uint32_t> candidates;
     for (const auto& token : queryAPI) {
-        const auto found = postings.find(token);
-        if (found == postings.end()) continue;
+        const auto found = index.postings.find(token);
+        if (found == index.postings.end()) continue;
         const auto df = found->second.size();
-        const double idf = std::log((static_cast<double>(images.size()) + 1.0) /
+        const double idf = std::log((static_cast<double>(index.images.size()) + 1.0) /
                                     (static_cast<double>(df) + 1.0)) + 1.0;
         for (const auto id : found->second) {
             ++out.postingsVisited;
@@ -1747,8 +1745,11 @@ core::Status buildDonorPlan(const InspectionReport& subject,
             if (!touched[id]) { touched[id] = 1U; candidates.push_back(id); }
         }
     }
-    for (std::uint32_t id = 0; id < images.size(); ++id) {
-        if ((images[id].exact || images[id].normalized) && !touched[id]) {
+    for (std::uint32_t id = 0; id < index.images.size(); ++id) {
+        const auto& image = index.images[id];
+        const bool exact = std::binary_search(image.exactSymbols.begin(), image.exactSymbols.end(), symbol);
+        const bool normalized = std::binary_search(image.api.begin(), image.api.end(), targetToken);
+        if ((exact || normalized) && !touched[id]) {
             touched[id] = 1U;
             candidates.push_back(id);
         }
@@ -1757,13 +1758,15 @@ core::Status buildDonorPlan(const InspectionReport& subject,
     std::vector<DonorCandidate> ranked;
     ranked.reserve(candidates.size());
     for (const auto id : candidates) {
-        const auto& image = images[id];
+        const auto& image = index.images[id];
         DonorCandidate candidate;
         candidate.artifact = image.artifact;
-        candidate.image = image.image->identity;
-        candidate.path = image.image->path;
-        candidate.exactSymbol = image.exact;
-        candidate.normalizedSymbol = image.normalized;
+        candidate.image = image.image;
+        candidate.path = image.path;
+        candidate.exactSymbol = std::binary_search(
+            image.exactSymbols.begin(), image.exactSymbols.end(), symbol);
+        candidate.normalizedSymbol = std::binary_search(
+            image.api.begin(), image.api.end(), targetToken);
         candidate.sharedAPI = overlap[id];
         candidate.candidateAPI = image.api.size();
         candidate.weightedOverlap = weighted[id];
@@ -1788,11 +1791,11 @@ core::Status buildDonorPlan(const InspectionReport& subject,
     if (ranked.size() > options.maximumCandidates) ranked.resize(options.maximumCandidates);
 
     for (auto& candidate : ranked) {
-        const auto foundImage = std::find_if(images.begin(), images.end(), [&](const auto& indexed) {
-            return indexed.artifact == candidate.artifact && indexed.image->identity == candidate.image &&
-                   indexed.image->path == candidate.path;
+        const auto foundImage = std::find_if(index.images.begin(), index.images.end(), [&](const auto& indexed) {
+            return indexed.artifact == candidate.artifact && indexed.image == candidate.image &&
+                   indexed.path == candidate.path;
         });
-        if (foundImage == images.end()) continue;
+        if (foundImage == index.images.end()) continue;
         std::size_t qi = 0U, ci = 0U;
         while (qi < queryAPI.size() && ci < foundImage->api.size() &&
                candidate.matchedSymbols.size() < options.maximumMatchedSymbols) {
@@ -1806,6 +1809,17 @@ core::Status buildDonorPlan(const InspectionReport& subject,
     }
     out.candidates = std::move(ranked);
     return core::Status::ok();
+}
+
+core::Status buildDonorPlan(const InspectionReport& subject,
+                           std::span<const InspectionReport> corpus,
+                           std::string_view symbol,
+                           DonorOptions options,
+                           DonorPlan& out) {
+    DonorIndex index;
+    auto status = buildDonorIndex(corpus, index);
+    if (!status) return status;
+    return queryDonorIndex(subject, index, symbol, options, out);
 }
 
 core::Status buildCorpusPlan(std::span<const CorpusMember> members, CorpusPlan& out) {

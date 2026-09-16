@@ -1061,7 +1061,6 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
             // Promote a semantically green state under the current content key
             // so the next invocation takes the zero-parse warm path.
             (void)cache.storeStateByKey(artifactKey, queryKey, out.state, &stats);
-            (void)cache.storeAnalysisByKey(artifactKey, queryKey, out.state.index, &stats);
             md::SummaryCachePolicy policy;
             (void)cache.pruneIfNeeded(policy, 20U * 60U, &stats);
             return mosaic::core::Status::ok();
@@ -1075,9 +1074,6 @@ mosaic::core::Status loadOrBuildPlanningBase(md::Engine& engine,
     if (useCache) {
         (void)cache.storeStateByKey(artifactKey, queryKey, out.state, &stats);
         (void)cache.storeSemanticState(projections.planning, queryKey, out.state, &stats);
-        // Keep the compact summary cache for older consumers while the richer
-        // state cache becomes the primary warm path.
-        (void)cache.storeAnalysisByKey(artifactKey, queryKey, out.state.index, &stats);
         md::SummaryCachePolicy policy;
         (void)cache.pruneIfNeeded(policy, 20U * 60U, &stats);
     }

@@ -121,18 +121,17 @@ std::string providerForOrdinal(const ParsedImage &image, std::int32_t ordinal) {
 }
 
 core::Status advance(BindState &state, std::uint64_t amount, std::uint8_t pointerSize) {
+  // Classic dyld performs bind-address arithmetic in uintptr_t. Linkers may
+  // encode a backwards move as an unsigned ULEB produced by offset-lastOffset,
+  // so wrapping is intentional for both 32-bit and 64-bit streams. The next
+  // emit validates the wrapped location against the selected segment.
   if (pointerSize == 4U) {
-    // Classic 32-bit dyld performs address arithmetic in uintptr_t. Historical
-    // linkers encode backwards moves as large ULEBs whose low 32 bits are a
-    // negative delta, so preserve modulo-2^32 arithmetic before range checking.
     const std::uint32_t current = static_cast<std::uint32_t>(state.segmentOffset);
     const std::uint32_t delta = static_cast<std::uint32_t>(amount);
     state.segmentOffset = static_cast<std::uint32_t>(current + delta);
-    return core::Status::ok();
+  } else {
+    state.segmentOffset += amount; // unsigned modulo-2^64 arithmetic
   }
-  if (amount > std::numeric_limits<std::uint64_t>::max() - state.segmentOffset)
-    return invalid("Mach-O dyld bind address advance overflows");
-  state.segmentOffset += amount;
   return core::Status::ok();
 }
 

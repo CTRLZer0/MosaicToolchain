@@ -35,7 +35,13 @@ int main() {
                                 md::ReferenceKind::Call, 5, true});
     image.typeRelations.push_back({"Lapp/Main;", "Landroid/app/Activity;", false});
     image.instantiatedTypes.push_back("Lapp/Main;");
+    image.build.platformIdentifier = 1U;
     image.build.minimumOS = md::Version{14, 0, 0};
+    image.build.sdk = md::Version{15, 0, 0};
+    image.build.variants = {
+        {1U, md::Version{14, 0, 0}, md::Version{15, 0, 0}, {{1U, md::Version{16, 0, 0}}}},
+        {6U, md::Version{17, 0, 0}, md::Version{18, 0, 0}, {{3U, md::Version{19, 0, 0}}}},
+    };
     image.importsComplete = false;
     image.importDiagnostic = "synthetic partial imports";
     source.images.push_back(image);
@@ -59,6 +65,11 @@ int main() {
     assert(restored.referencesComplete);
     assert(restored.typeRelations.size() == 1 && restored.instantiatedTypes.size() == 1);
     assert(restored.build.minimumOS && restored.build.minimumOS->major == 14);
+    assert(restored.build.variants.size() == 2U);
+    assert(restored.build.variants[1].platformIdentifier == 6U);
+    assert(restored.build.variants[1].minimumOS.major == 17U);
+    assert(restored.build.variants[1].tools.size() == 1U &&
+           restored.build.variants[1].tools[0].identifier == 3U);
     assert(restored.dependencySearchPaths == image.dependencySearchPaths);
     assert(!restored.importsComplete && restored.importDiagnostic == image.importDiagnostic);
 
@@ -70,6 +81,8 @@ int main() {
     assert(imageHit && stats.imageHits == 1 && stats.imageStores == 1);
     assert(imageSummary.identity == image.identity);
     assert(imageSummary.dependencySearchPaths == image.dependencySearchPaths);
+    assert(imageSummary.build.variants.size() == 2U);
+    assert(imageSummary.build.variants[0].sdk.major == 15U);
     assert(!imageSummary.importsComplete && imageSummary.importDiagnostic == image.importDiagnostic);
 
     std::string artifactKey;

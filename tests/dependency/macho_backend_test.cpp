@@ -130,6 +130,18 @@ void appendBuildVersion(std::vector<std::uint8_t> &commands) {
   appendLE32(commands, 0x000a0201U);
 }
 
+void appendSimpleBuildVersion(std::vector<std::uint8_t> &commands,
+                              std::uint32_t platform,
+                              std::uint32_t minimumOS,
+                              std::uint32_t sdk) {
+  appendLE32(commands, 0x32U);
+  appendLE32(commands, 24U);
+  appendLE32(commands, platform);
+  appendLE32(commands, minimumOS);
+  appendLE32(commands, sdk);
+  appendLE32(commands, 0U);
+}
+
 void appendSourceVersion(std::vector<std::uint8_t> &commands) {
   constexpr std::uint64_t value =
       (1ULL << 40U) | (2ULL << 30U) | (3ULL << 20U) | (4ULL << 10U) | 5ULL;
@@ -182,6 +194,28 @@ std::vector<std::uint8_t> modernArm64() {
   appendLE32(image, 0x0100000cU);
   appendLE32(image, 0U);
   appendLE32(image, 2U);
+  appendLE32(image, 3U);
+  appendLE32(image, static_cast<std::uint32_t>(commands.size()));
+  appendLE32(image, 0U);
+  appendLE32(image, 0U);
+  image.insert(image.end(), commands.begin(), commands.end());
+  const std::uint64_t size = image.size();
+  for (unsigned index = 0; index < 8U; ++index)
+    image[32U + 48U + index] = static_cast<std::uint8_t>(size >> (index * 8U));
+  return image;
+}
+
+std::vector<std::uint8_t> zipperedArm64() {
+  std::vector<std::uint8_t> commands;
+  appendSegment64(commands);
+  appendSimpleBuildVersion(commands, 1U, 0x000c0000U, 0x000d0000U);
+  appendSimpleBuildVersion(commands, 6U, 0x000e0000U, 0x000f0000U);
+
+  std::vector<std::uint8_t> image;
+  appendLE32(image, 0xfeedfacfU);
+  appendLE32(image, 0x0100000cU);
+  appendLE32(image, 0U);
+  appendLE32(image, 6U);
   appendLE32(image, 3U);
   appendLE32(image, static_cast<std::uint32_t>(commands.size()));
   appendLE32(image, 0U);
@@ -388,6 +422,49 @@ bool hasExport(const md::Image &image, std::string_view name) {
 } // namespace
 
 int main() {
+  {
+    const auto bytes = zipperedArm64();
+    mm::ParsedImage parsed;
+    assert(mm::parse(std::span<const std::byte>(
+                         reinterpret_cast<const std::byte*>(bytes.data()), bytes.size()),
+                     "/tmp/zippered.dylib", {}, parsed));
+    assert(parsed.target.platform == md::Platform::MacOS);
+    assert(parsed.build.platformIdentifier == 1U);
+    assert((parsed.build.minimumOS == md::Version{12, 0, 0}));
+    assert(parsed.build.variants.size() == 2U);
+    assert(parsed.build.variants[0].platformIdentifier == 1U);
+    assert(parsed.build.variants[1].platformIdentifier == 6U);
+    assert((parsed.build.variants[1].minimumOS == md::Version{14, 0, 0}));
+    assert((parsed.build.variants[1].sdk == md::Version{15, 0, 0}));
+  }
+
+  {
+    // 64-bit linkers may encode a backwards bind-address move as an unsigned
+    // ULEB delta. dyld applies uintptr_t arithmetic, so the addition wraps.
+    std::vector<std::uint8_t> bind{0x11U, 0x40U};
+    const std::string symbol = "_Wrapped64";
+    bind.insert(bind.end(), symbol.begin(), symbol.end());
+    bind.insert(bind.end(), {0U, 0x70U});
+    appendULEB128(bind, 0x100U);
+    bind.push_back(0x80U);
+    appendULEB128(bind, 0xffffffffffffff00ULL);
+    bind.insert(bind.end(), {0x90U, 0x00U});
+
+    mm::ParsedImage parsed;
+    parsed.pointerSize = 8U;
+    parsed.segments.push_back({"__DATA", 0U, 0x1000U, 0U, 0U});
+    parsed.dependencies.push_back({"/usr/lib/libWrapped.dylib", false});
+    parsed.dyldInfo = mm::DyldInfo{};
+    parsed.dyldInfo->bind = mm::DataRange{0U, bind.size()};
+    const auto bytes = std::span<const std::byte>(
+        reinterpret_cast<const std::byte*>(bind.data()), bind.size());
+    std::vector<md::SymbolImport> imports;
+    assert(mm::decodeClassicBindings(bytes, parsed, imports));
+    assert(imports.size() == 1U);
+    assert(imports[0].name == "_Wrapped64");
+    assert(imports[0].provider == "/usr/lib/libWrapped.dylib");
+  }
+
   {
     // All three chained import table layouts encode the same dependency
     // semantics. The engine only needs this table for summary planning; walking

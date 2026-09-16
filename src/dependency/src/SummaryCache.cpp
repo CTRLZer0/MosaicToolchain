@@ -16,8 +16,8 @@
 
 namespace mosaic::dependency {
 namespace {
-constexpr std::array<char, 8> kMagic{{'M','D','S','U','M','0','0','8'}};
-constexpr std::array<char, 8> kImageMagic{{'M','D','I','M','G','0','0','2'}};
+constexpr std::array<char, 8> kMagic{{'M','D','S','U','M','0','0','9'}};
+constexpr std::array<char, 8> kImageMagic{{'M','D','I','M','G','0','0','3'}};
 constexpr std::array<char, 8> kInputMagic{{'M','D','I','N','P','0','0','1'}};
 constexpr std::array<char, 8> kFingerprintMagic{{'M','D','F','P','0','0','0','2'}};
 constexpr std::array<char, 8> kAnalysisMagic{{'M','D','P','L','A','N','0','3'}};
@@ -140,13 +140,25 @@ void writeBuild(Writer& w, const BuildMetadata& b) {
     writeOptional<Version>(w,b.minimumOS,writeVersion); writeOptional<Version>(w,b.sdk,writeVersion);
     writeOptional<SourceVersion>(w,b.source,writeSourceVersion); w.count(b.tools);
     for(const auto& t:b.tools){w.u32(t.identifier);writeVersion(w,t.version);}
+    w.count(b.variants);
+    for(const auto& v:b.variants){
+        w.u32(v.platformIdentifier);writeVersion(w,v.minimumOS);writeVersion(w,v.sdk);w.count(v.tools);
+        for(const auto& t:v.tools){w.u32(t.identifier);writeVersion(w,t.version);}
+    }
 }
 bool readBuild(Reader& r, BuildMetadata& b) {
     if(!readOptional<std::uint32_t>(r,b.platformIdentifier,[](Reader& x,auto& v){return x.u32(v);})||
        !readOptional<Version>(r,b.minimumOS,readVersion)||!readOptional<Version>(r,b.sdk,readVersion)||
        !readOptional<SourceVersion>(r,b.source,readSourceVersion)) return false;
     std::uint32_t n=0;if(!r.count(n))return false;b.tools.resize(n);
-    for(auto& t:b.tools)if(!r.u32(t.identifier)||!readVersion(r,t.version))return false;return true;
+    for(auto& t:b.tools)if(!r.u32(t.identifier)||!readVersion(r,t.version))return false;
+    if(!r.count(n))return false;b.variants.resize(n);
+    for(auto& v:b.variants){
+        if(!r.u32(v.platformIdentifier)||!readVersion(r,v.minimumOS)||!readVersion(r,v.sdk)||!r.count(n))return false;
+        v.tools.resize(n);
+        for(auto& t:v.tools)if(!r.u32(t.identifier)||!readVersion(r,t.version))return false;
+    }
+    return true;
 }
 
 void writeImage(Writer& w, const Image& image) {

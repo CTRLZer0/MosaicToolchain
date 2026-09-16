@@ -81,12 +81,28 @@ void printBuildJson(const md::BuildMetadata &build) {
     std::cout << "null";
   std::cout << ",\"tools\":[";
   for (std::size_t index = 0; index < build.tools.size(); ++index) {
-    if (index != 0U)
-      std::cout << ',';
+    if (index != 0U) std::cout << ',';
     const auto &tool = build.tools[index];
     std::cout << "{\"id\":" << tool.identifier << ",\"name\":\""
               << md::buildToolName(tool.identifier) << "\",\"version\":\""
               << md::versionString(tool.version) << "\"}";
+  }
+  std::cout << "],\"variants\":[";
+  for (std::size_t index = 0; index < build.variants.size(); ++index) {
+    if (index != 0U) std::cout << ',';
+    const auto &variant = build.variants[index];
+    std::cout << "{\"platformIdentifier\":" << variant.platformIdentifier
+              << ",\"minimumOS\":\"" << md::versionString(variant.minimumOS)
+              << "\",\"sdk\":\"" << md::versionString(variant.sdk)
+              << "\",\"tools\":[";
+    for (std::size_t toolIndex = 0; toolIndex < variant.tools.size(); ++toolIndex) {
+      if (toolIndex != 0U) std::cout << ',';
+      const auto &tool = variant.tools[toolIndex];
+      std::cout << "{\"id\":" << tool.identifier << ",\"name\":\""
+                << md::buildToolName(tool.identifier) << "\",\"version\":\""
+                << md::versionString(tool.version) << "\"}";
+    }
+    std::cout << "]}";
   }
   std::cout << "]}";
 }
@@ -187,6 +203,13 @@ void printBuildText(const md::BuildMetadata &build) {
   for (const auto &tool : build.tools) {
     std::cout << ' ' << md::buildToolName(tool.identifier) << '='
               << md::versionString(tool.version);
+  }
+  if (build.variants.size() > 1U) {
+    std::cout << " variants=" << build.variants.size();
+    for (const auto &variant : build.variants)
+      std::cout << " [platform=" << variant.platformIdentifier
+                << " min=" << md::versionString(variant.minimumOS)
+                << " sdk=" << md::versionString(variant.sdk) << ']';
   }
 }
 

@@ -394,8 +394,6 @@ core::Status parseThin(std::span<const std::byte> slice,
           u32(slice, commandOffset + 56U, header->endian),
           u32(slice, commandOffset + 60U, header->endian)};
     } else if (command == kBuildVersion) {
-      if (sawBuildVersion)
-        return invalid("Mach-O contains multiple LC_BUILD_VERSION commands");
       if (sawVersionMin)
         return invalid("Mach-O mixes LC_BUILD_VERSION with version-min commands");
       sawBuildVersion = true;
@@ -409,40 +407,47 @@ core::Status parseThin(std::span<const std::byte> slice,
         return invalid("LC_BUILD_VERSION tool table is truncated");
       const std::uint32_t platformIdentifier =
           u32(slice, commandOffset + 8U, header->endian);
+      if (std::any_of(parsed.build.variants.begin(), parsed.build.variants.end(),
+                      [platformIdentifier](const auto &variant) {
+                        return variant.platformIdentifier == platformIdentifier;
+                      })) {
+        return invalid("Mach-O contains duplicate LC_BUILD_VERSION platform variants");
+      }
       const Platform platform = platformForBuildVersion(platformIdentifier);
-      parsed.build.platformIdentifier = platformIdentifier;
       if (parsed.target.platform != Platform::Unknown &&
           platform != Platform::Unknown && parsed.target.platform != platform) {
-        return invalid("Mach-O build platform conflicts with version-min command");
+        return invalid("Mach-O contains incompatible build platform variants");
       }
-      if (platform != Platform::Unknown)
+      if (parsed.target.platform == Platform::Unknown && platform != Platform::Unknown)
         parsed.target.platform = platform;
-      const Version minimumOS =
+
+      BuildPlatformVariant variant;
+      variant.platformIdentifier = platformIdentifier;
+      variant.minimumOS =
           packedVersion(u32(slice, commandOffset + 12U, header->endian));
-      const Version sdk =
+      variant.sdk =
           packedVersion(u32(slice, commandOffset + 16U, header->endian));
-      if (parsed.build.minimumOS.has_value() &&
-          *parsed.build.minimumOS != minimumOS)
-        return invalid("Mach-O contains conflicting minimum OS versions");
-      if (parsed.build.sdk.has_value() && *parsed.build.sdk != sdk)
-        return invalid("Mach-O contains conflicting SDK versions");
-      parsed.build.minimumOS = minimumOS;
-      parsed.build.sdk = sdk;
-      parsed.build.tools.clear();
-      parsed.build.tools.reserve(toolCount);
+      variant.tools.reserve(toolCount);
       for (std::uint32_t toolIndex = 0; toolIndex < toolCount; ++toolIndex) {
         const std::uint64_t toolOffset = commandOffset + 24U + toolIndex * 8U;
         const std::uint32_t identifier =
             u32(slice, toolOffset, header->endian);
-        if (std::any_of(parsed.build.tools.begin(), parsed.build.tools.end(),
+        if (std::any_of(variant.tools.begin(), variant.tools.end(),
                         [identifier](const auto &tool) {
                           return tool.identifier == identifier;
                         })) {
           return invalid("LC_BUILD_VERSION contains duplicate tool identifiers");
         }
-        parsed.build.tools.push_back(
+        variant.tools.push_back(
             {identifier, packedVersion(
                              u32(slice, toolOffset + 4U, header->endian))});
+      }
+      parsed.build.variants.push_back(variant);
+      if (!parsed.build.platformIdentifier.has_value()) {
+        parsed.build.platformIdentifier = variant.platformIdentifier;
+        parsed.build.minimumOS = variant.minimumOS;
+        parsed.build.sdk = variant.sdk;
+        parsed.build.tools = variant.tools;
       }
     } else if (command == kSourceVersion) {
       if (sawSourceVersion)

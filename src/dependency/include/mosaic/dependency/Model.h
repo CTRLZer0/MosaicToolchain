@@ -78,12 +78,23 @@ struct BuildToolVersion {
     Version version;
 };
 
+struct BuildPlatformVariant {
+    std::uint32_t platformIdentifier = 0;
+    Version minimumOS;
+    Version sdk;
+    std::vector<BuildToolVersion> tools;
+};
+
 struct BuildMetadata {
     std::optional<std::uint32_t> platformIdentifier;
     std::optional<Version> minimumOS;
     std::optional<Version> sdk;
     std::optional<SourceVersion> source;
     std::vector<BuildToolVersion> tools;
+    // LC_BUILD_VERSION can legally occur more than once in a zippered Mach-O
+    // (for example macOS + Mac Catalyst). The primary fields above preserve
+    // the historical API; variants retain every target-specific record.
+    std::vector<BuildPlatformVariant> variants;
 };
 
 struct Dependency {

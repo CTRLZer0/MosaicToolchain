@@ -754,13 +754,17 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
     };
     constexpr std::size_t kNoNode = std::numeric_limits<std::size_t>::max();
     std::vector<std::size_t> compactNodeIndex(compactReady ? compact.symbolCount() : 0U, kNoNode);
+    std::vector<unsigned char> compactRootMask(compactReady ? compact.symbolCount() : 0U, 0U);
     if (compactReady) {
         for (const auto& root : roots) {
             const auto id = compactID(root);
             const auto found = nodeIndex.find(root);
-            if (id.has_value() && found != nodeIndex.end()) {
-                compactNodeIndex[*id] = found->second;
-                if (found->second < nodeCompactIDs.size()) nodeCompactIDs[found->second] = *id;
+            if (id.has_value()) {
+                compactRootMask[*id] = 1U;
+                if (found != nodeIndex.end()) {
+                    compactNodeIndex[*id] = found->second;
+                    if (found->second < nodeCompactIDs.size()) nodeCompactIDs[found->second] = *id;
+                }
             }
         }
     }
@@ -862,8 +866,7 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
                 for (std::uint32_t edge = compact.forwardOffsets[id]; edge < compact.forwardOffsets[id + 1U]; ++edge) {
                     ++out.traversedEdges;
                     const auto targetID = compact.forwardTargets[edge];
-                    const auto target = compact.symbol(targetID);
-                    if (rootSet.contains(std::string(target))) continue;
+                    if (targetID < compactRootMask.size() && compactRootMask[targetID]) continue;
                     addCompactNode(targetID, distance + 1U, false, false, true, true, false);
                 }
             }

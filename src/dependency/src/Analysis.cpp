@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
@@ -932,13 +933,29 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
         }
     }
 
-    std::sort(out.nodes.begin(), out.nodes.end(), [](const auto& lhs, const auto& rhs) {
+    // Sort an indirection vector instead of moving string-heavy RefinementNode objects
+    // O(N log N) times. Compact graph SymbolIDs are lexical, so they also avoid
+    // repeated long Swift symbol comparisons when both nodes are graph-backed.
+    std::vector<std::size_t> nodeOrder(out.nodes.size());
+    std::iota(nodeOrder.begin(), nodeOrder.end(), 0U);
+    std::sort(nodeOrder.begin(), nodeOrder.end(), [&](std::size_t left, std::size_t right) {
+        const auto& lhs = out.nodes[left];
+        const auto& rhs = out.nodes[right];
         if (lhs.blocker != rhs.blocker) return lhs.blocker > rhs.blocker;
         if (lhs.distance != rhs.distance) return lhs.distance < rhs.distance;
         if (lhs.contextPeer != rhs.contextPeer) return lhs.contextPeer > rhs.contextPeer;
         if (lhs.priority != rhs.priority) return lhs.priority > rhs.priority;
+        const auto leftID = left < nodeCompactIDs.size() ? nodeCompactIDs[left] : CompactReferenceIndex::invalidSymbol;
+        const auto rightID = right < nodeCompactIDs.size() ? nodeCompactIDs[right] : CompactReferenceIndex::invalidSymbol;
+        if (leftID != CompactReferenceIndex::invalidSymbol &&
+            rightID != CompactReferenceIndex::invalidSymbol)
+            return leftID < rightID;
         return lhs.symbol < rhs.symbol;
     });
+    std::vector<RefinementNode> orderedNodes;
+    orderedNodes.reserve(out.nodes.size());
+    for (const auto index : nodeOrder) orderedNodes.push_back(std::move(out.nodes[index]));
+    out.nodes = std::move(orderedNodes);
     std::vector<const RefinementNode*> frontierNodes;
     frontierNodes.reserve(out.nodes.size());
     for (const auto& node : out.nodes)

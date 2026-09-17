@@ -788,11 +788,11 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
     auto traverseCompact = [&](bool upstream) {
         using SymbolID = CompactReferenceIndex::SymbolID;
         std::queue<std::pair<SymbolID, std::size_t>> pending;
-        std::vector<std::size_t> best(compact.symbolCount(), kUnreachable);
+        std::vector<unsigned char> visited(compact.symbolCount(), 0U);
         for (const auto& root : roots) {
             const auto found = compactID(root);
-            if (!found.has_value() || best[*found] == 0U) continue;
-            best[*found] = 0U;
+            if (!found.has_value() || visited[*found]) continue;
+            visited[*found] = 1U;
             pending.emplace(*found, 0U);
         }
         const auto& offsets = upstream ? compact.reverseOffsets : compact.forwardOffsets;
@@ -804,8 +804,8 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
                 ++out.traversedEdges;
                 const auto target = targets[edge];
                 const std::size_t nextDepth = depth + 1U;
-                if (best[target] <= nextDepth) continue;
-                best[target] = nextDepth;
+                if (visited[target]) continue;
+                visited[target] = 1U;
                 if (!addCompactNode(target, nextDepth, false, upstream, !upstream,
                                     false, false)) continue;
                 pending.emplace(target, nextDepth);
@@ -988,14 +988,14 @@ core::Status buildImpactPlan(const IncrementalDemandState& state,
     if (compactReady) {
         using SymbolID = CompactReferenceIndex::SymbolID;
         std::queue<std::pair<SymbolID, std::size_t>> pending;
-        std::vector<std::size_t> best(compact.symbolCount(), kUnreachable);
+        std::vector<unsigned char> visited(compact.symbolCount(), 0U);
         for (const auto& symbol : symbols) {
             if (symbol.empty()) continue;
             const auto id = compactID(symbol);
             if (!id.has_value()) { addNode(symbol, 0U); continue; }
             addCompactNode(*id, 0U);
-            if (best[*id] == 0U) continue;
-            best[*id] = 0U;
+            if (visited[*id]) continue;
+            visited[*id] = 1U;
             pending.emplace(*id, 0U);
         }
         while (!pending.empty()) {
@@ -1006,8 +1006,8 @@ core::Status buildImpactPlan(const IncrementalDemandState& state,
                 ++out.traversedEdges;
                 const auto caller = compact.reverseTargets[edge];
                 const auto nextDepth = depth + 1U;
-                if (best[caller] <= nextDepth) continue;
-                best[caller] = nextDepth;
+                if (visited[caller]) continue;
+                visited[caller] = 1U;
                 if (!addCompactNode(caller, nextDepth)) continue;
                 pending.emplace(caller, nextDepth);
             }

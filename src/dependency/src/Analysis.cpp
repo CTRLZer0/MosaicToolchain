@@ -900,19 +900,17 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
         if (lhs.priority != rhs.priority) return lhs.priority > rhs.priority;
         return lhs.symbol < rhs.symbol;
     });
+    std::vector<const RefinementNode*> frontierNodes;
+    frontierNodes.reserve(out.nodes.size());
     for (const auto& node : out.nodes)
-        if (!node.blocker && node.actionable) out.frontier.push_back(node.symbol);
-    std::unordered_set<std::string> contextPeers;
-    for (const auto& node : out.nodes) if (node.contextPeer) contextPeers.insert(node.symbol);
-    std::stable_sort(out.frontier.begin(), out.frontier.end(), [&](const auto& lhs, const auto& rhs) {
-        const auto* left = demandFor(lhs);
-        const auto* right = demandFor(rhs);
-        const double lp = (left == nullptr ? 0.0 : left->priority) +
-                          (contextPeers.contains(lhs) ? 5000.0 : 0.0);
-        const double rp = (right == nullptr ? 0.0 : right->priority) +
-                          (contextPeers.contains(rhs) ? 5000.0 : 0.0);
-        return lp == rp ? lhs < rhs : lp > rp;
+        if (!node.blocker && node.actionable) frontierNodes.push_back(&node);
+    std::stable_sort(frontierNodes.begin(), frontierNodes.end(), [](const auto* lhs, const auto* rhs) {
+        const double lp = lhs->priority + (lhs->contextPeer ? 5000.0 : 0.0);
+        const double rp = rhs->priority + (rhs->contextPeer ? 5000.0 : 0.0);
+        return lp == rp ? lhs->symbol < rhs->symbol : lp > rp;
     });
+    out.frontier.reserve(frontierNodes.size());
+    for (const auto* node : frontierNodes) out.frontier.push_back(node->symbol);
     return core::Status::ok();
 }
 

@@ -696,6 +696,8 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
 
     std::unordered_map<std::string, std::size_t> nodeIndex;
     nodeIndex.reserve(std::min(options.maximumSymbols, state.index.demands.size()));
+    std::vector<CompactReferenceIndex::SymbolID> nodeCompactIDs;
+    nodeCompactIDs.reserve(options.maximumSymbols);
     auto addNode = [&](std::string_view symbol, std::size_t distance, bool blocker,
                        bool upstream, bool downstream, bool contextPeer,
                        bool familyRelated) -> bool {
@@ -729,6 +731,7 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
         }
         nodeIndex.emplace(node.symbol, out.nodes.size());
         out.nodes.push_back(std::move(node));
+        nodeCompactIDs.push_back(CompactReferenceIndex::invalidSymbol);
         return true;
     };
 
@@ -755,7 +758,10 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
         for (const auto& root : roots) {
             const auto id = compactID(root);
             const auto found = nodeIndex.find(root);
-            if (id.has_value() && found != nodeIndex.end()) compactNodeIndex[*id] = found->second;
+            if (id.has_value() && found != nodeIndex.end()) {
+                compactNodeIndex[*id] = found->second;
+                if (found->second < nodeCompactIDs.size()) nodeCompactIDs[found->second] = *id;
+            }
         }
     }
     auto addCompactNode = [&](CompactReferenceIndex::SymbolID id, std::size_t distance, bool blocker,
@@ -783,6 +789,7 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
         }
         compactNodeIndex[id] = out.nodes.size();
         out.nodes.push_back(std::move(node));
+        nodeCompactIDs.push_back(id);
         return true;
     };
     auto traverseCompact = [&](bool upstream) {
@@ -842,25 +849,31 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
     }
 
     if (options.includeContextPeers && options.includeCallers) {
-        std::vector<std::pair<std::string, std::size_t>> pivots;
-        pivots.reserve(out.nodes.size());
-        for (const auto& node : out.nodes)
-            if (node.upstream && node.distance < options.maximumDepth)
-                pivots.emplace_back(node.symbol, node.distance);
-        for (const auto& [pivot, distance] : pivots) {
-            if (compactReady) {
-                const auto found = compactID(pivot);
-                if (!found.has_value()) continue;
-                const auto id = *found;
-                for (std::uint32_t edge = compact.forwardOffsets[id];
-                     edge < compact.forwardOffsets[id + 1U]; ++edge) {
+        if (compactReady) {
+            std::vector<std::pair<CompactReferenceIndex::SymbolID, std::size_t>> pivots;
+            pivots.reserve(out.nodes.size());
+            for (std::size_t index = 0; index < out.nodes.size(); ++index) {
+                const auto& node = out.nodes[index];
+                if (node.upstream && node.distance < options.maximumDepth &&
+                    index < nodeCompactIDs.size() && nodeCompactIDs[index] != CompactReferenceIndex::invalidSymbol)
+                    pivots.emplace_back(nodeCompactIDs[index], node.distance);
+            }
+            for (const auto& [id, distance] : pivots) {
+                for (std::uint32_t edge = compact.forwardOffsets[id]; edge < compact.forwardOffsets[id + 1U]; ++edge) {
                     ++out.traversedEdges;
                     const auto targetID = compact.forwardTargets[edge];
                     const auto target = compact.symbol(targetID);
                     if (rootSet.contains(std::string(target))) continue;
                     addCompactNode(targetID, distance + 1U, false, false, true, true, false);
                 }
-            } else {
+            }
+        } else {
+            std::vector<std::pair<std::string, std::size_t>> pivots;
+            pivots.reserve(out.nodes.size());
+            for (const auto& node : out.nodes)
+                if (node.upstream && node.distance < options.maximumDepth)
+                    pivots.emplace_back(node.symbol, node.distance);
+            for (const auto& [pivot, distance] : pivots) {
                 const auto edges = state.forwardReferences.find(pivot);
                 if (edges == state.forwardReferences.end()) continue;
                 for (const auto& target : edges->second) {

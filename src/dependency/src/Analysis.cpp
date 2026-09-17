@@ -749,6 +749,42 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
         -> std::optional<CompactReferenceIndex::SymbolID> {
         return compact.findSymbol(symbol);
     };
+    constexpr std::size_t kNoNode = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> compactNodeIndex(compactReady ? compact.symbolCount() : 0U, kNoNode);
+    if (compactReady) {
+        for (const auto& root : roots) {
+            const auto id = compactID(root);
+            const auto found = nodeIndex.find(root);
+            if (id.has_value() && found != nodeIndex.end()) compactNodeIndex[*id] = found->second;
+        }
+    }
+    auto addCompactNode = [&](CompactReferenceIndex::SymbolID id, std::size_t distance, bool blocker,
+                              bool upstream, bool downstream, bool contextPeer,
+                              bool familyRelated) -> bool {
+        if (id >= compactNodeIndex.size()) return false;
+        const auto existing = compactNodeIndex[id];
+        if (existing != kNoNode) {
+            auto& node = out.nodes[existing];
+            node.distance = std::min(node.distance, distance);
+            node.blocker = node.blocker || blocker;
+            node.upstream = node.upstream || upstream;
+            node.downstream = node.downstream || downstream;
+            node.contextPeer = node.contextPeer || contextPeer;
+            node.familyRelated = node.familyRelated || familyRelated;
+            return true;
+        }
+        if (out.nodes.size() >= options.maximumSymbols) { out.truncated = true; return false; }
+        RefinementNode node;
+        node.symbol = compact.symbol(id);
+        node.distance = distance; node.blocker = blocker; node.upstream = upstream;
+        node.downstream = downstream; node.contextPeer = contextPeer; node.familyRelated = familyRelated;
+        if (const auto* demand = demandFor(node.symbol); demand != nullptr) {
+            node.actionable = demand->actionable; node.priority = demand->priority;
+        }
+        compactNodeIndex[id] = out.nodes.size();
+        out.nodes.push_back(std::move(node));
+        return true;
+    };
     auto traverseCompact = [&](bool upstream) {
         using SymbolID = CompactReferenceIndex::SymbolID;
         std::queue<std::pair<SymbolID, std::size_t>> pending;
@@ -770,8 +806,8 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
                 const std::size_t nextDepth = depth + 1U;
                 if (best[target] <= nextDepth) continue;
                 best[target] = nextDepth;
-                if (!addNode(compact.symbol(target), nextDepth, false, upstream, !upstream,
-                             false, false)) continue;
+                if (!addCompactNode(target, nextDepth, false, upstream, !upstream,
+                                    false, false)) continue;
                 pending.emplace(target, nextDepth);
             }
         }
@@ -819,9 +855,10 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
                 for (std::uint32_t edge = compact.forwardOffsets[id];
                      edge < compact.forwardOffsets[id + 1U]; ++edge) {
                     ++out.traversedEdges;
-                    const auto target = compact.symbol(compact.forwardTargets[edge]);
+                    const auto targetID = compact.forwardTargets[edge];
+                    const auto target = compact.symbol(targetID);
                     if (rootSet.contains(std::string(target))) continue;
-                    addNode(target, distance + 1U, false, false, true, true, false);
+                    addCompactNode(targetID, distance + 1U, false, false, true, true, false);
                 }
             } else {
                 const auto edges = state.forwardReferences.find(pivot);
@@ -845,6 +882,13 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
         }
         for (const auto& demand : state.index.demands) {
             if (!blockerFamilies.contains(demand.family)) continue;
+            if (compactReady) {
+                const auto id = compactID(demand.symbol);
+                if (id.has_value()) {
+                    addCompactNode(*id, 1U, false, false, false, false, true);
+                    continue;
+                }
+            }
             addNode(demand.symbol, 1U, false, false, false, false, true);
         }
     }
@@ -921,6 +965,25 @@ core::Status buildImpactPlan(const IncrementalDemandState& state,
         -> std::optional<CompactReferenceIndex::SymbolID> {
         return compact.findSymbol(symbol);
     };
+    constexpr std::size_t kNoImpactNode = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> compactNodeIndex(compactReady ? compact.symbolCount() : 0U, kNoImpactNode);
+    auto addCompactNode = [&](CompactReferenceIndex::SymbolID id, std::size_t distance) -> bool {
+        if (id >= compactNodeIndex.size()) return false;
+        if (compactNodeIndex[id] != kNoImpactNode) {
+            out.nodes[compactNodeIndex[id]].distance = std::min(out.nodes[compactNodeIndex[id]].distance, distance);
+            return true;
+        }
+        if (out.nodes.size() >= options.maximumSymbols) { out.truncated = true; return false; }
+        ImpactNode node; node.symbol = compact.symbol(id); node.distance = distance;
+        if (const auto* demand = demandFor(node.symbol); demand != nullptr) {
+            node.staticReferences = demand->staticReferences; node.actionable = demand->actionable; node.priority = demand->priority;
+            for (const auto& consumer : demand->consumers) consumers.insert(consumer);
+            if (node.actionable) ++out.actionableSymbols;
+        }
+        compactNodeIndex[id] = out.nodes.size();
+        out.nodes.push_back(std::move(node));
+        return true;
+    };
 
     if (compactReady) {
         using SymbolID = CompactReferenceIndex::SymbolID;
@@ -928,9 +991,10 @@ core::Status buildImpactPlan(const IncrementalDemandState& state,
         std::vector<std::size_t> best(compact.symbolCount(), kUnreachable);
         for (const auto& symbol : symbols) {
             if (symbol.empty()) continue;
-            addNode(symbol, 0U);
             const auto id = compactID(symbol);
-            if (!id.has_value() || best[*id] == 0U) continue;
+            if (!id.has_value()) { addNode(symbol, 0U); continue; }
+            addCompactNode(*id, 0U);
+            if (best[*id] == 0U) continue;
             best[*id] = 0U;
             pending.emplace(*id, 0U);
         }
@@ -944,7 +1008,7 @@ core::Status buildImpactPlan(const IncrementalDemandState& state,
                 const auto nextDepth = depth + 1U;
                 if (best[caller] <= nextDepth) continue;
                 best[caller] = nextDepth;
-                if (!addNode(compact.symbol(caller), nextDepth)) continue;
+                if (!addCompactNode(caller, nextDepth)) continue;
                 pending.emplace(caller, nextDepth);
             }
         }

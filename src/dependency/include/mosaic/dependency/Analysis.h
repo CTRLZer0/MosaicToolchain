@@ -110,6 +110,7 @@ struct IncrementalDemandState {
     std::unordered_map<std::string, std::vector<std::string>> forwardReferences;
     std::unordered_map<std::string, std::vector<std::string>> reverseReferences;
     CompactReferenceIndex referenceIndex;
+    std::vector<std::uint32_t> referenceDemandIndex;
     std::size_t referenceEdges = 0;
     bool priorityOrderDirty = false;
 };

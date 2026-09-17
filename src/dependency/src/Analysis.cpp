@@ -404,6 +404,15 @@ void rebuildDemandLookup(IncrementalDemandState& state) {
     }
 }
 
+void rebuildReferenceDemandLookup(IncrementalDemandState& state) {
+    constexpr auto invalid = std::numeric_limits<std::uint32_t>::max();
+    state.referenceDemandIndex.assign(state.referenceIndex.symbolCount(), invalid);
+    for (std::size_t i = 0; i < state.index.demands.size() && i < invalid; ++i) {
+        const auto id = state.referenceIndex.findSymbol(state.index.demands[i].symbol);
+        if (id.has_value()) state.referenceDemandIndex[*id] = static_cast<std::uint32_t>(i);
+    }
+}
+
 void rebuildCompactReferences(IncrementalDemandState& state) {
     auto& compact = state.referenceIndex;
     compact = {};
@@ -560,6 +569,7 @@ core::Status buildCompactReferencesFromReport(const InspectionReport& report,
 void rebuildIncrementalIndexes(IncrementalDemandState& state, bool rebuildReferences) {
     rebuildDemandLookup(state);
     if (rebuildReferences) rebuildCompactReferences(state);
+    rebuildReferenceDemandLookup(state);
 }
 
 core::Status initializeIncrementalDemandState(const InspectionReport& report,
@@ -575,6 +585,7 @@ core::Status initializeIncrementalDemandState(const InspectionReport& report,
     rebuildIncrementalIndexes(out, false);
     status = buildCompactReferencesFromReport(report, out);
     if (!status) return status;
+    rebuildReferenceDemandLookup(out);
     return core::Status::ok();
 }
 
@@ -625,6 +636,12 @@ std::vector<std::string> applyRuntimeEvidenceDeferred(IncrementalDemandState& st
             state.index.demands.push_back(std::move(demand));
             state.symbolIndex.emplace(observation.symbol, index);
             state.familyMembers[state.index.demands[index].family].push_back(index);
+            if (index < static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) &&
+                state.referenceDemandIndex.size() == state.referenceIndex.symbolCount()) {
+                const auto graphID = state.referenceIndex.findSymbol(observation.symbol);
+                if (graphID.has_value())
+                    state.referenceDemandIndex[*graphID] = static_cast<std::uint32_t>(index);
+            }
         } else {
             auto& demand = state.index.demands[found->second];
             demand.runtimeHits = saturatingAdd(demand.runtimeHits, observation.hits);
@@ -752,7 +769,13 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
         -> std::optional<CompactReferenceIndex::SymbolID> {
         return compact.findSymbol(symbol);
     };
-    constexpr std::size_t kNoNode = std::numeric_limits<std::size_t>::max();
+
+    const auto compactDemand = [&](CompactReferenceIndex::SymbolID id) -> const DemandSummary* {
+        constexpr auto invalid = std::numeric_limits<std::uint32_t>::max();
+        if (id >= state.referenceDemandIndex.size()) return nullptr;
+        const auto di = state.referenceDemandIndex[id];
+        return di == invalid || di >= state.index.demands.size() ? nullptr : &state.index.demands[di];
+    };    constexpr std::size_t kNoNode = std::numeric_limits<std::size_t>::max();
     std::vector<std::size_t> compactNodeIndex(compactReady ? compact.symbolCount() : 0U, kNoNode);
     std::vector<unsigned char> compactRootMask(compactReady ? compact.symbolCount() : 0U, 0U);
     if (compactReady) {
@@ -788,7 +811,7 @@ core::Status buildRefinementPlan(const IncrementalDemandState& state,
         node.symbol = compact.symbol(id);
         node.distance = distance; node.blocker = blocker; node.upstream = upstream;
         node.downstream = downstream; node.contextPeer = contextPeer; node.familyRelated = familyRelated;
-        if (const auto* demand = demandFor(node.symbol); demand != nullptr) {
+        if (const auto* demand = compactDemand(id); demand != nullptr) {
             node.actionable = demand->actionable; node.priority = demand->priority;
         }
         compactNodeIndex[id] = out.nodes.size();
@@ -979,7 +1002,13 @@ core::Status buildImpactPlan(const IncrementalDemandState& state,
         -> std::optional<CompactReferenceIndex::SymbolID> {
         return compact.findSymbol(symbol);
     };
-    constexpr std::size_t kNoImpactNode = std::numeric_limits<std::size_t>::max();
+
+    const auto compactDemand = [&](CompactReferenceIndex::SymbolID id) -> const DemandSummary* {
+        constexpr auto invalid = std::numeric_limits<std::uint32_t>::max();
+        if (id >= state.referenceDemandIndex.size()) return nullptr;
+        const auto di = state.referenceDemandIndex[id];
+        return di == invalid || di >= state.index.demands.size() ? nullptr : &state.index.demands[di];
+    };    constexpr std::size_t kNoImpactNode = std::numeric_limits<std::size_t>::max();
     std::vector<std::size_t> compactNodeIndex(compactReady ? compact.symbolCount() : 0U, kNoImpactNode);
     auto addCompactNode = [&](CompactReferenceIndex::SymbolID id, std::size_t distance) -> bool {
         if (id >= compactNodeIndex.size()) return false;
@@ -989,7 +1018,7 @@ core::Status buildImpactPlan(const IncrementalDemandState& state,
         }
         if (out.nodes.size() >= options.maximumSymbols) { out.truncated = true; return false; }
         ImpactNode node; node.symbol = compact.symbol(id); node.distance = distance;
-        if (const auto* demand = demandFor(node.symbol); demand != nullptr) {
+        if (const auto* demand = compactDemand(id); demand != nullptr) {
             node.staticReferences = demand->staticReferences; node.actionable = demand->actionable; node.priority = demand->priority;
             for (const auto& consumer : demand->consumers) consumers.insert(consumer);
             if (node.actionable) ++out.actionableSymbols;

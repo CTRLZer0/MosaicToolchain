@@ -326,6 +326,21 @@ int main() {
         assert(runtimeDelta.impact.nodes.size() == 3U);
         assert(runtimeState.index.demands[runtimeState.symbolIndex.at("B")].runtimeHits == 7U);
 
+        // Deferred runtime evidence can create a demand before priority materialization.
+        // The dense graph-symbol join must become usable immediately.
+        auto appendedRuntimeState = indexed;
+        const auto bID = appendedRuntimeState.referenceIndex.findSymbol("B");
+        assert(bID.has_value());
+        appendedRuntimeState.symbolIndex.erase("B");
+        appendedRuntimeState.familyMembers.erase("B");
+        appendedRuntimeState.referenceDemandIndex[*bID] = std::numeric_limits<std::uint32_t>::max();
+        md::IncrementalDelta appendedDelta;
+        assert(md::applyRuntimeEvidenceDifferential(
+            appendedRuntimeState, runtime, impactOptions, appendedDelta));
+        const auto appendedIndex = appendedRuntimeState.symbolIndex.at("B");
+        assert(appendedRuntimeState.referenceDemandIndex[*bID] == appendedIndex);
+        assert(appendedRuntimeState.index.demands[appendedIndex].runtimeHits == 7U);
+
         md::LeverageOptions leverageOptions;
         leverageOptions.maximumCandidates = 2;
         leverageOptions.rerankCandidates = 4;

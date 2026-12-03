@@ -1,6 +1,7 @@
 #include <mosaic/dependency/Builtins.h>
 
 #include <fstream>
+#include <utility>
 
 namespace mosaic::dependency {
 namespace {
@@ -123,7 +124,11 @@ public:
         report = {};
         report.backend = std::string(id());
         report.root = request.root;
-        report.images.push_back({request.root, request.root.filename().string(), target, {}, {}, {}});
+        Image image;
+        image.path = request.root;
+        image.identity = request.root.filename().string();
+        image.target = target;
+        report.images.push_back(std::move(image));
         return core::Status::ok();
     }
 };

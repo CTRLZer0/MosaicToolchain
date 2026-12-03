@@ -333,7 +333,7 @@ public:
                 return lhsCost > rhsCost;
             });
             std::atomic<std::size_t> cursor{0U};
-            std::vector<std::jthread> threads;
+            std::vector<std::thread> threads;
             threads.reserve(workers);
             for (std::size_t worker = 0; worker < workers; ++worker) {
                 threads.emplace_back([&] {

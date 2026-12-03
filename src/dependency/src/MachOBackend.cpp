@@ -363,7 +363,7 @@ std::vector<ImageLoadResult> loadImagesParallel(
   }
   workers = std::max<std::size_t>(1U, std::min(workers, paths.size()));
   std::atomic<std::size_t> next{0U};
-  std::vector<std::jthread> threads;
+  std::vector<std::thread> threads;
   threads.reserve(workers);
   for (std::size_t worker = 0; worker < workers; ++worker) {
     threads.emplace_back([&] {
@@ -379,7 +379,7 @@ std::vector<ImageLoadResult> loadImagesParallel(
   }
   // Join before returning: moving `results` while workers still hold references
   // to its elements would race with writes into the moved-from allocation.
-  threads.clear();
+  for (auto& thread : threads) thread.join();
   return results;
 }
 
